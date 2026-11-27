@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 import sqlglot
 from sqlglot import Dialect, ErrorLevel, exp
+from tests.lab.ddmin import minimize_sql
 
 DIALECTS: tuple[str, ...] = (
     "",
@@ -417,127 +418,26 @@ def _failure_category(failure: RoundTripFailure) -> str:
     return failure.reason.split(":", 1)[0]
 
 
-def _ast_shrink_candidates(root: exp.Expr, dialect: str) -> list[str]:
-    candidates: list[str] = []
-
-    if isinstance(root, exp.Union):
-        if root.this is not None:
-            candidates.append(root.this.sql(dialect=dialect))
-        if root.expression is not None:
-            candidates.append(root.expression.sql(dialect=dialect))
-
-    with_clause = root.args.get("with_")
-    if isinstance(with_clause, exp.With):
-        ctes = list(with_clause.expressions)
-        for cte in ctes:
-            if cte.this is not None:
-                candidates.append(cte.this.sql(dialect=dialect))
-        if len(ctes) == 1:
-            copy = root.copy()
-            copy.set("with_", None)
-            candidates.append(copy.sql(dialect=dialect))
-        else:
-            for idx in range(len(ctes)):
-                copy = root.copy()
-                w = copy.args.get("with_")
-                if isinstance(w, exp.With):
-                    remaining = [c for j, c in enumerate(w.expressions) if j != idx]
-                    w.set("expressions", remaining)
-                    candidates.append(copy.sql(dialect=dialect))
-
-    if isinstance(root, exp.Select):
-        for clause in (
-            "qualify",
-            "having",
-            "group",
-            "order",
-            "limit",
-            "offset",
-            "where",
-            "distinct",
-            "windows",
-        ):
-            if root.args.get(clause) is not None:
-                copy = root.copy()
-                copy.set(clause, None)
-                candidates.append(copy.sql(dialect=dialect))
-
-        joins = list(root.args.get("joins") or [])
-        for idx in range(len(joins)):
-            copy = root.copy()
-            new_joins = [j for i, j in enumerate(copy.args.get("joins") or []) if i != idx]
-            copy.set("joins", new_joins)
-            candidates.append(copy.sql(dialect=dialect))
-
-        exprs = list(root.expressions)
-        if len(exprs) > 1:
-            for idx in range(len(exprs)):
-                copy = root.copy()
-                copy.set("expressions", [e for i, e in enumerate(copy.expressions) if i != idx])
-                candidates.append(copy.sql(dialect=dialect))
-            for idx in range(len(exprs)):
-                copy = root.copy()
-                copy.set("expressions", [copy.expressions[idx]])
-                candidates.append(copy.sql(dialect=dialect))
-
-    for sub in root.find_all(exp.Subquery):
-        if sub.this is not None:
-            candidates.append(sub.this.sql(dialect=dialect))
-
-    for bin_op in root.find_all(exp.And, exp.Or):
-        for side in (bin_op.this, bin_op.expression):
-            if side is not None:
-                copy = root.copy()
-                for target in copy.find_all(type(bin_op)):
-                    if target == bin_op:
-                        target.replace(side.copy())
-                        candidates.append(copy.sql(dialect=dialect))
-                        break
-
-    return candidates
-
-
 def minimize_roundtrip_failure(
-    sql: str, dialect: str, max_steps: int = 60, idempotence_only: bool = False
+    sql: str, dialect: str, max_steps: int = 120, idempotence_only: bool = False
 ) -> str:
     initial = check_roundtrip(sql, dialect, idempotence_only=idempotence_only)
     if initial is None:
         return sql
     target_cat = _failure_category(initial)
-    current = sql
 
-    for _ in range(max_steps):
-        improved = False
-        candidates: list[str] = []
+    def _still_fails(cand: str) -> bool:
+        res = check_roundtrip(cand, dialect, idempotence_only=idempotence_only)
+        return res is not None and _failure_category(res) == target_cat
 
-        try:
-            parsed = sqlglot.parse_one(current, read=dialect, error_level=ErrorLevel.RAISE)
-            candidates.extend(_ast_shrink_candidates(parsed, dialect))
-        except Exception:
-            lines = current.splitlines()
-            if len(lines) > 1:
-                for i in range(len(lines)):
-                    candidates.append("\n".join(lines[:i] + lines[i + 1 :]))
-
-        seen: set[str] = {current}
-        unique_shorter: list[str] = []
-        for c in candidates:
-            if c not in seen and len(c) < len(current):
-                seen.add(c)
-                unique_shorter.append(c)
-        unique_shorter.sort(key=len)
-
-        for cand in unique_shorter:
-            res = check_roundtrip(cand, dialect, idempotence_only=idempotence_only)
-            if res is not None and _failure_category(res) == target_cat:
-                current = cand
-                improved = True
-                break
-
-        if not improved:
-            break
-
-    return current
+    return minimize_sql(
+        sql,
+        _still_fails,
+        read=dialect,
+        write=dialect,
+        max_steps=max_steps,
+        verify_parse=target_cat != "parse1_error",
+    ).minimized_sql
 
 
 class SQLGenerator:

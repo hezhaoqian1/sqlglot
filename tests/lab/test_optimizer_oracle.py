@@ -15,10 +15,10 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import sqlglot
-from sqlglot import exp
 from sqlglot.executor import execute as sqlglot_execute
 from sqlglot.executor.table import Table as ExecutorTable
 from sqlglot.optimizer import RULES, optimize
+from tests.lab.ddmin import minimize_sql
 
 SQLITE_SCHEMA: dict[str, dict[str, str]] = {
     "t1": {"id": "INT", "grp": "INT", "val": "INT", "label": "VARCHAR", "flag": "INT"},
@@ -322,64 +322,24 @@ def minimize_divergence(
     dialect: str,
     schema: dict[str, object],
     run_fn: Callable[[str], list[tuple[Any, ...]]],
-    max_steps: int = 40,
+    max_steps: int = 120,
 ) -> str:
     initial = check_optimizer_equivalence(sql, engine, dialect, schema, run_fn, bisect=False)
     if initial is None:
         return sql
     target_reason = initial.reason.split(":", 1)[0]
-    current = sql
 
-    for _ in range(max_steps):
-        try:
-            root = sqlglot.parse_one(current, read=dialect)
-        except Exception:
-            break
+    def _still_diverges(cand: str) -> bool:
+        div = check_optimizer_equivalence(cand, engine, dialect, schema, run_fn, bisect=False)
+        return div is not None and div.reason.split(":", 1)[0] == target_reason
 
-        candidates: list[str] = []
-        if isinstance(root, exp.Select):
-            for clause in ("qualify", "having", "order", "limit", "offset", "distinct", "where"):
-                if root.args.get(clause) is not None:
-                    copy = root.copy()
-                    copy.set(clause, None)
-                    candidates.append(copy.sql(dialect=dialect))
-
-            exprs = list(root.expressions)
-            if len(exprs) > 1:
-                for i in range(len(exprs)):
-                    copy = root.copy()
-                    copy.set("expressions", [e for j, e in enumerate(copy.expressions) if j != i])
-                    candidates.append(copy.sql(dialect=dialect))
-
-        for bin_op in root.find_all(exp.And, exp.Or):
-            for side in (bin_op.this, bin_op.expression):
-                if side is not None:
-                    copy = root.copy()
-                    for target in copy.find_all(type(bin_op)):
-                        if target == bin_op:
-                            target.replace(side.copy())
-                            candidates.append(copy.sql(dialect=dialect))
-                            break
-
-        seen: set[str] = {current}
-        shorter: list[str] = []
-        for c in candidates:
-            if c not in seen and len(c) < len(current):
-                seen.add(c)
-                shorter.append(c)
-        shorter.sort(key=len)
-
-        improved = False
-        for cand in shorter:
-            div = check_optimizer_equivalence(cand, engine, dialect, schema, run_fn, bisect=False)
-            if div is not None and div.reason.split(":", 1)[0] == target_reason:
-                current = cand
-                improved = True
-                break
-        if not improved:
-            break
-
-    return current
+    return minimize_sql(
+        sql,
+        _still_diverges,
+        read=dialect,
+        write=dialect,
+        max_steps=max_steps,
+    ).minimized_sql
 
 
 class AdversarialQueryGenerator:
