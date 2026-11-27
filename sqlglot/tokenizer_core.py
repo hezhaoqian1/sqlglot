@@ -552,6 +552,15 @@ class Token:
         return f"<Token {attributes}>"
 
 
+_NON_OPERATOR_COMMENT_TOKENS = (
+    TokenType.STAGE_PATH,
+    TokenType.URI_START,
+    TokenType.BLOCK_START,
+    TokenType.BLOCK_END,
+    TokenType.HINT,
+)
+
+
 class TokenizerCore:
     __slots__ = (
         "sql",
@@ -567,6 +576,7 @@ class TokenizerCore:
         "_peek",
         "_prev_token_line",
         "_has_unicode_identifiers",
+        "_comment_starts_by_char",
         "single_tokens",
         "keywords",
         "quotes",
@@ -687,6 +697,14 @@ class TokenizerCore:
         self._peek = ""
         self._prev_token_line = -1
         self._has_unicode_identifiers = False
+        comment_starts: dict[str, list[str]] = {}
+        for cs in comments:
+            if cs:
+                comment_starts.setdefault(cs[0], []).append(cs)
+        self._comment_starts_by_char: dict[str, tuple[str, ...]] = {
+            ch: tuple(sorted(starts, key=len, reverse=True))
+            for ch, starts in comment_starts.items()
+        }
 
     def reset(self) -> None:
         self.sql = ""
@@ -966,6 +984,26 @@ class TokenizerCore:
             if prev_space or single_token or not char:
                 word = word.upper()
                 token_type = self.keywords.get(word)
+                if (
+                    token_type is not None
+                    and len(word) > 1
+                    and " " not in word
+                    and token_type not in _NON_OPERATOR_COMMENT_TOKENS
+                ):
+                    steal_pos, steal_cs = self._comment_stealing_match(len(word))
+                    if steal_pos == 0:
+                        if self._scan_comment(steal_cs):
+                            return
+                    elif steal_pos > 0:
+                        for p in range(steal_pos, 1, -1):
+                            prefix = word[:p]
+                            prefix_type = self.keywords.get(prefix)
+                            if prefix_type is not None and prefix not in self.comments:
+                                self._advance(p - 1)
+                                self._add(prefix_type, text=prefix)
+                                return
+                        token_type = None
+
                 if token_type is not None:
                     self._advance(size - 1)
                     if token_type in (TokenType.STAGE_PATH, TokenType.URI_START):
@@ -980,18 +1018,46 @@ class TokenizerCore:
 
         self._scan_var()
 
+    def _has_dash_comment_boundary(self, comment_pos: int) -> bool:
+        boundary_index = comment_pos + 2
+        if boundary_index < self.size:
+            boundary_char = self.sql[boundary_index]
+            if not (
+                boundary_char.isspace() or ord(boundary_char) < 32 or ord(boundary_char) == 127
+            ):
+                return False
+        return True
+
+    def _comment_stealing_match(self, word_len: int) -> tuple[int, str]:
+        comment_starts = self._comment_starts_by_char
+        if not comment_starts:
+            return -1, ""
+
+        sql = self.sql
+        start = self._start
+        dash_requires_boundary = self.dash_comment_requires_boundary
+
+        for pos in range(word_len):
+            index = start + pos
+            candidates = comment_starts.get(sql[index])
+            if not candidates:
+                continue
+            for cs in candidates:
+                if sql.startswith(cs, index) and (
+                    cs != "--"
+                    or not dash_requires_boundary
+                    or self._has_dash_comment_boundary(index)
+                ):
+                    return pos, cs
+        return -1, ""
+
     def _scan_comment(self, comment_start: str) -> bool:
         if comment_start not in self.comments:
             return False
 
         if comment_start == "--" and self.dash_comment_requires_boundary:
-            boundary_index = self._current + 1
-            if boundary_index < self.size:
-                boundary_char = self.sql[boundary_index]
-                if not (
-                    boundary_char.isspace() or ord(boundary_char) < 32 or ord(boundary_char) == 127
-                ):
-                    return False
+            if not self._has_dash_comment_boundary(self._start):
+                return False
 
         comment_start_line = self._line
         comment_start_size = len(comment_start)
