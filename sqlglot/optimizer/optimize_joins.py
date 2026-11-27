@@ -109,7 +109,9 @@ def normalize(expression: E) -> E:
         ):
             continue
 
-        if not any(join.args.get(k) for k in exp.Join.QUALIFIERS):
+        if _is_comma_join(join):
+            if _comma_join_has_tighter_follower(join):
+                continue
             join.set("kind", "CROSS")
 
         if join.kind == "CROSS":
@@ -141,6 +143,47 @@ def _in_scope_table_names(expression: exp.Expr, exclude: str = "") -> set[str]:
 def other_table_names(join: exp.Join) -> set[str]:
     on = join.args.get("on")
     return _in_scope_table_names(on, join.alias_or_name) if on else set()
+
+
+def _is_comma_join(join: exp.Join) -> bool:
+    return (
+        not any(join.args.get(k) for k in exp.Join.QUALIFIERS)
+        and not join.args.get("match_condition")
+        and not (
+            isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+        )
+    )
+
+
+def _comma_join_has_tighter_follower(join: exp.Join) -> bool:
+    """
+    Comma joins bind looser than explicit JOINs in ANSI SQL: `a, b RIGHT JOIN c` parses as
+    `a, (b RIGHT JOIN c)`. Rewriting `, b` to `CROSS JOIN b` regroups it as
+    `(a CROSS JOIN b) RIGHT JOIN c`, which changes semantics whenever a following join in the
+    same explicit-join segment depends on its LHS row set or column scope.
+    """
+    parent = join.parent
+    if parent is None:
+        return False
+
+    siblings: list[exp.Join] = parent.args.get("joins") or []
+    idx = next((i for i, sibling in enumerate(siblings) if sibling is join), None)
+    if idx is None:
+        return False
+
+    for follower in siblings[idx + 1 :]:
+        if _is_comma_join(follower):
+            break
+        if (
+            follower.side in ("RIGHT", "FULL")
+            or follower.method in ("NATURAL", "POSITIONAL", "ASOF")
+            or follower.kind in ("PASTE", "ASOF", "ANY", "ARRAY")
+            or follower.args.get("using")
+            or follower.args.get("nearest")
+        ):
+            return True
+
+    return False
 
 
 def _is_correlated_join_source(join: exp.Join) -> bool:
@@ -183,6 +226,7 @@ def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
         or join.args.get("using")
         or join.args.get("nearest")
         or _is_correlated_join_source(join)
+        or (_is_comma_join(join) and _comma_join_has_tighter_follower(join))
         or not join.alias_or_name
         for join in joins
     )
