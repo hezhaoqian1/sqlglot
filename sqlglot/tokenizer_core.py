@@ -1155,7 +1155,9 @@ class TokenizerCore:
                 while end < size and sql[end] in _DIGIT_CHARS:
                     end += 1
                 self._advance(end - self._current)
-            elif self._peek == "." and not decimal:
+                if scientific == 1:
+                    scientific = 2
+            elif self._peek == "." and not decimal and not scientific:
                 if (
                     self.tokens and self.tokens[-1].token_type == TokenType.PARAMETER
                 ) or not self.numbers_can_have_decimals:
