@@ -1259,6 +1259,7 @@ class TokenizerCore:
         base = None
         token_type = TokenType.STRING
         escapes = self.string_escapes
+        advance_len = len(start)
 
         if start in self.quotes:
             end = self.quotes[start]
@@ -1275,34 +1276,70 @@ class TokenizerCore:
             elif token_type == TokenType.BIT_STRING:
                 base = 2
             elif token_type == TokenType.HEREDOC_STRING:
-                self._advance()
+                if self.heredoc_tag_is_identifier:
+                    sql = self.sql
+                    size = self.size
+                    tag_start = self._start + len(start)
+                    end_size = len(end)
+                    pos = tag_start
 
-                if self._char == end:
-                    tag = ""
+                    if sql.startswith(end, tag_start):
+                        tag = ""
+                    else:
+                        if pos < size and (
+                            (c := sql[pos]) == "_"
+                            or "a" <= c <= "z"
+                            or "A" <= c <= "Z"
+                            or (ord(c) >= 128 and not c.isspace())
+                        ):
+                            pos += 1
+                            while pos < size and (
+                                (c := sql[pos]) == "_"
+                                or "a" <= c <= "z"
+                                or "A" <= c <= "Z"
+                                or "0" <= c <= "9"
+                                or (ord(c) >= 128 and not c.isspace())
+                            ):
+                                pos += 1
+
+                        if pos == tag_start or not sql.startswith(end, pos):
+                            if len(start) > 1:
+                                self._advance(len(start) - 1)
+                            self._add(self.heredoc_string_alternative)
+                            return True
+
+                        tag = sql[tag_start:pos]
+
+                    end = f"{start}{tag}{end}"
+                    body_start = pos + end_size
+                    if body_start >= size:
+                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
+                    advance_len = body_start - self._start
                 else:
-                    tag = self._extract_string(
-                        end,
-                        raw_string=True,
-                        raise_unmatched=not self.heredoc_tag_is_identifier,
-                    )
+                    if self._current + len(start) > self.size:
+                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
+                    self._advance(len(start))
 
-                if (
-                    tag
-                    and self.heredoc_tag_is_identifier
-                    and (self._end or tag.isdigit() or any(c.isspace() for c in tag))
-                ):
-                    if not self._end:
-                        self._advance(-1)
+                    if self._chars(len(end)) == end:
+                        if len(end) > 1:
+                            self._advance(len(end) - 1)
+                        tag = ""
+                    else:
+                        tag = self._extract_string(
+                            end,
+                            raw_string=True,
+                            raise_unmatched=True,
+                        )
 
-                    self._advance(-len(tag))
-                    self._add(self.heredoc_string_alternative)
-                    return True
-
-                end = f"{start}{tag}{end}"
+                    end = f"{start}{tag}{end}"
+                    if self._end:
+                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
+                    advance_len = 1
         else:
             return False
 
-        self._advance(len(start))
+        if advance_len:
+            self._advance(advance_len)
         text = self._extract_string(
             end,
             escapes=escapes,
