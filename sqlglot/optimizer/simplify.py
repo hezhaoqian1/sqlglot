@@ -1248,13 +1248,16 @@ class Simplifier:
             5 - x = 2 becomes x = 3
             5 - x < 2 becomes x > 3
         """
-        if isinstance(expression, self.COMPARISONS):
+        if isinstance(expression, self.COMPARISONS) and not isinstance(expression, exp.Is):
             l, r = expression.left, expression.right
 
             if l.__class__ not in self.INVERSE_OPS:
                 return expression
 
+            is_date_op = l.__class__ in self.INVERSE_DATE_OPS
             if r.is_number:
+                if is_date_op or not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY:
+                    return expression
                 a_predicate = _is_number
                 b_predicate = _is_number
             elif _is_date_literal(r):
@@ -1263,7 +1266,7 @@ class Simplifier:
             else:
                 return expression
 
-            if l.__class__ in self.INVERSE_DATE_OPS:
+            if is_date_op:
                 l = t.cast(exp.IntervalOp, l)
                 a: exp.Expr = l.this
                 b: exp.Expr = l.interval()
@@ -1272,21 +1275,28 @@ class Simplifier:
                 a, b = l.left, l.right
 
             if not a_predicate(a) and b_predicate(b):
-                pass
-            elif not a_predicate(b) and b_predicate(a):
-                if isinstance(l, exp.Sub):
-                    return self.INVERSE_COMPARISONS.get(expression.__class__, expression.__class__)(
-                        this=b, expression=exp.Sub(this=a, expression=r)
-                    )
-                a, b = b, a
+                var, const, invert_sub = a, b, False
+            elif not is_date_op and not a_predicate(b) and b_predicate(a):
+                var, const, invert_sub = b, a, isinstance(l, exp.Sub)
             else:
                 return expression
 
-            if isinstance(b, exp.Interval) and not _is_exact_interval_move(l, r, b):
+            if r.is_number and (
+                var.is_string
+                or (var.type and not var.is_type(*exp.DataType.NUMERIC_TYPES, exp.DType.UNKNOWN))
+            ):
+                return expression
+
+            if invert_sub:
+                return self.INVERSE_COMPARISONS.get(expression.__class__, expression.__class__)(
+                    this=var, expression=exp.Sub(this=const, expression=r)
+                )
+
+            if isinstance(const, exp.Interval) and not _is_exact_interval_move(l, r, const):
                 return expression
 
             return expression.__class__(
-                this=a, expression=self.INVERSE_OPS[l.__class__](this=r, expression=b)
+                this=var, expression=self.INVERSE_OPS[l.__class__](this=r, expression=const)
             )
         return expression
 

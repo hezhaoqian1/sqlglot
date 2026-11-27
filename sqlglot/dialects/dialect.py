@@ -910,6 +910,10 @@ class Dialect(metaclass=_Dialect):
     # Not safe with MySQL and SQLite due to type coercion (may not return boolean)
     SAFE_TO_ELIMINATE_DOUBLE_NEGATION = True
 
+    # Whether numeric arithmetic comparisons like `x + 1 = 3` can be simplified to `x = 2`.
+    # Not safe in SQLite due to flexible typing and column affinity coercion.
+    SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY = True
+
     # Whether `x IS NOT NULL` can be normalized to `NOT x IS NULL`
     NORMALIZE_NOT_NULL = True
 
