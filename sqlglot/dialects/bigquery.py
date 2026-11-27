@@ -120,15 +120,16 @@ class BigQuery(Dialect):
     COERCES_TO = {
         **TypeAnnotator.COERCES_TO,
         exp.DType.BIGDECIMAL: {exp.DType.DOUBLE},
-    }
-    COERCES_TO[exp.DType.DECIMAL] |= {exp.DType.BIGDECIMAL}
-    COERCES_TO[exp.DType.BIGINT] |= {exp.DType.BIGDECIMAL}
-    COERCES_TO[exp.DType.VARCHAR] |= {
-        exp.DType.DATE,
-        exp.DType.DATETIME,
-        exp.DType.TIME,
-        exp.DType.TIMESTAMP,
-        exp.DType.TIMESTAMPTZ,
+        exp.DType.DECIMAL: TypeAnnotator.COERCES_TO[exp.DType.DECIMAL] | {exp.DType.BIGDECIMAL},
+        exp.DType.BIGINT: TypeAnnotator.COERCES_TO[exp.DType.BIGINT] | {exp.DType.BIGDECIMAL},
+        exp.DType.VARCHAR: TypeAnnotator.COERCES_TO[exp.DType.VARCHAR]
+        | {
+            exp.DType.DATE,
+            exp.DType.DATETIME,
+            exp.DType.TIME,
+            exp.DType.TIMESTAMP,
+            exp.DType.TIMESTAMPTZ,
+        },
     }
 
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
