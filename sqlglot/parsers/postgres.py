@@ -11,6 +11,7 @@ from sqlglot.dialects.dialect import (
     build_json_extract_path,
     build_timestamp_trunc,
 )
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.helper import is_int, seq_get
 from sqlglot.parser import IsPredicatePrecedence, binary_range_parser
 from sqlglot.tokens import TokenType
@@ -48,9 +49,17 @@ def _build_generate_series(args: list) -> exp.ExplodingGenerateSeries:
     # Normalize simple interval strings for transpilation, preserving other step expressions.
     step = seq_get(args, 2)
     if step is not None and step.is_string and SIMPLE_INTERVAL_RE.fullmatch(step.this):
-        interval = exp.to_interval(step.this)
-        interval.set("fraction_in_string", "." in interval.this.name or None)
-        args[2] = interval
+        try:
+            interval: exp.Expr | None = exp.maybe_parse(f"INTERVAL {step.this}")
+        except (ParseError, TokenError):
+            interval = None
+        if (
+            isinstance(interval, exp.Interval)
+            and interval.this is not None
+            and interval.unit is not None
+        ):
+            interval.set("fraction_in_string", "." in interval.this.name or None)
+            args[2] = interval
 
     return exp.ExplodingGenerateSeries.from_arg_list(args)
 
@@ -95,14 +104,17 @@ def _build_levenshtein_less_equal(args: list) -> exp.Levenshtein:
     # max_dist is the last argument
     # levenshtein_less_equal(source, target, ins_cost, del_cost, sub_cost, max_d)
     # levenshtein_less_equal(source, target, max_d)
-    max_dist = args.pop()
+    if len(args) >= 3:
+        rest, max_dist = args[:-1], args[-1]
+    else:
+        rest, max_dist = args, None
 
     return exp.Levenshtein(
-        this=seq_get(args, 0),
-        expression=seq_get(args, 1),
-        ins_cost=seq_get(args, 2),
-        del_cost=seq_get(args, 3),
-        sub_cost=seq_get(args, 4),
+        this=seq_get(rest, 0),
+        expression=seq_get(rest, 1),
+        ins_cost=seq_get(rest, 2),
+        del_cost=seq_get(rest, 3),
+        sub_cost=seq_get(rest, 4),
         max_dist=max_dist,
     )
 
