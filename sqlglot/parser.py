@@ -52,6 +52,9 @@ def build_var_map(args: BuilderArgs) -> exp.StarMap | exp.VarMap:
     if len(args) == 1 and args[0].is_star:
         return exp.StarMap(this=args[0])
 
+    if len(args) % 2 != 0:
+        raise ParseError.new(f"Expected an even number of arguments for MAP, got {len(args)}.")
+
     keys: list[ExpOrStr] = []
     values: list[ExpOrStr] = []
     for i in range(0, len(args), 2):
@@ -1096,7 +1099,7 @@ class Parser:
         ),
         TokenType.FARROW: lambda self, expressions: self.expression(
             exp.Kwarg(
-                this=exp.var(expressions[0].name),
+                this=exp.var(expressions[0].name) if expressions and expressions[0] else None,
                 expression=self._parse_disjunction() or self._parse_select(),
             )
         ),
@@ -7800,7 +7803,11 @@ class Parser:
                 if not isinstance(e, exp.PropertyEQ):
                     e = self.expression(
                         exp.PropertyEQ(
-                            this=e.this if parse_map else exp.to_identifier(e.this.name),
+                            this=(
+                                e.this
+                                if parse_map
+                                else (exp.to_identifier(e.this.name) if e.this else None)
+                            ),
                             expression=e.expression,
                         )
                     )
@@ -7933,10 +7940,10 @@ class Parser:
             else:
                 self._retreat(index)
         elif self.TYPED_LAMBDA_ARGS or next_token_type in self.LAMBDAS:
-            expressions = [self._parse_lambda_arg()]
+            arg = self._parse_lambda_arg()
 
-            if self._match_set(self.LAMBDAS):
-                return self.LAMBDAS[self._prev.token_type](self, expressions)
+            if arg and self._match_set(self.LAMBDAS):
+                return self.LAMBDAS[self._prev.token_type](self, [arg])
 
             self._retreat(index)
 
