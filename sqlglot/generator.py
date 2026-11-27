@@ -3456,8 +3456,10 @@ class Generator:
             window = expression.find_ancestor(exp.Window, exp.Select)
 
             if isinstance(window, exp.Window):
-                window_this = window.this
-                if isinstance(window_this, (exp.IgnoreNulls, exp.RespectNulls)):
+                window_this: exp.Expr | None = window.this
+                while isinstance(
+                    window_this, (exp.IgnoreNulls, exp.RespectNulls, exp.Filter, exp.WithinGroup)
+                ):
                     window_this = window_this.this
                 spec = window.args.get("spec")
             else:
@@ -3471,8 +3473,13 @@ class Generator:
                 and (not spec or spec.text("kind").upper() == "ROWS")
             ):
                 if window_this and spec:
+                    name = (
+                        window_this.sql_name()
+                        if isinstance(window_this, exp.Func)
+                        else window_this.name
+                    )
                     self.unsupported(
-                        f"'{nulls_sort_change.strip()}' translation not supported in window function {window_this.sql_name()}"
+                        f"'{nulls_sort_change.strip()}' translation not supported in window function {name}"
                     )
                     nulls_sort_change = ""
                 elif self.NULL_ORDERING_SUPPORTED is False and (
@@ -3481,10 +3488,12 @@ class Generator:
                 ):
                     # BigQuery does not allow these ordering/nulls combinations when used under
                     # an aggregation func or under a window containing one
-                    ancestor = expression.find_ancestor(exp.AggFunc, exp.Window, exp.Select)
+                    ancestor: exp.Expr | None = expression.find_ancestor(
+                        exp.AggFunc, exp.Window, exp.Select
+                    )
 
                     if isinstance(ancestor, exp.Window):
-                        ancestor = ancestor.this
+                        ancestor = window_this
                     if isinstance(ancestor, exp.AggFunc):
                         self.unsupported(
                             f"'{nulls_sort_change.strip()}' translation not supported for aggregate function {ancestor.sql_name()} with {sort_order} sort order"
