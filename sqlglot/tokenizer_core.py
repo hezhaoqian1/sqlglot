@@ -999,31 +999,38 @@ class TokenizerCore:
 
         if comment_end:
             # Skip the comment's start delimiter
+            if self._current + comment_start_size > self.size:
+                raise TokenError("Unterminated comment")
             self._advance(comment_start_size)
 
             comment_count = 1
             comment_end_size = len(comment_end)
             nested_comments = self.nested_comments
 
-            while not self._end:
+            while True:
                 if self._chars(comment_end_size) == comment_end:
                     comment_count -= 1
                     if not comment_count:
                         break
-
-                self._advance(alnum=True)
-
-                # Nested comments are allowed by some dialects, e.g. databricks, duckdb, postgres
-                if (
-                    nested_comments
-                    and not self._end
-                    and self._chars(comment_end_size) == comment_start
-                ):
-                    self._advance(comment_start_size)
+                    if self._current + comment_end_size > self.size:
+                        break
+                    self._advance(comment_end_size)
+                elif nested_comments and self._chars(comment_start_size) == comment_start:
                     comment_count += 1
+                    if self._current + comment_start_size > self.size:
+                        break
+                    self._advance(comment_start_size)
+                elif self._end:
+                    break
+                else:
+                    self._advance(alnum=True)
 
-            self._comments.append(self._text[comment_start_size : -comment_end_size + 1])
-            self._advance(comment_end_size - 1)
+            if comment_count:
+                raise TokenError("Unterminated comment")
+
+            self._comments.append(self._text[comment_start_size:-1])
+            if comment_end_size > 1:
+                self._advance(comment_end_size - 1)
         else:
             _peek = self._peek
             terminates_at_carriage_return = not self.comments_terminate_at_newline_only
