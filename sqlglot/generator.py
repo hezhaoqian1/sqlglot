@@ -1219,6 +1219,9 @@ class Generator:
             sql = self.function_fallback_sql(expression)
         elif isinstance(expression, exp.Property):
             sql = self.property_sql(expression)
+        elif isinstance(expression, exp.JSONPathPart):
+            self.unsupported(f"Unsupported JSONPathPart type {expression.__class__.__name__}")
+            sql = ""
         else:
             raise ValueError(f"Unsupported expression type {expression.__class__.__name__}")
 
