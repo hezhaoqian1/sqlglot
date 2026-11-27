@@ -95,16 +95,17 @@ def parse(path: str, dialect: DialectType = None) -> exp.JSONPath:
             script = _prev().text == "("
             start = i
 
-            while True:
+            while _curr() not in (TokenType.R_BRACKET, None):
                 if _match(TokenType.L_BRACKET):
                     _parse_bracket()  # nested call which we can throw away
-                if _curr() in (TokenType.R_BRACKET, None):
-                    break
-                _advance()
+                else:
+                    _advance()
+
+            if i >= size:
+                raise ParseError(_error(f"Expected {TokenType.R_BRACKET}"))
 
             expr_type = exp.JSONPathScript if script else exp.JSONPathFilter
-            end = tokens[i].end if i < size else tokens[-1].end
-            return expr_type(this=path[tokens[start].start : end])
+            return expr_type(this=path[tokens[start].start : tokens[i].start])
 
         number = "-" if _match(TokenType.DASH) else ""
 
