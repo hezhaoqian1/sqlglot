@@ -5,6 +5,7 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot._typing import E
 from sqlglot.helper import tsort
+from sqlglot.optimizer.scope import build_scope, find_all_in_scope
 
 
 def optimize_joins(expression: E) -> E:
@@ -32,14 +33,19 @@ def optimize_joins(expression: E) -> E:
             if tables:
                 for table in tables:
                     references[table] = references.get(table, []) + [join]
-            else:
+            elif not (
+                join.is_semi_or_anti_join
+                or join.method == "NATURAL"
+                or join.args.get("using")
+                or _is_correlated_join_source(join)
+            ):
                 cross_joins.append((join.alias_or_name, join))
 
         for name, join in cross_joins:
             for dep in references.get(name, []):
-                # An ANTI join's ON clause is negated, i.e. NOT EXISTS(a AND b) is not
-                # equivalent to b AND NOT EXISTS(a), so its conjuncts can't be extracted
-                if dep.kind == "ANTI":
+                # A SEMI or ANTI join's ON clause only filters its LHS by existence/non-existence,
+                # so its conjuncts can't be extracted into another join's ON clause
+                if dep.is_semi_or_anti_join:
                     continue
 
                 on = dep.args["on"]
@@ -50,7 +56,7 @@ def optimize_joins(expression: E) -> E:
                         continue
 
                     for predicate in on.flatten():
-                        if name in exp.column_table_names(predicate):
+                        if name in _in_scope_table_names(predicate):
                             predicate.replace(exp.true())
                             predicate = exp._combine(
                                 [join.args.get("on"), predicate], exp.And, copy=False
@@ -94,9 +100,12 @@ def normalize(expression: E) -> E:
     """
     for join in expression.find_all(exp.Join):
         if (
-            join.kind in ("ASOF", "PASTE")
+            join.kind in ("ASOF", "PASTE", "ARRAY")
             or join.method in ("ASOF", "POSITIONAL")
             or join.args.get("nearest")
+            or (
+                isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+            )
         ):
             continue
 
@@ -119,9 +128,30 @@ def normalize(expression: E) -> E:
     return expression
 
 
+def _in_scope_table_names(expression: exp.Expr, exclude: str = "") -> set[str]:
+    tables = {c.table for c in find_all_in_scope(expression, exp.Column) if c.table}
+    for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
+        subquery_scope = build_scope(subquery)
+        if subquery_scope:
+            tables.update(c.table for c in subquery_scope.external_columns if c.table)
+    tables.discard(exclude)
+    return tables
+
+
 def other_table_names(join: exp.Join) -> set[str]:
     on = join.args.get("on")
-    return exp.column_table_names(on, join.alias_or_name) if on else set()
+    return _in_scope_table_names(on, join.alias_or_name) if on else set()
+
+
+def _is_correlated_join_source(join: exp.Join) -> bool:
+    target = join.this
+    if isinstance(target, exp.Lateral):
+        return True
+    if isinstance(target, exp.UDTF) or (
+        isinstance(target, exp.Table) and isinstance(target.this, exp.Func)
+    ):
+        return bool(_in_scope_table_names(target))
+    return False
 
 
 def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
@@ -147,9 +177,12 @@ def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
     """
     return not any(
         join.side
-        or join.kind in ("ASOF", "ANY", "PASTE")
-        or join.method in ("ASOF", "POSITIONAL")
+        or join.is_semi_or_anti_join
+        or join.kind in ("ASOF", "ANY", "PASTE", "ARRAY")
+        or join.method in ("ASOF", "POSITIONAL", "NATURAL")
+        or join.args.get("using")
         or join.args.get("nearest")
+        or _is_correlated_join_source(join)
         or not join.alias_or_name
         for join in joins
     )
