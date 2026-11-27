@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 import typing as t
 
 from sqlglot import exp
 from sqlglot.optimizer.helpers import projection_has_aggregate
 from sqlglot.optimizer.normalize import normalized
-from sqlglot.optimizer.scope import build_scope, find_in_scope, Scope
+from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, Scope
 from sqlglot.optimizer.simplify import simplify
 from sqlglot import Dialect
 
@@ -15,6 +16,24 @@ if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
     Sources = Mapping[str, tuple[exp.Selectable, t.Union[exp.Table, Scope]]]
+
+WRAPPER_MODIFIER_KEYS = (
+    "pivots",
+    "sample",
+    "joins",
+    "laterals",
+    "ordinality",
+    "changes",
+    "limit",
+    "offset",
+    "where",
+    "prewhere",
+    "group",
+    "having",
+    "qualify",
+    "match",
+    "connect",
+)
 
 
 def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
@@ -52,7 +71,7 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
             # Filtering join inputs can change which rows these joins pair or select.
             if any(
                 join.method in ("ASOF", "POSITIONAL")
-                or join.kind in ("ASOF", "ANY", "PASTE")
+                or join.kind in ("ASOF", "ANY", "PASTE", "ARRAY")
                 or join.args.get("nearest")
                 for join in scope.find_all(exp.Join)
             ):
@@ -91,7 +110,18 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                     # Keep dependency positions even for sources we cannot safely push filters into.
                     source_positions[k] = position
 
-                    if position >= last_null_extending:
+                    # Sources nested inside a parenthesized join tree (e.g. FROM (x RIGHT JOIN y))
+                    # can be null-extended by joins inside that subtree and must not receive outer WHERE filters.
+                    in_nested_join = False
+                    cursor: exp.Expr | None = node
+                    while cursor is not None and cursor is not parent:
+                        if cursor is not node or isinstance(cursor, exp.Table):
+                            if cursor.args.get("joins"):
+                                in_nested_join = True
+                                break
+                        cursor = cursor.parent
+
+                    if not in_nested_join and position >= last_null_extending:
                         reachable[k] = (node, source)
 
                 selected_sources = reachable
@@ -106,7 +136,15 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
             for join in joins:
                 name = join.alias_or_name
 
-                if join.side in ("RIGHT", "FULL"):
+                if (
+                    join.side in ("RIGHT", "FULL")
+                    or join.is_semi_or_anti_join
+                    or join.kind == "ARRAY"
+                    or join.method == "NATURAL"
+                    or join.args.get("using")
+                    or join.args.get("pivots")
+                    or isinstance(join.this, exp.Lateral)
+                ):
                     continue
 
                 if name in scope.selected_sources:
@@ -157,7 +195,7 @@ def pushdown_cnf(
     for predicate in predicates:
         for name, node in nodes_for_predicate(predicate, sources, scope_ref_count).items():
             if isinstance(node, exp.Join):
-                predicate_tables = exp.column_table_names(predicate, name)
+                predicate_tables = _predicate_table_names(predicate, name)
 
                 if source_positions is not None:
                     # Only push if every other referenced source precedes this join.
@@ -171,7 +209,7 @@ def pushdown_cnf(
                         break
             if isinstance(node, exp.Select):
                 predicate.replace(exp.true())
-                inner_predicate = replace_aliases(node, predicate)
+                inner_predicate = replace_aliases(node, predicate, table=name)
                 if _is_scalar_aggregate(node):
                     node.having(inner_predicate, copy=False)
                 else:
@@ -195,7 +233,7 @@ def pushdown_dnf(
     pushdown_tables: set[str] = set()
 
     for i, predicate in enumerate(predicates):
-        tables = exp.column_table_names(predicate)
+        tables = _predicate_table_names(predicate)
         if i == 0:
             pushdown_tables = tables
         else:
@@ -233,7 +271,7 @@ def pushdown_dnf(
         if isinstance(table_node, exp.Join):
             if source_positions is not None:
                 this_index = source_positions[table]
-                predicate_tables = exp.column_table_names(predicate, table)
+                predicate_tables = _predicate_table_names(predicate, table)
                 if not all(
                     t in source_positions and source_positions[t] < this_index
                     for t in predicate_tables
@@ -241,11 +279,98 @@ def pushdown_dnf(
                     continue
             table_node.on(predicate, copy=False)
         elif isinstance(table_node, exp.Select):
-            inner_predicate = replace_aliases(table_node, predicate)
+            inner_predicate = replace_aliases(table_node, predicate, table=table)
             if _is_scalar_aggregate(table_node):
                 table_node.having(inner_predicate, copy=False)
             else:
                 table_node.where(inner_predicate, copy=False)
+
+
+def _predicate_columns(predicate: exp.Expr) -> tuple[list[exp.Column], bool]:
+    columns = list(find_all_in_scope(predicate, exp.Column))
+    has_subquery = False
+    for subquery in find_all_in_scope(predicate, *exp.UNWRAPPED_QUERIES):
+        has_subquery = True
+        subquery_scope = build_scope(subquery)
+        if subquery_scope and subquery_scope.external_columns:
+            columns.extend(subquery_scope.external_columns)
+    return columns, has_subquery
+
+
+def _predicate_table_names(predicate: exp.Expr, exclude: str = "") -> set[str]:
+    columns, _ = _predicate_columns(predicate)
+    return {c.table for c in columns if c.table and c.table != exclude}
+
+
+def _has_with_fill(expr: exp.Expr) -> bool:
+    order = expr.args.get("order")
+    return bool(order and find_in_scope(order, exp.WithFill))
+
+
+def _has_wrapper_modifiers(node: exp.Expr, target: exp.Expr) -> bool:
+    if isinstance(node, exp.Subquery):
+        while isinstance(node, exp.Subquery):
+            if any(node.args.get(key) for key in WRAPPER_MODIFIER_KEYS) or _has_with_fill(node):
+                return True
+            if node is target:
+                break
+            node = node.this
+        return False
+    return bool(
+        any(
+            node.args.get(key)
+            for key in ("pivots", "sample", "joins", "laterals", "ordinality", "changes")
+        )
+    )
+
+
+def _has_wrapper_alias_columns(node: exp.Expr | None, target: exp.Expr) -> bool:
+    if isinstance(node, exp.Subquery):
+        while isinstance(node, exp.Subquery):
+            if node.alias_column_names:
+                return True
+            if node is target:
+                break
+            node = node.this
+        return False
+    return isinstance(node, exp.Table) and bool(node.alias_column_names)
+
+
+def _columns_resolvable_in_select(
+    select: exp.Select,
+    source: exp.Table | Scope | None,
+    table: str,
+    columns: list[exp.Column],
+) -> bool:
+    select_names: set[str] = set()
+    select_names_lower: Counter[str] = Counter()
+    for projection in select.selects:
+        if projection.is_star:
+            star = projection.this if isinstance(projection, exp.Column) else projection
+            if isinstance(star, exp.Star) and (star.args.get("replace") or star.args.get("rename")):
+                return False
+            continue
+        name = projection.alias if isinstance(projection, exp.Alias) else projection.name
+        if name:
+            select_names.add(name)
+            select_names_lower[name.lower()] += 1
+
+    single_matching_source = (
+        isinstance(source, Scope)
+        and len(source.selected_sources) == 1
+        and table in source.selected_sources
+    )
+
+    for col in columns:
+        if col.table != table:
+            continue
+        lower_name = col.name.lower()
+        if col.name in select_names and select_names_lower[lower_name] == 1:
+            continue
+        if lower_name in select_names_lower or not single_matching_source:
+            return False
+
+    return True
 
 
 def nodes_for_predicate(
@@ -254,13 +379,14 @@ def nodes_for_predicate(
     scope_ref_count: Mapping[int, int],
 ) -> dict[str, exp.Expr]:
     nodes: dict[str, exp.Expr] = {}
-    columns = list(predicate.find_all(exp.Column))
+    columns, has_subquery = _predicate_columns(predicate)
     tables = {c.table for c in columns if c.table}
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)
 
     for table in sorted(tables):
         node: exp.Expr | None
         node, source = sources.get(table) or (None, None)
+        wrapper_node: exp.Expr | None = None
 
         # if the predicate is in a where statement we can try to push it down
         # we want to find the root join or from statement
@@ -276,6 +402,9 @@ def nodes_for_predicate(
             with_: exp.With | None = parent.expression.args.get("with_")
             if with_ and with_.recursive:
                 return {}
+            wrapper_node = node.this
+            if _has_wrapper_modifiers(wrapper_node, source.expression):
+                return {}
             node = source.expression
 
         if isinstance(node, exp.Join):
@@ -285,15 +414,43 @@ def nodes_for_predicate(
                 pushable_source = (
                     source if node.side == "RIGHT" and not isinstance(source, exp.Table) else None
                 )
-                if not pushable_source:
+                if (
+                    not pushable_source
+                    or node.args.get("pivots")
+                    or _has_wrapper_modifiers(node.this, pushable_source.expression)
+                ):
                     return {}
 
+                wrapper_node = node.this
                 node = pushable_source.expression
+            elif (
+                node.args.get("using")
+                or node.args.get("pivots")
+                or node.method == "NATURAL"
+                or node.kind == "ARRAY"
+                or node.is_semi_or_anti_join
+                or isinstance(node.this, exp.Lateral)
+                or (has_subquery and isinstance(predicate, exp.EQ))
+            ):
+                return {}
             else:
                 nodes[table] = node
 
         if isinstance(node, exp.Select) and len(tables) == 1:
-            referenced = {c.name for c in columns}
+            if not where_condition and isinstance(node.parent, exp.Subquery):
+                wrapper_node = node.parent
+                while isinstance(wrapper_node.parent, exp.Subquery):
+                    wrapper_node = wrapper_node.parent
+                if _has_wrapper_modifiers(wrapper_node, node) or (
+                    isinstance(wrapper_node.parent, exp.Join)
+                    and wrapper_node.parent.args.get("pivots")
+                ):
+                    return {}
+
+            has_alias_column_names = (
+                isinstance(source, Scope) and bool(source.outer_columns)
+            ) or _has_wrapper_alias_columns(wrapper_node, node)
+            referenced_lower = {c.name.lower() for c in columns if c.table == table}
             distinct = node.args.get("distinct")
             has_window_or_srf = any(
                 find_in_scope(select, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
@@ -305,14 +462,23 @@ def nodes_for_predicate(
                 not node.args.get("group")
                 and scope_ref_count[id(source)] < 2
                 and not has_window_or_srf
+                and not has_subquery
+                and not has_alias_column_names
+                and _columns_resolvable_in_select(node, source, table, columns)
                 # These clauses select rows before the outer predicate runs
                 and not node.args.get("limit")
                 and not node.args.get("offset")
                 and not node.args.get("qualify")
+                and not node.args.get("sample")
+                and not node.args.get("match")
+                and not node.args.get("connect")
+                and not node.args.get("pivots")
+                and not _has_with_fill(node)
                 and not (distinct and distinct.args.get("on"))
                 # Replacing a reference in the filter would evaluate the projection again.
                 and not any(
-                    s.alias_or_name in referenced and s.find(*exp.NONDETERMINISTIC_FUNCTIONS)
+                    s.alias_or_name.lower() in referenced_lower
+                    and s.find(*exp.NONDETERMINISTIC_FUNCTIONS)
                     for s in node.selects
                 )
             ):
@@ -334,23 +500,27 @@ def _is_scalar_aggregate(select: exp.Select) -> bool:
 OPERATOR_EXPRESSIONS = (exp.Binary, exp.Unary, exp.Predicate)
 
 
-def replace_aliases(source: exp.Select, predicate: exp.Expr) -> exp.Expr:
+def replace_aliases(source: exp.Select, predicate: exp.Expr, table: str | None = None) -> exp.Expr:
     aliases: dict[str, exp.Expr] = {}
 
     for select in source.selects:
+        if select.is_star:
+            continue
         if isinstance(select, exp.Alias):
             aliases[select.alias] = select.this
-        else:
+        elif select.name:
             aliases[select.name] = select
 
-    def _replace_alias(column: exp.Expr) -> exp.Expr:
-        if isinstance(column, exp.Column) and column.name in aliases:
+    predicate = predicate.copy()
+    for column in list(find_all_in_scope(predicate, exp.Column)):
+        if (table is None or column.table == table) and column.name in aliases:
             replaced = aliases[column.name].copy()
             if isinstance(replaced, OPERATOR_EXPRESSIONS) and isinstance(
                 column.parent, OPERATOR_EXPRESSIONS
             ):
                 replaced = exp.paren(replaced, copy=False)
-            return replaced
-        return column
+            if column is predicate:
+                return replaced
+            column.replace(replaced)
 
-    return predicate.transform(_replace_alias)
+    return predicate
