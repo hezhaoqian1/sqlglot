@@ -385,6 +385,7 @@ class Parser:
         "_chunk_index",
         "_tokens_size",
         "_node_count",
+        "_prior_depth",
     )
 
     FUNCTIONS: t.ClassVar[dict[str, t.Callable]] = {
@@ -2063,6 +2064,7 @@ class Parser:
         self._chunk_ends: dict[int, int] = {}
         self._chunk_index: i64 = 0
         self._node_count: int = 0
+        self._prior_depth: int = 0
 
     def reset(self) -> None:
         self.sql = ""
@@ -2079,6 +2081,7 @@ class Parser:
         self._chunk_ends.clear()
         self._chunk_index = 0
         self._node_count = 0
+        self._prior_depth = 0
 
     def _advance(self, times: i64 = 1) -> None:
         index = self._index + times
@@ -2552,7 +2555,8 @@ class Parser:
             # A dropped column named after a keyword, like `any` or `charset`, is only a name
             name = (
                 None
-                if self._curr.text.upper() in self.NO_PAREN_FUNCTION_PARSERS
+                if (upper := self._curr.text.upper()) in self.NO_PAREN_FUNCTION_PARSERS
+                or (self._prior_depth and upper == "PRIOR")
                 else self._parse_column()
             ) or self._parse_id_var()
             tables = (
@@ -5916,12 +5920,11 @@ class Parser:
         return self.expression(exp.Qualify(this=self._parse_disjunction()))
 
     def _parse_connect_with_prior(self) -> exp.Expr | None:
-        self.NO_PAREN_FUNCTION_PARSERS["PRIOR"] = lambda self: self.expression(
-            exp.Prior(this=self._parse_bitwise())
-        )
-        connect = self._parse_disjunction()
-        self.NO_PAREN_FUNCTION_PARSERS.pop("PRIOR")
-        return connect
+        self._prior_depth += 1
+        try:
+            return self._parse_disjunction()
+        finally:
+            self._prior_depth -= 1
 
     def _parse_connect(self, skip_start_token: bool = False) -> exp.Connect | None:
         if skip_start_token:
@@ -7301,7 +7304,10 @@ class Parser:
             token = self._prev
             comments = self._prev_comments
 
-            if parts is None and token.text.upper() in self.NO_PAREN_FUNCTION_PARSERS:
+            if parts is None and (
+                (upper := token.text.upper()) in self.NO_PAREN_FUNCTION_PARSERS
+                or (self._prior_depth and upper == "PRIOR")
+            ):
                 self._retreat(index)
                 return None
 
@@ -7680,12 +7686,14 @@ class Parser:
         parser = self.NO_PAREN_FUNCTION_PARSERS.get(upper)
         if (
             optional_parens
-            and parser
+            and (parser or (self._prior_depth and upper == "PRIOR"))
             and token_type not in self.INVALID_FUNC_NAME_TOKENS
             and not after_dot
         ):
             self._advance()
-            return self._parse_window(parser(self))
+            return self._parse_window(
+                parser(self) if parser else self.expression(exp.Prior(this=self._parse_bitwise()))
+            )
 
         if self._next.token_type != TokenType.L_PAREN:
             if optional_parens and token_type in self.NO_PAREN_FUNCTIONS and not after_dot:
