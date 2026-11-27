@@ -418,20 +418,65 @@ def _mergeable(
                 stack.extend((node.expression, node.this))
         return False
 
-    def _outer_join_blocks_merge(projections: dict[str, exp.Expr]) -> bool:
+    def _is_null_extended() -> bool:
         node: exp.Expr = source
         joins = node.args.get("joins", [])
         while True:
-            if (isinstance(node, exp.Join) and node.side in ("LEFT", "FULL")) or any(
-                j.side in ("RIGHT", "FULL") for j in joins
+            if (
+                (isinstance(node, exp.Join) and node.side in ("LEFT", "FULL"))
+                or (
+                    isinstance(node, exp.Lateral)
+                    and (node.args.get("cross_apply") is False or bool(node.args.get("outer")))
+                )
+                or any(j.side in ("RIGHT", "FULL") for j in joins)
             ):
-                break
+                return True
             if node is outer or not node.parent:
                 return False
             # Include later joins and enclosing parenthesized joins that null-extend this source.
             start = node.index + 1 if node.arg_key == "joins" and node.index is not None else 0
             joins = node.parent.args.get("joins", [])[start:]
             node = node.parent
+
+    def _where_blocks_merge() -> bool:
+        where = inner_select.args.get("where")
+        if not where or not where.this:
+            return False
+
+        if isinstance(from_or_join, exp.Join):
+            if (
+                from_or_join.side
+                or from_or_join.is_semi_or_anti_join
+                or from_or_join.args.get("using")
+                or from_or_join.method
+                or from_or_join.kind not in ("", "INNER", "CROSS")
+                or from_or_join.args.get("match_condition")
+                or isinstance(from_or_join.this, exp.Lateral)
+            ):
+                return True
+
+            if not _is_null_extended():
+                return False
+
+            if (
+                not _can_merge_where_into_on(outer, from_or_join)
+                or where.find(exp.Query)
+                or _has_unqualified_in_scope_column(where.this)
+            ):
+                return True
+
+            inner_from = inner_select.args.get("from_")
+            inner_from_alias = inner_from.alias_or_name if inner_from else ""
+            if not inner_from_alias:
+                return True
+
+            return not (_in_scope_table_names(where.this) <= {inner_from_alias})
+
+        return _is_null_extended()
+
+    def _outer_join_blocks_merge(projections: dict[str, exp.Expr]) -> bool:
+        if not _is_null_extended():
+            return False
 
         referenced = {c.name for c in outer_scope.columns if c.table == inner_name}
         return any(
@@ -456,16 +501,7 @@ def _mergeable(
         )
         or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
         or (isinstance(from_or_join, exp.Join) and inner_select.args.get("joins"))
-        or (
-            isinstance(from_or_join, exp.Join)
-            and inner_select.args.get("where")
-            and from_or_join.side in ("FULL", "LEFT", "RIGHT")
-        )
-        or (
-            isinstance(from_or_join, exp.From)
-            and inner_select.args.get("where")
-            and any(j.side in ("FULL", "RIGHT") for j in outer_args.get("joins", []))
-        )
+        or _where_blocks_merge()
         or (inner_select.args.get("order") and outer_scope.is_set_operation)
         or isinstance(seq_get(inner_select.expressions, 0), exp.QueryTransform)
     ):
@@ -773,6 +809,53 @@ def _must_wrap(expression: exp.Expr, column: exp.Column) -> bool:
     return not isinstance(expression, SAFE_TO_REPLACE_UNWRAPPED)
 
 
+def _is_comma_join(join: exp.Join) -> bool:
+    return not any(join.args.get(k) for k in exp.Join.QUALIFIERS) and not (
+        isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+    )
+
+
+def _can_merge_where_into_on(outer: exp.Expr, join: exp.Join) -> bool:
+    return (
+        join.parent is outer
+        and not _is_comma_join(join)
+        and not join.side
+        and not join.method
+        and join.kind in ("", "INNER", "CROSS")
+        and not join.args.get("using")
+        and not join.args.get("match_condition")
+        and not isinstance(join.this, exp.Lateral)
+    )
+
+
+def _in_scope_table_names(expression: exp.Expr) -> set[str]:
+    tables = {
+        node.table if isinstance(node, exp.Column) else node.name
+        for node in find_all_in_scope(expression, exp.Column, exp.TableColumn)
+    }
+    tables.discard("")
+    return tables
+
+
+def _has_unqualified_in_scope_column(expression: exp.Expr) -> bool:
+    return any(not col.table for col in find_all_in_scope(expression, exp.Column))
+
+
+def _join_available_sources(expression: exp.Expr, target_join: exp.Join) -> set[str]:
+    from_ = expression.args.get("from_")
+    sources = {from_.alias_or_name} if from_ and from_.alias_or_name else set()
+
+    for join in expression.args.get("joins") or ():
+        if _is_comma_join(join):
+            sources = {join.alias_or_name} if join.alias_or_name else set()
+        elif join.alias_or_name:
+            sources.add(join.alias_or_name)
+        if join is target_join:
+            break
+
+    return sources
+
+
 def _merge_where(outer_scope: Scope, inner_scope: Scope, from_or_join: FromOrJoin) -> None:
     """
     Merge WHERE clause of inner query into outer query.
@@ -788,21 +871,18 @@ def _merge_where(outer_scope: Scope, inner_scope: Scope, from_or_join: FromOrJoi
 
     expression = outer_scope.expression
 
-    if isinstance(from_or_join, exp.Join):
-        # Merge predicates from an outer join to the ON clause
-        # if it only has columns that are already joined
-        from_ = expression.args.get("from_")
-        sources = {from_.alias_or_name} if from_ else set()
+    if (
+        isinstance(from_or_join, exp.Join)
+        and _can_merge_where_into_on(expression, from_or_join)
+        and not where.find(exp.Query)
+        and not _has_unqualified_in_scope_column(where.this)
+    ):
+        # Merge predicates from a join's inner WHERE into its ON clause
+        # if all in-scope table references are already joined.
+        sources = _join_available_sources(expression, from_or_join)
 
-        for join in expression.args["joins"]:
-            source = join.alias_or_name
-            sources.add(source)
-            if source == from_or_join.alias_or_name:
-                break
-
-        if exp.column_table_names(where.this) <= sources:
+        if _in_scope_table_names(where.this) <= sources:
             from_or_join.on(where.this, copy=False)
-            from_or_join.set("on", from_or_join.args.get("on"))
             return
 
     t.cast(exp.Select, expression).where(where.this, copy=False)
