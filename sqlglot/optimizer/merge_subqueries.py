@@ -8,7 +8,6 @@ from itertools import chain
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.helpers import (
-    has_implicit_grouping,
     is_implicit_group_by_all,
     projection_has_aggregate,
 )
@@ -288,25 +287,49 @@ def _mergeable(
     def _window_projection_blocks_merge(window_aliases: set[str]) -> bool:
         """A window function's result depends on the full row set it sees, so merging the
         subquery into the outer query is unsafe when:
-          - the outer query filters or joins (WHERE/JOIN), which changes that row set,
-          - the outer query infers grouping keys from its projections (GROUP BY ALL or AUTO), or
-          - a window column is referenced in an operation that isn't pushed down
-            (GROUP BY, ORDER BY, HAVING, aggregate).
+          - the outer query filters, joins, groups, aggregates, samples, or expands rows,
+            which changes the row set seen by the window function, or
+          - a window column is referenced in a clause/context where inlining a window is
+            invalid or changes semantics (GROUP BY, ORDER BY, HAVING, QUALIFY, DISTINCT ON,
+            aggregate, window, lambda, or nested subquery).
         """
         if not window_aliases:
             return False
 
-        if outer_args.get("where") or outer_args.get("joins"):
-            return True
-
-        if has_implicit_grouping(t.cast(exp.Select, outer)):
+        if any(
+            outer_args.get(arg)
+            for arg in (
+                "where",
+                "joins",
+                "laterals",
+                "sample",
+                "prewhere",
+                "connect",
+                "match",
+                "group",
+                "having",
+            )
+        ) or any(
+            projection_has_aggregate(s) or find_in_scope(s, *exp.SET_RETURNING_FUNCTIONS)
+            for s in t.cast(exp.Select, outer).selects
+        ):
             return True
 
         return any(
-            column.table == inner_name
-            and column.name in window_aliases
-            and column.find_ancestor(exp.Group, exp.Order, exp.Having, exp.AggFunc)
-            for column in outer_scope.columns
+            column.name in window_aliases
+            and column.find_ancestor(
+                exp.Group,
+                exp.Order,
+                exp.Having,
+                exp.Qualify,
+                exp.Distinct,
+                exp.AggFunc,
+                exp.Window,
+                exp.Lambda,
+                exp.Select,
+            )
+            is not outer
+            for column in outer_scope.source_columns(inner_name)
         )
 
     def _literal_group_unmergeable(number_literal_aliases: set[str]) -> bool:
@@ -490,6 +513,7 @@ def _mergeable(
         or not isinstance(inner_select, exp.Select)
         or any(v for k, v in inner_select.args.items() if k in UNMERGABLE_ARGS)
         or inner_select.args.get("from_") is None
+        or source.args.get("sample")
         or outer_scope.pivots
         # Merging can move filters and projections across row pairing and padding.
         or any(
