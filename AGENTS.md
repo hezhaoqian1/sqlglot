@@ -519,3 +519,5 @@ When arguments are not supported do this:
 ### 12. Ensure Test Validity
 
 - Make sure all tests added to tests/dialects/*.py actually run in the relevant databases, such as snowflake or duckdb
+
+**Subagent Policy (2026-11-29)**: 每个角色一个长期会话，**不按时间轮换**；只有上下文吃紧、连续两轮零产出、角色换赛道这三种情况才换，换之前在 MEMORY.md 写交接。详见 `D:oss-labsSUBAGENT_POLICY.md`。
