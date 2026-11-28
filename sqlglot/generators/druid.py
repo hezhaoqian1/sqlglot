@@ -26,5 +26,13 @@ class DruidGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.CurrentTimestamp: lambda *_: "CURRENT_TIMESTAMP",
         exp.Mod: mod_func_sql,
-        exp.Array: lambda self, e: f"ARRAY[{self.expressions(e)}]",
     }
+
+    def array_sql(self, expression: exp.Array) -> str:
+        if (
+            len(expression.expressions) == 1
+            and isinstance(expression.expressions[0], (exp.Query, exp.Values))
+            and not expression.args.get("value_constructor")
+        ):
+            return self.func("ARRAY", expression.expressions[0])
+        return f"ARRAY[{self.expressions(expression)}]"

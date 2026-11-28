@@ -158,7 +158,7 @@ def unnest(select, parent_select, next_alias_name):
 
         return
 
-    if find_in_scope(select, exp.Limit, exp.Offset):
+    if find_in_scope(select, exp.Limit, exp.Offset, exp.Fetch):
         return
 
     if isinstance(predicate, exp.Any):

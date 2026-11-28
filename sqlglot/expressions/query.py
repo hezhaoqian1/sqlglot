@@ -706,6 +706,7 @@ class Join(Expression):
         "directed": False,
         "expressions": False,
         "pivots": False,
+        "joins": False,
     }
 
     QUALIFIERS: t.ClassVar[tuple[str, ...]] = ("on", "using", "side", "kind", "method", "nearest")

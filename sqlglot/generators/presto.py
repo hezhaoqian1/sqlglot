@@ -333,7 +333,13 @@ class PrestoGenerator(generator.Generator):
         exp.ArgMin: rename_func("MIN_BY"),
         exp.Array: transforms.preprocess(
             [transforms.inherit_struct_field_names],
-            generator=lambda self, e: f"ARRAY[{self.expressions(e, flat=True)}]",
+            generator=lambda self, e: (
+                self.func("ARRAY", e.expressions[0])
+                if len(e.expressions) == 1
+                and isinstance(e.expressions[0], (exp.Query, exp.Values))
+                and not e.args.get("value_constructor")
+                else f"ARRAY[{self.expressions(e, flat=True)}]"
+            ),
         ),
         exp.ArrayAny: rename_func("ANY_MATCH"),
         exp.ArrayConcat: rename_func("CONCAT"),

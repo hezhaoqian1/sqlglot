@@ -112,9 +112,9 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
 
                     # Sources nested inside a parenthesized join tree (e.g. FROM (x RIGHT JOIN y))
                     # can be null-extended by joins inside that subtree and must not receive outer WHERE filters.
-                    in_nested_join = False
+                    in_nested_join = bool(parent.args.get("joins"))
                     cursor: exp.Expr | None = node
-                    while cursor is not None and cursor is not parent:
+                    while not in_nested_join and cursor is not None and cursor is not parent:
                         if cursor is not node or isinstance(cursor, exp.Table):
                             if cursor.args.get("joins"):
                                 in_nested_join = True

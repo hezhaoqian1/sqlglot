@@ -72,6 +72,8 @@ def eliminate_joins(expression: E) -> E:
                 or join.method == "POSITIONAL"
                 or join.kind == "PASTE"
                 or join.args.get("nearest")
+                or join.args.get("joins")
+                or join.this.args.get("joins")
             ):
                 continue
 

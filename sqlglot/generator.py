@@ -3112,6 +3112,11 @@ class Generator:
 
         this = expression.this
         this_sql = self.sql(this)
+        if expression.args.get("joins"):
+            nested_joins = self.indent(
+                self.expressions(expression, key="joins", sep="", flat=True), skip_first=True
+            )
+            this_sql = f"{this_sql}{nested_joins}"
 
         exprs = self.expressions(expression)
         if exprs:
@@ -3932,6 +3937,8 @@ class Generator:
             if not isinstance(expression.this, exp.Paren):
                 this = self.wrap(this)
             return f"ANY{this}"
+        if isinstance(expression.this, (exp.Cast, exp.Binary, exp.Bracket, exp.Dot)):
+            this = self.wrap(this)
         return f"ANY {this}"
 
     def exists_sql(self, expression: exp.Exists) -> str:

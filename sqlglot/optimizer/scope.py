@@ -958,6 +958,16 @@ def _is_semi_or_anti_join_rhs(node: exp.Expr) -> bool:
     return isinstance(parent, exp.Join) and parent.is_semi_or_anti_join
 
 
+def _extend_join_targets(expressions: list[exp.Expr], joins: t.Sequence[exp.Join] | None) -> None:
+    if not joins:
+        return
+    queue = list(joins)
+    for join in queue:
+        expressions.append(join.this)
+        if nested := join.args.get("joins"):
+            queue.extend(nested)
+
+
 def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     sources: dict[str, exp.Table | Scope] = {}
 
@@ -967,8 +977,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     if from_:
         expressions.append(from_.this)
 
-    for join in scope.expression.args.get("joins") or []:
-        expressions.append(join.this)
+    _extend_join_targets(expressions, scope.expression.args.get("joins"))
 
     if isinstance(scope.expression, (exp.Table, exp.Subquery)):
         # A Subquery-rooted scope, e.g., the FROM clause of a DML statement, a DDL source or
@@ -999,7 +1008,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
             # Make sure to not include the joins twice
             if expression is not scope.expression:
-                expressions.extend(join.this for join in expression.args.get("joins") or [])
+                _extend_join_targets(expressions, expression.args.get("joins"))
 
             continue
 
@@ -1019,12 +1028,12 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             scopes = scope.derived_table_scopes
             if node is not scope.expression:
                 # The scope expression's own joins were already added above
-                expressions.extend(join.this for join in node.args.get("joins") or [])
+                _extend_join_targets(expressions, node.args.get("joins"))
         else:
             # Makes sure we check for possible sources in nested table constructs
             expressions.append(node.this)
             if node is not scope.expression:
-                expressions.extend(join.this for join in node.args.get("joins") or [])
+                _extend_join_targets(expressions, node.args.get("joins"))
             continue
 
         child_scope: Scope | None = None

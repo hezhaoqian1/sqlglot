@@ -9,7 +9,7 @@ from sqlglot.dialects.dialect import (
     no_pivot_sql,
     rename_func,
     weekstart_unit_to_str,
-    inline_array_sql,
+    inline_array_unless_query,
     property_sql,
     var_map_sql,
 )
@@ -108,7 +108,7 @@ class StarRocksGenerator(MySQLGenerator):
         },
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
-        exp.Array: inline_array_sql,
+        exp.Array: inline_array_unless_query,
         exp.ArrayAgg: rename_func("ARRAY_AGG"),
         # a <@ b (ArrayContainedBy) is equivalent to ARRAY_CONTAINS_ALL(b, a)
         exp.ArrayContainedBy: lambda self, e: self.func("ARRAY_CONTAINS_ALL", e.expression, e.this),

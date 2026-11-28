@@ -831,10 +831,23 @@ class ClickHouseParser(parser.Parser):
                     ):
                         node = node.this
                     if isinstance(node, exp.Table) and node.parts and not node.args.get("joins"):
+                        table_alias = node.args.get("alias")
+                        alias_comments = table_alias.comments if table_alias is not None else None
                         col = node.to_column()
                         if node.comments:
-                            col.add_comments(node.comments)
+                            target = col.this if isinstance(col, exp.Alias) else col
+                            target.add_comments(node.comments)
+                        if alias_comments:
+                            col.add_comments(alias_comments)
                         node.replace(col)
+                    if isinstance(operand, exp.Bracket) and (
+                        bracket_alias := operand.args.pop("alias", None)
+                    ):
+                        aliased = exp.Alias(alias=bracket_alias.this)
+                        operand.replace(aliased)
+                        aliased.set("this", operand)
+                        if bracket_alias.comments:
+                            aliased.add_comments(bracket_alias.comments)
 
         return join
 

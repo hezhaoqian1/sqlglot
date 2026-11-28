@@ -399,6 +399,7 @@ class Parser:
         "_tokens_size",
         "_node_count",
         "_prior_depth",
+        "_failed_nested_join_indices",
     )
 
     FUNCTIONS: t.ClassVar[dict[str, t.Callable]] = {
@@ -1590,7 +1591,13 @@ class Parser:
     RESERVED_CONSTRAINT_KINDS: t.ClassVar[set[str]] = set()
 
     NO_PAREN_FUNCTION_PARSERS: t.ClassVar = {
-        "ANY": lambda self: self.expression(exp.Any(this=self._parse_bitwise())),
+        "ANY": lambda self: self.expression(
+            exp.Any(
+                this=self._parse_type()
+                if self._curr.token_type == TokenType.L_PAREN
+                else self._parse_bitwise()
+            )
+        ),
         "CASE": lambda self: self._parse_case(),
         "CONNECT_BY_ROOT": lambda self: self.expression(
             exp.ConnectByRoot(this=self._parse_column())
@@ -2185,6 +2192,7 @@ class Parser:
         self._chunk_index: i64 = 0
         self._node_count: int = 0
         self._prior_depth: int = 0
+        self._failed_nested_join_indices: set[int] = set()
 
     def reset(self) -> None:
         self.sql = ""
@@ -2202,6 +2210,7 @@ class Parser:
         self._chunk_index = 0
         self._node_count = 0
         self._prior_depth = 0
+        self._failed_nested_join_indices.clear()
 
     def _advance(self, times: i64 = 1) -> None:
         index = self._index + times
@@ -5141,7 +5150,11 @@ class Parser:
             not unconditioned
             and not kwargs.get("match_condition")
             and kwargs["this"] is not None
-            and "joins" in kwargs["this"].arg_types
+            and (
+                "joins" in kwargs["this"].arg_types
+                or isinstance(kwargs["this"], (exp.Values, exp.Unnest, exp.Lateral, exp.Final))
+            )
+            and (alias_tokens is not None or self._index not in self._failed_nested_join_indices)
         ):
             index = self._index
             error_count = len(self.errors)
@@ -5154,13 +5167,20 @@ class Parser:
                 kwargs["using"] = self._parse_using_identifiers()
             else:
                 joins = None
+                if alias_tokens is None:
+                    self._failed_nested_join_indices.add(index)
                 del self.errors[error_count:]
                 self._node_count = node_count
                 self._retreat(index)
 
             if joins:
-                existing_joins = kwargs["this"].args.get("joins")
-                kwargs["this"].set("joins", [*existing_joins, *joins] if existing_joins else joins)
+                if "joins" in kwargs["this"].arg_types:
+                    existing_joins = kwargs["this"].args.get("joins")
+                    kwargs["this"].set(
+                        "joins", [*existing_joins, *joins] if existing_joins else joins
+                    )
+                else:
+                    kwargs["joins"] = joins
 
         kwargs["pivots"] = self._parse_pivots()
 
@@ -6741,6 +6761,27 @@ class Parser:
             expression.set("negate", True)
             return this
 
+        if isinstance(expression, (exp.RegexpLike, exp.RegexpILike, exp.SimilarTo)):
+            rhs = expression.expression
+            parent_bin: exp.Binary | None = None
+            leaf: exp.Expr | None = rhs
+            while isinstance(leaf, exp.Binary):
+                parent_bin = leaf
+                leaf = leaf.this
+
+            flipped: exp.Expr | None = None
+            if isinstance(leaf, exp.All):
+                flipped = self.expression(exp.Any(this=leaf.this), comments=leaf.comments)
+            elif isinstance(leaf, exp.Any):
+                flipped = self.expression(exp.All(this=leaf.this), comments=leaf.comments)
+
+            if flipped is not None:
+                expression.set("expression", flipped)
+                if parent_bin is not None:
+                    negated = self.expression(exp.Paren(this=self.expression(exp.Not(this=this))))
+                    parent_bin.set("this", negated)
+                    return rhs
+
         return self.expression(exp.Not(this=this))
 
     def _parse_is(self, this: exp.Expr | None) -> exp.Expr | None:
@@ -8081,9 +8122,9 @@ class Parser:
                 ):
                     # Backtrack one token since we've consumed the L_PAREN here. Instead, we'd like
                     # to parse "<op> [ANY | ALL | SOME] (...)" as a whole into an exp.Tuple,
-                    # exp.Paren, or subquery expression.
+                    # exp.Paren, or subquery expression without swallowing trailing binary operators.
                     self._advance(-1)
-                    expr = self._parse_bitwise()
+                    expr = self._parse_type()
                     if subquery_predicate is exp.All:
                         subquery_comments: list[str] = []
                         while (
@@ -10875,9 +10916,32 @@ class Parser:
         if not node:
             return node
 
-        lambda_types: dict[str, exp.DataType | bool] = {
-            e.name: e.args.get("to") or False for e in expressions if e and e.name
-        }
+        strategy = self.dialect.NORMALIZATION_STRATEGY.value
+
+        def _lambda_key(ident: exp.Expr) -> str:
+            target = ident.this if isinstance(ident, exp.Cast) else ident
+            if not target:
+                return ""
+            name = target.name
+            if not name:
+                return ""
+            if strategy == "CASE_SENSITIVE":
+                return name
+            if strategy in (
+                "CASE_INSENSITIVE",
+                "CASE_INSENSITIVE_UPPERCASE",
+                "CASE_INSENSITIVE_EXCEPT_TABLES",
+            ):
+                return name.lower()
+            if isinstance(target, exp.Identifier) and target.quoted:
+                return name
+            return name.upper() if strategy == "UPPERCASE" else name.lower()
+
+        lambda_types: dict[str, exp.DataType | bool] = {}
+        for e in expressions:
+            if e and (key := _lambda_key(e)):
+                to = e.args.get("to")
+                lambda_types[key] = to if isinstance(to, exp.DataType) else False
         if not lambda_types:
             return node
 
@@ -10905,7 +10969,7 @@ class Parser:
                 continue
 
             if isinstance(current, exp.Lambda):
-                shadowed = {e.name for e in current.expressions if e and e.name}
+                shadowed = {key for e in current.expressions if e and (key := _lambda_key(e))}
                 if shadowed:
                     active_types = {k: v for k, v in active_types.items() if k not in shadowed}
                     if not active_types:
@@ -10919,7 +10983,7 @@ class Parser:
             if isinstance(current, exp.Column):
                 parts = current.parts
                 if parts:
-                    typ = active_types.get(parts[0].name)
+                    typ = active_types.get(_lambda_key(parts[0]))
                     if typ is not None:
                         replacement = _build_ref(parts, typ, current.comments)
             elif isinstance(current, exp.Dot):
@@ -10934,7 +10998,7 @@ class Parser:
                     and base.parts
                     and all(isinstance(d.expression, exp.Expr) for d in dots)
                 ):
-                    typ = active_types.get(base.parts[0].name)
+                    typ = active_types.get(_lambda_key(base.parts[0]))
                     if typ is not None:
                         dot_comments = list(base.comments) if base.comments else []
                         extra_parts: list[exp.Expr] = []

@@ -7,7 +7,7 @@ from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     arg_max_or_min_no_count,
     array_sort_order,
-    inline_array_sql,
+    inline_array_unless_query,
     jarowinkler_similarity,
     json_extract_segments,
     json_path_key_only_name,
@@ -311,7 +311,7 @@ class ClickHouseGenerator(generator.Generator):
         exp.ArrayMin: rename_func("arrayMin"),
         exp.ArgMax: arg_max_or_min_no_count("argMax"),
         exp.ArgMin: arg_max_or_min_no_count("argMin"),
-        exp.Array: inline_array_sql,
+        exp.Array: inline_array_unless_query,
         exp.BitwiseAndAgg: rename_func("groupBitAnd"),
         exp.BitwiseOrAgg: rename_func("groupBitOr"),
         exp.BitwiseXorAgg: rename_func("groupBitXor"),

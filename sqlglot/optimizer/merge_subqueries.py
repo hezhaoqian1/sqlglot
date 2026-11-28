@@ -525,6 +525,13 @@ def _mergeable(
         )
         or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
         or (isinstance(from_or_join, exp.Join) and inner_select.args.get("joins"))
+        or _has_nested_from_joins(inner_select)
+        or inner_select.args["from_"].this.alias_or_name not in inner_scope.sources
+        or (
+            source.args.get("joins")
+            and "joins" not in inner_select.args["from_"].this.arg_types
+            and not isinstance(source.parent, exp.Join)
+        )
         or _where_blocks_merge()
         or (inner_select.args.get("order") and outer_scope.is_set_operation)
         or isinstance(seq_get(inner_select.expressions, 0), exp.QueryTransform)
@@ -688,6 +695,19 @@ def _rename_inner_sources(
         inner_scope.rename_source(conflict, new_name)
 
 
+def _has_nested_from_joins(select: exp.Select) -> bool:
+    from_ = select.args.get("from_")
+    node: exp.Expr | None = from_.this if from_ else None
+    while node is not None:
+        if node.args.get("joins"):
+            return True
+        if isinstance(node, (exp.Subquery, exp.Final)) and not isinstance(node.this, exp.Query):
+            node = node.this
+        else:
+            break
+    return False
+
+
 def _merge_from(
     outer_scope: Scope,
     inner_scope: Scope,
@@ -698,7 +718,18 @@ def _merge_from(
     Merge FROM clause of inner query into outer query.
     """
     new_subquery = inner_scope.expression.args["from_"].this
-    new_subquery.set("joins", node_to_replace.args.get("joins"))
+    outer_joins = node_to_replace.args.get("joins")
+    if outer_joins:
+        if "joins" in new_subquery.arg_types:
+            existing_joins = new_subquery.args.get("joins")
+            new_subquery.set(
+                "joins", [*existing_joins, *outer_joins] if existing_joins else outer_joins
+            )
+        elif isinstance(node_to_replace.parent, exp.Join):
+            existing_joins = node_to_replace.parent.args.get("joins")
+            node_to_replace.parent.set(
+                "joins", [*outer_joins, *existing_joins] if existing_joins else outer_joins
+            )
     node_to_replace.replace(new_subquery)
     for join_hint in outer_scope.join_hints:
         tables = join_hint.find_all(exp.Table)

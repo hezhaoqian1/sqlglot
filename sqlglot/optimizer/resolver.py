@@ -387,7 +387,17 @@ class Resolver:
         from_ = args.get("from_")
         sources = [from_.this if from_ else expression]
 
-        for join in args["joins"][: t.cast(int, join_ancestor.index) + 1]:
+        target_join: exp.Expr | None = join_ancestor
+        while target_join is not None and target_join.parent is not expression:
+            target_join = target_join.parent
+        stop_index = (
+            t.cast(int, target_join.index) + 1
+            if isinstance(target_join, exp.Join) and target_join.parent is expression
+            else len(args["joins"])
+        )
+
+        pending_joins: list[exp.Join] = []
+        for join in args["joins"][:stop_index]:
             if join_group and not (
                 join.args.get("on")
                 or join.args.get("using")
@@ -396,23 +406,30 @@ class Resolver:
                 or join.kind
             ):
                 sources.clear()
+                pending_joins.clear()
 
-            # An earlier SEMI/ANTI join's table is only visible within its own ON clause
-            if join is join_ancestor or not join.is_semi_or_anti_join:
-                sources.append(join.this)
+            pending_joins.append(join)
 
         available_sources = {}
-        while sources:
+        while sources or pending_joins:
+            if pending_joins:
+                join = pending_joins.pop()
+                # An earlier SEMI/ANTI join's table is only visible within its own ON clause
+                if join is join_ancestor or not join.is_semi_or_anti_join:
+                    sources.append(join.this)
+                    pending_joins.extend(join.args.get("joins") or [])
+                continue
+
             source = sources.pop()
             if name := source.alias_or_name:
                 available_sources[name] = self.get_source_columns(name)
+                if source is not expression:
+                    pending_joins.extend(source.args.get("joins") or [])
             elif isinstance(source, exp.Subquery):
                 sources.append(source.this)
-                sources.extend(
-                    join.this
-                    for join in source.this.args.get("joins") or []
-                    if not join.is_semi_or_anti_join
-                )
+                if source is not expression:
+                    pending_joins.extend(source.args.get("joins") or [])
+                pending_joins.extend(source.this.args.get("joins") or [])
 
         return available_sources
 

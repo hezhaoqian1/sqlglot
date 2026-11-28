@@ -259,6 +259,12 @@ def _is_nonnull_constant(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.NONNULL_CONSTANTS) or _is_date_literal(expression)
 
 
+def _starts_with_subquery_predicate(expression: exp.Expr | None) -> bool:
+    while isinstance(expression, (exp.Binary, exp.Cast)):
+        expression = expression.this
+    return isinstance(expression, exp.SubqueryPredicate)
+
+
 def _is_constant(expression: exp.Expr) -> bool:
     expr = expression.this if isinstance(expression, exp.Neg) else expression
     return isinstance(expr, exp.CONSTANTS) or _is_date_literal(expr)
@@ -1704,7 +1710,7 @@ class Simplifier:
             if (
                 (l_column and not r_column)
                 or (r_const and not l_const)
-                or isinstance(r, exp.SubqueryPredicate)
+                or _starts_with_subquery_predicate(r)
             ):
                 return expression
             if (r_column and not l_column) or (l_const and not r_const) or (gen(l) > gen(r)):

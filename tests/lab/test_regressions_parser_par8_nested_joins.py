@@ -193,27 +193,33 @@ class TestParserPar8NestedJoins(unittest.TestCase):
         )
         self.assertEqual(len(incomplete_paren.args["joins"][0].this.this.args["joins"]), 1)
 
-    def test_no_undeclared_joins_on_lateral_values_final(self) -> None:
-        # Outer join targets without "joins" in arg_types must never silently drop inner joins
-        # or emit mangled `(VALUES ...) CROSS JOIN c AS b(x)` SQL.
-        for dialect, sql in (
-            (
-                "duckdb",
-                "SELECT a.x, b.x, c.x FROM a LEFT JOIN LATERAL (SELECT a.x) AS b CROSS JOIN c ON a.x = b.x",
-            ),
-            (
-                "duckdb",
-                "SELECT a.x, b.x, c.x FROM a LEFT JOIN (VALUES (1)) AS b(x) CROSS JOIN c ON a.x = b.x",
-            ),
-            ("clickhouse", "SELECT * FROM a LEFT JOIN b FINAL CROSS JOIN c ON a.x = b.x"),
+    def test_nested_joins_on_lateral_values_unnest_final(self) -> None:
+        # Outer join targets without "joins" in their own arg_types (Values, Unnest,
+        # Lateral, Final) attach nested joins onto exp.Join.args["joins"] so they
+        # neither pollute UDTF child scopes nor emit mangled `(VALUES ...) CROSS JOIN c AS b(x)`.
+        for sql in (
+            "SELECT a.x, b.x, c.x FROM a LEFT JOIN LATERAL (SELECT a.x) AS b CROSS JOIN c ON a.x = b.x",
+            "SELECT a.x, b.x, c.x FROM a LEFT JOIN (VALUES (1), (2)) AS b(x) CROSS JOIN c ON a.x = b.x",
+            "SELECT a.x, b.x, c.x FROM a LEFT JOIN UNNEST([1, 2]) AS b(x) CROSS JOIN c ON a.x = b.x",
+            "SELECT a.x, b.x, c.x FROM a LEFT JOIN (VALUES (1), (2)) AS b(x) INNER JOIN c ON b.x = c.x ON a.x = b.x",
         ):
-            with self.subTest(dialect=dialect, sql=sql):
-                parsed = parse_one(sql, read=dialect, error_level=ErrorLevel.RAISE)
-                outer_this = parsed.args["joins"][0].this
-                self.assertNotIn("joins", outer_this.args)
-                out = parsed.sql(dialect)
-                self.assertIn("CROSS JOIN c", out)
-                self.assertNotIn("CROSS JOIN c AS b", out)
+            with self.subTest(dialect="duckdb", sql=sql):
+                orig = self._exec_sorted(sql)
+                parsed = parse_one(sql, read="duckdb", error_level=ErrorLevel.RAISE)
+                self.assertEqual(len(parsed.args["joins"]), 1)
+                outer = parsed.args["joins"][0]
+                self.assertNotIn("joins", outer.this.args)
+                self.assertEqual(len(outer.args["joins"]), 1)
+                out = parsed.sql("duckdb")
+                self.assertEqual(out, sql)
+                self.assertEqual(self._exec_sorted(out), orig)
+
+        ch_sql = "SELECT * FROM a LEFT JOIN b FINAL CROSS JOIN c ON a.x = b.x"
+        ch_parsed = parse_one(ch_sql, read="clickhouse", error_level=ErrorLevel.RAISE)
+        self.assertEqual(len(ch_parsed.args["joins"]), 1)
+        self.assertNotIn("joins", ch_parsed.args["joins"][0].this.args)
+        self.assertEqual(len(ch_parsed.args["joins"][0].args["joins"]), 1)
+        self.assertEqual(ch_parsed.sql("clickhouse"), ch_sql)
 
     def test_speculative_nested_join_retreat_does_not_duplicate_errors(self) -> None:
         for dialect, sql in (

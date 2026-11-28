@@ -1803,9 +1803,6 @@ class DuckDBGenerator(generator.Generator):
         exp.PercentileDisc: rename_func("QUANTILE_DISC"),
         exp.Pivot: transforms.preprocess([_unqualify_pivot_columns]),
         exp.PreviousDay: _day_navigation_sql,
-        exp.RegexpILike: lambda self, e: self.func(
-            "REGEXP_MATCHES", e.this, e.expression, exp.Literal.string("i")
-        ),
         exp.RegexpSplit: rename_func("STR_SPLIT_REGEX"),
         exp.RegrValx: _regr_val_sql,
         exp.RegrValy: _regr_val_sql,
@@ -3610,10 +3607,26 @@ class DuckDBGenerator(generator.Generator):
 
         return self.sql(result)
 
+    def _starts_with_quantifier(self, expression: exp.Expr | None) -> bool:
+        while isinstance(expression, (exp.Binary, exp.Cast)):
+            expression = expression.this
+        return isinstance(expression, (exp.All, exp.Any))
+
     def regexplike_sql(self, expression: exp.RegexpLike) -> str:
         this = expression.this
         pattern = expression.expression
         flag = expression.args.get("flag")
+
+        if self._starts_with_quantifier(pattern) and not expression.args.get("full_match"):
+            if not flag:
+                return self.binary(expression, "~")
+
+            flags = flag.name if flag.is_string else ""
+            if not flag.is_string or set(flags) - {"i", "c"}:
+                self.unsupported("Only the case flags 'i' and 'c' are supported for ~ in DuckDB")
+                return self.binary(expression, "~")
+
+            return self.binary(expression, "~*" if flags.rfind("i") > flags.rfind("c") else "~")
 
         if expression.args.get("full_match"):
             validated_flags = self._validate_regexp_flags(flag, supported_flags="cims")
@@ -3621,6 +3634,13 @@ class DuckDBGenerator(generator.Generator):
             return self.func("REGEXP_FULL_MATCH", this, pattern, flag)
 
         return self.func("REGEXP_MATCHES", this, pattern, flag)
+
+    def regexpilike_sql(self, expression: exp.RegexpILike) -> str:
+        if self._starts_with_quantifier(expression.expression):
+            return self.binary(expression, "~*")
+        return self.func(
+            "REGEXP_MATCHES", expression.this, expression.expression, exp.Literal.string("i")
+        )
 
     @unsupported_args("ins_cost", "del_cost", "sub_cost")
     def levenshtein_sql(self, expression: exp.Levenshtein) -> str:

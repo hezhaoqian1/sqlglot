@@ -11,7 +11,7 @@ from sqlglot.dialects.dialect import (
     datestrtodate_sql,
     groupconcat_sql,
     if_sql,
-    inline_array_sql,
+    inline_array_unless_query,
     map_date_part,
     max_or_greatest,
     min_or_least,
@@ -1099,7 +1099,7 @@ class SnowflakeGenerator(generator.Generator):
 
                 return self.sql(first_expr.subquery())
 
-        return inline_array_sql(self, expression)
+        return inline_array_unless_query(self, expression)
 
     def currentdate_sql(self, expression: exp.CurrentDate) -> str:
         zone = self.sql(expression, "this")
