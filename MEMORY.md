@@ -1,0 +1,111 @@
+# MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
+
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `a85a86b` — **23 commits**, `001a0eb..a85a86b` pending one-time GCM GitHub re-auth push)
+**Last Updated**: 2026-11-28 22:53 +08:00
+
+---
+
+## 1. Operating Model (Checkpoint 16 — Ephemeral Task-Scoped Subagents)
+
+- **No persistent subagent reuse**: Previous persistent sessions (`sql-compiler-agent`, `sql-fuzz-bench-agent`, `reviewer-agent`) are retired and all their handoff findings are preserved below.
+- **Task-scoped delegation (`invoke_subagent`, `Model="inherit"`)**:
+  - Coding / fixing / tests / benchmarks -> fresh **`DeepCoder`** (`Model="inherit"`).
+  - Read-only investigation / bug hunting / pre-commit diff review -> fresh **`DeepInvestigator`** (`Model="inherit"`).
+  - Run multiple independent subagents in parallel when file scopes don't collide, while keeping **at most 1 heavy process** (full `unittest` / benchmark / 5x fuzz) running at a time.
+  - When a subagent finishes its task, it ends; always provide full context in the next fresh subagent's prompt.
+- **Pre-commit Gate**: Every commit requires (1) fresh read-only `DeepInvestigator` diff review -> **`VERDICT: APPROVE`**, (2) full `ruff check .`, `ruff format --check .`, `mypy sqlglot tests`, and full `python -m unittest` (`$env:OPENBLAS_NUM_THREADS="1"`), (3) `git push github ai-lab/sqlglot-hardening` immediately after commit (never force push, never `--no-verify`, never push to `origin`).
+- **Heartbeat**: 15-minute cron (`*/15 * * * *`, `IsDaemon: true`). If nothing actionable on tick, end turn immediately with zero tool calls and zero chat repetition.
+- **`HOURLY_BRIEF.md`**: Update ONLY on commits, milestones, or new decisions.
+
+---
+
+## 2. Environment & Iron Code Rules
+
+- **OS / Shell**: Windows, PowerShell 5.1 (**NEVER** use `&&`; chain with `; if ($?) { ... }`; commit via `@'...'@ | git commit -F -`).
+- **Python**: `.venv/Scripts/python.exe` (CPython 3.12.14, pure Python mode — no `.pyd`/`.so` `sqlglotc`). Tools: `.venv/Scripts/ruff.exe`, `.venv/Scripts/mypy.exe`, `duckdb` (`2.0.1`), `sqlite3` (`3.53.1`), `pandas`, `pyperf`.
+- **Hard Guardrails**:
+  - Zero `# type: ignore`, zero `typing.Protocol`, zero Pratt parser, zero third-party runtime deps, zero edits/skips in native tests/fixtures.
+  - **Mypyc Safety**: NEVER subclass compiled `Parser`, `Tokenizer`, `Generator`, or `Expr` in `tests/lab/`.
+  - **Subclass Cache Safety**: Any precomputed class-level `frozenset`/`dict` added to `Parser` or `Tokenizer` MUST be rebuilt in `__init_subclass__`.
+  - **Generator Rules**: Auto-discovered `<expr>_sql` methods (not `TRANSFORMS` lambdas); use `exp.*` / `self.func()` (no SQL f-strings); check `is_string` vs `is_type()`; use `to_py()`.
+  - **Upstream Fixture Pins (NEVER Break)**:
+    - `optimize_joins.sql:28-29`: `NATURAL JOIN z -> NATURAL JOIN z ON TRUE`
+    - `test_snowflake.py:3859-3940`: `@s/a--b`, `@s/a//b`, `@s/a/*b` as `STAGE_PATH`
+    - `test_parser.py:1396-1406`: trailing `; -- comment` as `exp.Block`
+    - `test_duckdb.py:1218`: `$🦆$foo$🦆$` dollar-quote tag
+    - `test_expressions.py:547`: `x >= ALL(:x)` -> `x >= ALL(SELECT 1)`
+    - `pushdown_projections.sql:218-219`: BigQuery identity `agg.a AS a` pruned under `GROUP BY a HAVING a >= 1`
+    - `pushdown_projections.sql:228-229`: With two window projections (`agg` unused, `rn` used) under `QUALIFY a >= 1`, `agg` still pruned.
+
+---
+
+## 3. Merged & Pushed Commits (20 Total on `github/ai-lab/sqlglot-hardening`, `bb9b74b`)
+
+1. `a6879e7` — Lab harness (27-dialect round-trip fuzzer, SQLite/DuckDB oracle, `analytical_10k` baseline `1,834.5 ms` parse / `2,350.9 ms` transpile, SHA-256 locked).
+2. `c30de82` — `optimizer/eliminate_joins.py` fan-out, `LIMIT PERCENT`/`WITH TIES`, unnamed `DISTINCT`, DNF `NOT`, correlated refs.
+3. `87470b3` — Zeller `ddmin` shrinker + Hour-2 3VL/cross-dialect fuzzer.
+4. `b93bd35` — `optimizer/optimize_joins.py` `SEMI`/`ANTI`/`NATURAL`/`USING`/`LATERAL`/correlated-`UNNEST` order & scope-isolated DAG.
+5. `a972068` — `optimizer/pushdown_predicates.py` parenthesized `RIGHT`/`FULL` JOIN 3VL, nested `Subquery` wrappers, scope-isolated `replace_aliases`, `* REPLACE`/`* RENAME`, `WITH FILL`.
+6. `83a58e3` — **[SEC-1 / C-1]** `tokenizer_core.py` nested block comment silent full-table `DELETE` + EOF `IndexError`.
+7. `f4caa9b` — **[SEC-4 / C-2]** `parser.py` `CONNECT BY` global `ClassVar` mutation -> slotted `_prior_depth` + `try...finally`.
+8. `dd1594b` — **[SEC-2 / C-1b]** `tokenizer_core.py` greedy operators stealing comment openers (`#--`, `//*`, `||/*`, `|/*`, `-|--`, `#>`).
+9. `ab9909d` — **[G-1]** `dialects/bigquery.py` `COERCES_TO |=` -> `|` + permanent 34-dialect Class-Attribute Immutability Snapshot Fuzzer (177 classes / 1,523 attrs).
+10. `698354f` — **[WS-1]** `tokenizer_core.py` scientific notation absorbing unspaced `+`/`-`/`.` across 31 dialects.
+11. `b818d1a` — **[SEC-3 / WS-2]** `tokenizer_core.py` validated dollar-quote heredoc tags (`$a+$b` `FROM`/`WHERE` erasure) + 33-dialect comment/whitespace invariance fuzzer.
+12. `4f8b7d9` — **[S8]** `optimizer/merge_subqueries.py` `WHERE` hoisting past `RIGHT`/`FULL` JOIN, comma-join associativity/scope reset, `_can_merge_where_into_on` whitelist.
+13. `9ad5bb7` — **[S12]** `optimizer/merge_subqueries.py` windowed derived tables & `TABLESAMPLE` erasure.
+14. `4208355` — **[B-4]** `optimizer/simplify.py` + `sqlite.py` `SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY = False`, skip `exp.Is` (`negate=True`), guard non-numeric & `INVERSE_DATE_OPS` + permanent Negation Fuzzer.
+15. `000e93e` — **[OJ-1]** `optimizer/optimize_joins.py` preserved comma joins before tighter-binding `RIGHT`/`FULL`/`NATURAL`/`USING`/`POSITIONAL`/`ASOF` joins.
+16. `2cf587b` — **[JP-1]** `jsonpath.py` EOF `IndexError` (77 -> 0 crashes) + adjacent nested brackets + seeded crash fuzzer.
+17. `cf632ea` — **[GEN-1]** `generator.py:ordered_sql` unwrap `Filter`/`WithinGroup` + named `WINDOW` `Identifier` + BigQuery unframed `Filter + OVER`.
+18. `31fa137` — **[GEN-2]** `generator.py:sql` cold-path `self.unsupported(...)` for `JSONPathPart`.
+19. `773ea66` — **[PAR-1]** `parser.py` `_kv_to_prop_eq`, `build_var_map`, `() => 1`, `TYPED_LAMBDA_ARGS` crashes.
+20. `bb9b74b` — **[PAR-2]** `parsers/clickhouse.py` empty `VALUES ()` + `parsers/postgres.py` non-mutating `LEVENSHTEIN_LESS_EQUAL` (0-arg & 7-arg) + `GENERATE_SERIES` keyword-unit step (`1,927/1,927` full `unittest` PASS).
+21. `001a0eb` — **[PERF-1]** `tokenizer_core.py` hot-path acceleration (`analytical_10k` tokenize `316.27 -> 170.56 ms` **1.85x**, end-to-end parse `835.44 -> 633.40 ms` **1.32x**; official `bench_large_sql` `1,114.00 -> 911.48 ms` **1.22x**; 33-dialect AST gate `2,015/2,015` 100% PASS; `1,927/1,927` PASS; Red-Team `APPROVE`).
+22. `d02ab1f` — **[PERF-2]** `parser.py` precomputed `Parser.__init_subclass__` dispatch sets + inlined expression hot paths (`analytical_10k` parser-only A/B `441.84 -> 380.95 ms` **1.16x**; combined B1+B2 official `bench_large_sql` `1,114.00 -> 772.22 ms` **1.44x, -30.7%**, `massive_values:parse` `806.94 -> 485.99 ms` **1.66x**; 33-dialect AST gate `2,015/2,015` 100% PASS; `1,927/1,927` PASS; Red-Team `APPROVE`).
+23. `a85a86b` — **[SEC-5 / F1]** `tokenizer_core.py` shortest-prefix `_nested_comment_starts` in `_CoreTables` fixing `/*+ /* */ OR 1 = 1 -- */` security bypass & `SELECT 1 /*+ /* a */ */ + 2` crash across all hint+nested dialects (`test_regressions_f1_hint_nested_comment.py`, 33-dialect AST gate `2,015/2,015` 100% PASS, `1,934/1,934` PASS, Red-Team `e0ad4a94` `APPROVE`).
+
+### Pre-Commit Review & Patch Status Saved (Strict 1-Item-at-a-Time Cadence!)
+- **Active Single Item — Commit #24 (`F3` — `sqlglot/optimizer/pushdown_predicates.py`)**: Fixing comma-join associativity/scope violation before tighter-binding joins (live DuckDB 100% silent row loss `[(1,100,10,1000),(2,200,10,1000)] -> []` + cross-comma `ON` pushdown scope leak).
+- **Batch 3 (`sqlglot/expressions/core.py`, `scratch/perf_batch3_expr_core.patch`)**: Ready on disk (`410/410` unit tests, `mypyc` C-codegen 0 errors, `20/20` deep AST SHA-256 match); queued after Tier 1 real-DB bug fixes (`F3`, `F2`, `F4/F5`).
+- **Pre-Commit Review Pacing Rule**: Use fast single-pass read-only reviewer (`research`, 1–4 min) instead of 35-min multi-layer pipelines, and strictly execute ONE commit/bug at a time!
+
+---
+
+## 4. Handoff Progress Archived From Retired Subagents
+
+### A. 7 Live-Verified Red-Team Audit Findings (All Reproduced Live on DuckDB 2.0.1 / SQLGlot, 0 `# type: ignore` Added)
+1. **[CRITICAL / SECURITY — F1]** `sqlglot/tokenizer_core.py:1084` (`_scan_comment`): In dialects with `NESTED_COMMENTS=True` + `HINT_START="/*+"` (`""`, `databricks`, `spark`, `spark2`, `hive`), `comment_start == "/*+"` only nests on `"/*+"` and ignores nested `"/*"`:
+   - `DELETE FROM users WHERE id = 1 /*+ /* */ OR 1 = 1 -- */` (`databricks`) parses with 0 errors as `DELETE FROM users WHERE id = 1 OR 1 = 1`!
+   - `SELECT 1 /*+ /* a */ */ + 2` crashes with `ParseError`.
+   - Fix: when `nested_comments` and `comment_start == self.hint_start` and `self.comments.get("/*") == comment_end`, match nested openers with `nested_start = "/*"` (len 2).
+2. **[CRITICAL / TIER 1 — F2]** `sqlglot/optimizer/eliminate_joins.py:105-115` (`_should_eliminate_join`): Deletes unreferenced single-row comma-join anchor `(SELECT 1 AS k) AS q` before `RIGHT JOIN c` (`SELECT a.id, c.id AS c_id FROM a, (SELECT 1 AS k) AS q RIGHT JOIN c ON c.id = 10`), reparenting `RIGHT JOIN c` onto `a` -> live DuckDB: 4 rows -> 3 wrong rows (empty `a`: `[]` -> 2 phantom rows).
+   - Fix: refuse to eliminate a comma join if the immediately following join is a non-comma join.
+3. **[CRITICAL / TIER 1 — F3]** `sqlglot/optimizer/pushdown_predicates.py:81-127, 426-438`:
+   - `SELECT a.aid, a.x, b.y, c.z FROM a, b NATURAL JOIN c WHERE b.y = 10` rewrites `, b` to `JOIN b ON b.y = 10` before `NATURAL JOIN c` -> live DuckDB: `[(1,100,10,1000),(2,200,10,1000)]` -> **`[]` (100% silent row loss)** (or `Ambiguous reference to column name "id"` crash when `a` and `b` share `id`).
+   - Also pushes cross-comma predicates into `JOIN d ON ...` across comma-join boundary (invalid on Postgres).
+   - Fix: track `source_groups` incremented on each comma join + block pushing predicates onto a comma join's `ON` clause when it has a tighter-binding follower join.
+4. **[HIGH / TIER 1 NULL 3VL — F4]** `sqlglot/optimizer/simplify.py:679, 1369-1370` (`_simplify_binary`):
+   - Folds `CASE WHEN NULL = ALL (SELECT 1 WHERE FALSE) THEN 1 ELSE 0 END` (and `NOT (NULL = ANY (empty))`) to `0` instead of `1` in full `optimize()` (live DuckDB: `[(1,)]` -> `[(0,)]`).
+   - Also checks `isinstance(expression.parent, exp.If)` without `expression.arg_key == "this"` and omits `exp.DPipe`/`exp.Operator` from `NULL_OK`, folding Oracle `THEN 'a' || NULL` to `NULL`.
+5. **[HIGH / TIER 1 NULL 3VL — F5]** `sqlglot/optimizer/simplify.py:1012-1093` (`_simplify_comparison`):
+   - `1 < ANY (SELECT t.a FROM t) AND 5 < ANY (SELECT t.a FROM t)` drops `5 < ANY(...)` (live DuckDB: `[]` -> `[(1,)]`).
+   - `1 < ALL (SELECT t.a FROM t) OR 5 < ALL (SELECT t.a FROM t)` drops `1 < ALL(...)` (live DuckDB: `[(1,)]` -> `[]`).
+   - Fix: bail out when `lr` or `rr` is `exp.SubqueryPredicate` and require left-hand alignment (`ll == rl`).
+6. **[MEDIUM-HIGH — F6]** `sqlglot/tokenizer_core.py:1174-1184` (`_scan_number`): Consumes bare `e`/`E` without following digits (`SELECT CASE WHEN 1=1 THEN 1ELSE 2 END`, `1END`, `1EXCEPT` — all `[(1,)]` in live DuckDB, `ParseError` in SQLGlot). Note: update 3 assertions in `test_regressions_ws1.py` if changed.
+7. **[MEDIUM — F7]** `sqlglot/parser.py:55-56` (`build_var_map`): Raises `ParseError.new(...)` directly inside builder, bypassing `ErrorLevel.IGNORE` and `ErrorLevel.WARN` on `SELECT MAP(1, 2, 3)`.
+
+### B. Pre-Audited Tier 2 Optimizer Blueprints (`B-8` & `B-9`)
+- **`B-8` (`sqlglot/optimizer/pushdown_projections.py`)**: Keep non-identity alias refs in `("qualify", "having", "group", "windows")` via `find_all_in_scope`, and preserve sole window under `QUALIFY` via `qualify_windows` bitmask fixpoint (preserves `pushdown_projections.sql:218-219, 228-229`).
+- **`B-9` (`sqlglot/optimizer/scope.py` & `sqlglot/optimizer/qualify_columns.py`)**: Track `self_referenced` correlated child sources in `external_columns`, filter `local_columns` in `source_columns`, and guard `external_column_ids` + `LATERAL` in `_qualify_columns` (fixes `UNNEST(u.arr) AS u(v)` and `LATERAL (SELECT u.arr AS v) AS u` `OptimizeError`/`BinderException`).
+- **ClickHouse follow-up**: `sqlglot/dialects/clickhouse.py:66,83` `generate_values_aliases()` indexes `values[0]` on empty `VALUES ()`.
+
+### C. Current Priority Sequence (Checkpoint 17 — Approved Pillar 3 Order: Tokenizer -> Parser -> Expr Core)
+1. **DONE — 5x Fresh-Seed Look-Back Mega-Fuzz**: All 5 fuzzers 100% CLEAN (`36,210` cases/ops, `0` failures, logged in `HOURLY_BRIEF.md`).
+2. **ACTIVE — Pillar 3 Parsing & Tokenizing Performance** (same-hardware baseline `perf_baseline_pre_p3.json`: `analytical_10k:parse` = `1,114.00 ms` median / `transpile` = `1,189.83 ms`, 15/15 SHA-256 MATCH vs `baseline_round1.json`).
+   - **Approved Order**: **Batch 1 `tokenizer_core.py` (39.7%) -> Batch 2 `parser.py` (47.4%) -> Batch 3 `expressions/core.py` (12.6%)**.
+   - **Mandatory Gates Per Commit**: 33-dialect byte-for-byte Token/AST/SQL identity gate (`scratch/ast_identity_gate.py`), same-hardware before/after benchmark numbers (revert ineffective tweaks!), full `ruff`/`mypy`/`unittest`, fresh read-only `DeepInvestigator` `APPROVE`, immediate `git push github ai-lab/sqlglot-hardening`, and `HOURLY_BRIEF.md` update.
+   - **DeepInvestigator Verified Correctness Traps (`b459554f`)**:
+     - *Tokenizer*: `_var_re.match` can return `None` on Unicode `\u00a0`; exclude `SEMICOLON`/quotes/format_strings/comments/identifiers/commands/keyword_trie from `_pure_single_tokens`; **ALWAYS update `self._prev_token_line = self._line`** on every inlined `Token` append; check `U+0131`/`U+017F` non-ASCII `.upper()`; preserve `\r`/`\r\n` line counts in `_scan_comment` (MySQL); guard `if self._comments:` at L1122 before `_prev_has_comments = True`; maintain `_prev_has_comments` at all 5 sites incl. command truncation L931; NEVER alias empty `Token.comments` `[]` (`parser.py:9350` mutates in place!).
+     - *Parser*: rebuild ALL new `ClassVar` caches in `Parser.__init_subclass__`; `_NO_PAREN_FIRST_CHARS` needs BOTH upper & lower + `text[0] > "\x7f"`, check `self._prior_depth` OUTSIDE `_NO_PAREN_FIRST_CHARS` (`SEC-4`); clear `self._prev_comments = []` on 1-part commented fast path; `_ALIAS_START_TOKENS` MUST include `*cls.PLACEHOLDER_PARSERS`; keep calling `self._parse_factor_operand()` for `SQLiteParser` and `self._parse_type()` for `TeradataParser`/`MySQLParser`; guard `_parse_at_time_zone` with `_AT_TEXTS`; NEVER pass `negate=False` in `_build_predicate`.
+     - *Expressions*: `Expr.__init__` inline `_set_parent` (safe with `TimeUnit` & `DateTrunc`, 0 `list` subclasses); `update_positions` 4-key `_meta` literal when `self._meta is None`; `Expression.copy()`/`__deepcopy__()` direct parent wiring + `comments.copy()`.
