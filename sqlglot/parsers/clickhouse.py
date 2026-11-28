@@ -468,6 +468,27 @@ class ClickHouseParser(parser.Parser):
         TokenType.PASTE,
     }
 
+    _STANDALONE_JOIN_KINDS: t.ClassVar[frozenset[TokenType]] = frozenset(
+        {TokenType.CROSS, TokenType.PASTE, TokenType.STRAIGHT_JOIN}
+    )
+
+    _STRICTNESS_JOIN_KINDS: t.ClassVar[frozenset[TokenType]] = frozenset(JOIN_KINDS) - {
+        TokenType.INNER,
+        TokenType.OUTER,
+        TokenType.ARRAY,
+        *_STANDALONE_JOIN_KINDS,
+    }
+
+    @classmethod
+    def __init_subclass__(cls, **kwargs: t.Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._STRICTNESS_JOIN_KINDS = frozenset(cls.JOIN_KINDS) - {
+            TokenType.INNER,
+            TokenType.OUTER,
+            TokenType.ARRAY,
+            *cls._STANDALONE_JOIN_KINDS,
+        }
+
     TABLE_ALIAS_TOKENS = parser.Parser.TABLE_ALIAS_TOKENS - {
         TokenType.ALL,
         TokenType.ANY,
@@ -721,11 +742,62 @@ class ClickHouseParser(parser.Parser):
     ) -> tuple[Token | None, Token | None, Token | None]:
         method = self._prev if self._match_set((TokenType.GLOBAL, TokenType.NATURAL)) else None
 
-        kind_pre = self._prev if self._match_set(self.JOIN_KINDS) else None
-        side = self._prev if self._match_set(self.JOIN_SIDES) else None
-        kind = self._prev if self._match_set(self.JOIN_KINDS) else None
+        side: Token | None = None
+        kind: Token | None = None
+        fallback_kind: Token | None = None
 
-        return method, side or kind, kind_pre or kind
+        while True:
+            if (
+                not side
+                and not (fallback_kind and fallback_kind.token_type == TokenType.INNER)
+                and self._match_set(self.JOIN_SIDES)
+            ):
+                side = self._prev
+            elif not fallback_kind and (
+                (side and self._match(TokenType.OUTER))
+                or (not side and self._match(TokenType.INNER))
+            ):
+                fallback_kind = self._prev
+            elif not kind and self._match_set(self._STRICTNESS_JOIN_KINDS):
+                kind = self._prev
+            elif (
+                not kind
+                and not side
+                and not fallback_kind
+                and (not method or method.token_type == TokenType.GLOBAL)
+                and self._match_set(self._STANDALONE_JOIN_KINDS)
+            ):
+                kind = self._prev
+                break
+            elif (
+                not kind
+                and not method
+                and not fallback_kind
+                and (not side or side.token_type == TokenType.LEFT)
+                and self._match(TokenType.ARRAY)
+            ):
+                kind = self._prev
+                break
+            else:
+                break
+
+        if kind and fallback_kind and fallback_kind.comments:
+            merged_comments = (
+                [*fallback_kind.comments, *kind.comments]
+                if fallback_kind.start < kind.start
+                else [*kind.comments, *fallback_kind.comments]
+            )
+            kind = Token(
+                kind.token_type,
+                kind.text,
+                kind.line,
+                kind.col,
+                kind.start,
+                kind.end,
+                merged_comments,
+            )
+
+        return method, side, kind or fallback_kind
 
     def _parse_join(
         self,
