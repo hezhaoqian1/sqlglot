@@ -1,7 +1,7 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `a9b0803` — **25 commits**, `001a0eb..a9b0803` pending one-time GCM GitHub re-auth push)
-**Last Updated**: 2026-11-29 00:39 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `fb2a4f0` — **27 commits**, `001a0eb..fb2a4f0` pending one-time GCM GitHub re-auth push)
+**Last Updated**: 2026-11-29 01:10 +08:00
 
 ---
 
@@ -66,20 +66,28 @@
 23. `a85a86b` — **[SEC-5 / F1]** `tokenizer_core.py` shortest-prefix `_nested_comment_starts` in `_CoreTables` fixing `/*+ /* */ OR 1 = 1 -- */` security bypass & `SELECT 1 /*+ /* a */ */ + 2` crash across all hint+nested dialects (`test_regressions_f1_hint_nested_comment.py`, 33-dialect AST gate `2,015/2,015` 100% PASS, `1,934/1,934` PASS, Red-Team `e0ad4a94` `APPROVE`).
 24. `cc9f3a5` — `docs(lab)` committed 6 lab docs (`BASELINE.md`, `DECISIONS.md`, `HOURLY_BRIEF.md`, `MEMORY.md`, `ROADMAP.md`, `UPSTREAM_CANDIDATES.md`).
 25. `a9b0803` — **[PAR-3 / B-1]** `parser.py` + `generator.py` + `optimizer/unnest_subqueries.py`: parsed `ALL(...)`/`SOME(...)` after `EQUALITY`/`COMPARISON`/active `RANGE_PARSERS` pattern operators into `exp.All`/`exp.Any` instead of `exp.Anonymous` (fixed live DuckDB 2.0.1 100% silent row loss on `NOT (val > ALL([5, 15]))`, 100% false positives on `NOT (val = SOME([10, 20]))`, `sort_comparison` swap crash on `5 < ALL([10, 20])`, and Postgres `SOME(ARRAY[1])` -> ClickHouse/Spark transpilation). Also preserved `tests/test_expressions.py:547`, fixed `any_sql` wrapping of `exp.Values` and modifier-bearing `exp.Subquery`, and fixed `unnest_subqueries.py` (`exp.All` guard + `_has_enclosing_limit_or_offset` before `SetOperation` rebinding and in `decorrelate()`). Verified 10/10 deterministic (`test_regressions_parser_b1_quantifiers.py`), 33-dialect AST gate `2,015/2,015` (`7,083/7,083` hashes 100% PASS), `1,944/1,944` full `unittest` OK.
+26. `acf9969` — `docs(lab)` updated `MEMORY.md` and `HOURLY_BRIEF.md` after Commit #25.
+27. `fb2a4f0` — **[PAR-4]** `parser.py` + `optimizer/qualify_tables.py` + `tests/lab/test_regressions_parser_par4_exists_modifiers.py`: fixed `EXISTS ((<query>) LIMIT/OFFSET/FETCH/ORDER BY ...)`, `EXISTS (VALUES ... LIMIT/OFFSET ...)`, and `EXISTS (TABLE u LIMIT/OFFSET ...)` (which previously silently deleted `(SELECT 1)` on `FETCH FIRST`, crashed with `ParseError` on `OFFSET 1`, and caused 100% false positives in live DuckDB 2.0.1 on correlated `EXISTS ((SELECT ...) LIMIT 0)`). Also fixed `qualify_tables.py:139` to keep outer modifier-bearing `Subquery` via `not unwrapped.is_wrapper` without breaking `Subquery.unwrap()` for `eliminate_subqueries.py:151`. Verified `ruff`/`mypy` (279 files 0 issues), 33-dialect AST gate `2,015/2,015` (`7,083/7,083` hashes 100% PASS), `1,948/1,948` full `unittest` OK (`202.7s`).
 
 ### Review Conclusions & Constraints Archived (Never Lose in Subagent Transcripts!)
+- **PAR-4 Reviews (`9de0f337`, `9b760da6`)**:
+  - Caught & fixed: `/* c2 */` comment on outer `(` (`open_paren_comments = self._prev_comments`), `ErrorLevel.IMMEDIATE` speculative backtracking crash on `EXISTS((case) -> 1)` / `EXISTS((x, from) -> ...)` (fixed with `self._try_parse(...)`), doubly/triply-parenthesized `EXISTS (((SELECT ...)) LIMIT 0)` losing `LIMIT 0` in `qualify_tables.py` (`not unwrapped.is_wrapper`), `update_positions(token)` / `/* sqlglot.anonymous */` / `not anonymous` parity, and `mypy` `[no-redef]` (`node: exp.Expr`).
+  - **Pre-existing non-blocking notes logged for future rounds**:
+    1. `sqlglot/executor/planner.py`: `execute("SELECT ... WHERE EXISTS ((SELECT 1) LIMIT 0)")` ignores `limit`/`offset` attached to `exp.Subquery` inside `exp.Exists` (only honors `limit` directly on `Select`/`Values`).
+    2. `EXISTS(values, x -> x > 1)` in Spark/Trino/Databricks/MySQL is parsed as `Values` (same pre-existing `_parse_select_or_expression` behavior as `FILTER(values, ...)` / `ARRAY_ANY(values, ...)`).
+    3. `SELECT ARRAY((SELECT val FROM t) OFFSET 1)` (`_parse_lambda`) and `ARRAY_AGG(... FETCH FIRST ...)` (`_parse_limit` discarding `this` on `TokenType.FETCH`) remain separate pre-existing parser defects.
 - **B-1 Reviews (`7239722c`, `9fbdb4ed`, `d103d285`)**:
   - Caught & fixed in `a9b0803`: `any_sql` leaking `LIMIT 1` out of `ANY((SELECT ...) LIMIT 1)` / `ANY((VALUES ...) LIMIT 1)`, `unnest_subqueries` rewriting `ALL((SELECT 10) LIMIT 1)` into invalid scalar `ALL ("_u_0"."10")`, `SetOperation` rebinding bypassing enclosing `LIMIT`/`OFFSET` guard in `unnest()`, missing enclosing `LIMIT`/`OFFSET` guard in `decorrelate()`, nested comment-order reversal during `Subquery` unwrapping, and flaky `UNION ... OFFSET 1` without `ORDER BY` in test.
   - **Pre-existing non-blocking notes logged for future rounds**:
     1. `unnest_subqueries.py:161` `find_in_scope(select, exp.Limit, exp.Offset)` omits `exp.Fetch` for direct `SELECT ... FETCH FIRST ... ROWS ONLY` inside `IN`/`SOME`.
-    2. `EXISTS ((SELECT ... WHERE b.id = a.id) LIMIT 0)` parses as `Exists(this=Limit(this=Subquery(this=Select(...))))` (wrapping `Limit` outside `Subquery`), causing `decorrelate()` to silently drop `LIMIT 0`!
+    2. ~~`EXISTS ((SELECT ... WHERE b.id = a.id) LIMIT 0)`~~ -> **FIXED in PAR-4 (Commit #27)!**
 - **F6 Tokenizer Constraint (Pinned Upstream Fixtures)**:
   - `tests/test_anonymize.py:461-465` + `sqlglot/anonymize.py:228-235` explicitly pin `1e` and `1.e` (followed by `,`/space/EOF) as `TokenType.NUMBER`, and `test_regressions_dialect_builder_crashes.py:161` pins `GENERATE_SERIES(1, 10, '1e')`.
   - Therefore `F6` MUST reject bare `e`/`E` ONLY when followed by an identifier continuation char (`next == "_" or next.isidentifier()`, e.g., `1ELSE`, `1END`, `1EXCEPT`), NOT when followed by `,`/space/EOF/`+`/`-`!
 
 ### Pre-Commit Review & Patch Status Saved (Strict 1-Item-at-a-Time Cadence!)
-- **Next Active Single Item — Commit #26 (Next Parser Bug)**: Evaluating highest-divergence parser candidate (`EXISTS ((SELECT ...) LIMIT 0)` vs DuckDB `_parse_lambda` vs ClickHouse `ASOF`/`ANY`/`ARRAY JOIN` vs `F7` `build_var_map`).
-- **Batch 3 (`sqlglot/expressions/core.py`, `scratch/perf_batch3_expr_core.patch`)**: Ready on disk (`410/410` unit tests, `mypyc` C-codegen 0 errors, `20/20` deep AST SHA-256 match); queued after correctness fixes (`F3`, `F2`, `F4/F5`, parser fixes).
+- **Next Active Single Item — Commit #28**: Ready for either **F3** (`sqlglot/optimizer/pushdown_predicates.py` comma-join 100% silent row loss in live DuckDB 2.0.1) OR next parser bug (`ARRAY((SELECT ...) OFFSET 1)` / `_parse_limit` `FETCH` discarding `this`, or ClickHouse `LEFT OUTER ANY JOIN`, or Spark `build_var_map` bypassing `ErrorLevel`).
+- **Batch 3 (`sqlglot/expressions/core.py`, `scratch/perf_batch3_expr_core.patch`)**: Ready on disk (`410/410` unit tests, `mypyc` C-codegen 0 errors, `20/20` deep AST SHA-256 match); queued after correctness fixes.
 - **Pre-Commit Review Pacing Rule**: Use fast single-pass read-only reviewer (`research`, 1–4 min) instead of 35-min multi-layer pipelines, and strictly execute ONE commit/bug at a time!
 
 ---

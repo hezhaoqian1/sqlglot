@@ -1,6 +1,6 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-11-29 00:39 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `a9b0803` — **25 commits**, `001a0eb..a9b0803` pending one-time GCM GitHub re-auth push) | **Commits Merged**: **25** (`a9b0803`)
+**Updated**: 2026-11-29 01:10 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `fb2a4f0` — **27 commits**, `001a0eb..fb2a4f0` pending one-time GCM GitHub re-auth push) | **Commits Merged**: **27** (`fb2a4f0`)
 
 ---
 
@@ -48,6 +48,7 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
 17. **`773ea66` (`PAR-1` — `parser.py`)**: `_kv_to_prop_eq` `{: 1}`, `build_var_map` odd args, `() => 1`, Snowflake/Materialize `TYPED_LAMBDA_ARGS` `F(=> 1)`/`F(-> 1)`.
 18. **`bb9b74b` (`PAR-2` — `parsers/clickhouse.py`, `parsers/postgres.py`)**: ClickHouse empty `VALUES ()` `IndexError`, Postgres non-mutating `LEVENSHTEIN_LESS_EQUAL` (0-arg `IndexError` + 7-arg silent drop), Postgres `GENERATE_SERIES` keyword-unit `AssertionError` / `python -O` corruption.
 19. **`a9b0803` (`PAR-3 / B-1` — `parser.py`, `generator.py`, `optimizer/unnest_subqueries.py`)**: Parsed `ALL(...)`/`SOME(...)` after comparison/equality/pattern operators as `exp.All`/`exp.Any` instead of `exp.Anonymous` — eliminated live DuckDB 2.0.1 100% silent row loss (`NOT (val > ALL([5, 15]))`), 100% false positives (`NOT (val = SOME([10, 20]))`), `sort_comparison` swap crash (`5 < ALL([10, 20])`), `any_sql` `LIMIT 1` leak after De Morgan flip, and `unnest_subqueries` enclosing `LIMIT`/`OFFSET` drops (`1,944/1,944` PASS, 33-dialect AST gate `2,015/2,015` 100% PASS).
+20. **`fb2a4f0` (`PAR-4` — `parser.py`, `optimizer/qualify_tables.py`)**: Parsed query modifiers (`LIMIT`/`OFFSET`/`FETCH`/`ORDER BY`) on parenthesized / `VALUES` / `TABLE` `EXISTS(...)` subqueries via `_parse_query_modifiers` + preserved outer modifier-bearing `Subquery` in `qualify_tables` — eliminated silent subquery deletion (`EXISTS((SELECT 1) FETCH FIRST 1 ROWS ONLY)` -> `EXISTS( FETCH FIRST 1 ROWS ONLY)`), `ParseError` crash (`EXISTS((SELECT ...) OFFSET 1)`), and live DuckDB 2.0.1 100% false positives on correlated `EXISTS(((SELECT ...)) LIMIT 0)` (`1,948/1,948` PASS, 33-dialect AST gate `2,015/2,015` 100% PASS).
 
 ### Category V — Lab Fuzzing, Shrinking & Benchmark Infrastructure
 19–20. **`a6879e7`** (27-dialect round-trip fuzzer, live SQLite/DuckDB oracle, `analytical_10k` baseline) & **`87470b3`** (Zeller `ddmin` shrinker + Hour-2 3VL fuzzer).
@@ -76,7 +77,7 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
   - *(vs Round-1 cold baseline `baseline_round1.json` `1,834.45 ms -> 772.22 ms` `2.38x`; apples-to-apples same-day pre-P3 baseline `1,114.00 ms -> 772.22 ms` **`1.44x` / `-30.7%`**).*
 
 ### Next Single Active Step (Strict 1-Bug-at-a-Time Cadence)
-1. **Commit #26 (NEXT) — Single Highest-Divergence Parser Defect**: Evaluating `EXISTS ((SELECT ...) LIMIT 0)` parser/decorrelate silent wrong answer vs DuckDB `_parse_lambda` vs ClickHouse `ASOF`/`ANY`/`ARRAY JOIN` vs `F7` `build_var_map`.
+1. **Commit #28 (NEXT) — `PAR-5` (`parser.py`)**: `ARRAY((<query>) LIMIT/OFFSET/FETCH/ORDER BY ...)` + `_parse_limit(this)` silently discarding `this` on `TokenType.FETCH` (deletes subquery / corrupts `ARRAY((SELECT ...) LIMIT 1)` into invalid `[(SELECT ...) LIMIT 1]` / crashes on `OFFSET 1`).
 2. **Queued Single-Focus Order**: **F3** (`pushdown_predicates.py` comma-join 100% silent row loss) -> **F2** (`eliminate_joins.py` deleting comma-join anchor before `RIGHT JOIN` -> live DuckDB 4 -> 3 wrong rows) -> **F4/F5** (`simplify.py` `NULL = ALL (empty)` & `ANY`/`ALL` live DuckDB silent wrong results) -> **F6** (`tokenizer_core.py` refined bare-`e` identifier boundary) -> **B-8/B-9** (`pushdown_projections.py`, `scope.py`/`qualify_columns.py`) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
 
-- **Full `unittest` (pure Python)**: **1,944 / 1,944 PASS** (`1,812` native untouched + `132` lab tests; `ruff` 287 files / `mypy` 278 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps).
+- **Full `unittest` (pure Python)**: **1,948 / 1,948 PASS** (`1,812` native untouched + `136` lab tests; `ruff` 288 files / `mypy` 279 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps).
