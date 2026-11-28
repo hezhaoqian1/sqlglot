@@ -41,7 +41,7 @@ from sqlglot.dialects.dialect import (
     ts_or_ds_add_cast,
 )
 from sqlglot.generator import unsupported_args
-from sqlglot.helper import ensure_list, seq_get, to_int
+from sqlglot.helper import ensure_list, to_int
 
 
 _REGEXP_FULL_MATCH_METACHARS = frozenset(r"\|*+?{}()[].^$%_")
@@ -662,7 +662,11 @@ class PostgresGenerator(generator.Generator):
         exprs = expression.expressions
         func_name = self.normalize_func("ARRAY")
 
-        if isinstance(seq_get(exprs, 0), exp.Query):
+        if (
+            len(exprs) == 1
+            and isinstance(exprs[0], (exp.Query, exp.Values))
+            and not expression.args.get("value_constructor")
+        ):
             return f"{func_name}({self.sql(exprs[0])})"
 
         return f"{func_name}{inline_array_sql(self, expression)}"

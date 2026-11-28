@@ -1522,7 +1522,7 @@ def inline_array_unless_query(self: Generator, expression: exp.Expr) -> str:
     elem = seq_get(expression.expressions, 0)
     if (
         len(expression.expressions) == 1
-        and isinstance(elem, exp.Query)
+        and isinstance(elem, (exp.Query, exp.Values))
         # value_constructor=True keeps scalar subqueries as array elements. In [(SELECT …)], the
         # subquery supplies one scalar value; in ARRAY(SELECT …) (BigQuery), the query supplies rows.
         and not expression.args.get("value_constructor")

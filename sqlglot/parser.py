@@ -6259,7 +6259,7 @@ class Parser:
 
             return limit_exp
 
-        if self._match(TokenType.FETCH):
+        if this is None and self._match(TokenType.FETCH):
             direction = (
                 self._prev.text.upper()
                 if self._match_set((TokenType.FIRST, TokenType.NEXT))
@@ -8070,7 +8070,32 @@ class Parser:
             known_function = function and not anonymous
 
             alias = not known_function or upper in self.FUNCTIONS_WITH_ALIASED_ARGS
-            args = self._parse_function_args(alias)
+            args: list[exp.Expr] | None = None
+            if (
+                known_function
+                and token_type == TokenType.ARRAY
+                and not after_dot
+                and (
+                    self._curr.token_type in (TokenType.L_PAREN, TokenType.VALUES)
+                    or self._is_table_query()
+                )
+            ):
+                index = self._index
+                open_paren_comments = self._prev_comments
+                candidate = self._try_parse(lambda: self._parse_select_or_expression(alias=False))
+                if (
+                    isinstance(candidate, (exp.Query, exp.Values))
+                    and self._curr.token_type != TokenType.COMMA
+                ):
+                    expr = self._parse_query_modifiers(candidate)
+                    if open_paren_comments:
+                        expr.comments = [*open_paren_comments, *(expr.comments or ())]
+                    args = [expr]
+                else:
+                    self._retreat(index)
+
+            if args is None:
+                args = self._parse_function_args(alias)
 
             post_func_comments = self._curr.comments if self._curr else None
             if known_function and post_func_comments:
