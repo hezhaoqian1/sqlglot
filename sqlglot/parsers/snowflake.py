@@ -597,7 +597,6 @@ class SnowflakeParser(parser.Parser):
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), binary=True),
         "LOCALTIMESTAMP": exp.CurrentTimestamp.from_arg_list,
         "NULLIFZERO": _build_if_from_nullifzero,
-        "OBJECT_CONSTRUCT": lambda args: build_object_construct(args),
         "OBJECT_KEYS": exp.JSONKeys.from_arg_list,
         "OCTET_LENGTH": exp.ByteLength.from_arg_list,
         "PARSE_URL": lambda args: exp.ParseUrl(this=seq_get(args, 0), permissive=seq_get(args, 1)),
@@ -769,6 +768,7 @@ class SnowflakeParser(parser.Parser):
         **parser.Parser.FUNCTION_PARSERS,
         "DATE_PART": lambda self: self._parse_date_part(),
         "DIRECTORY": lambda self: self._parse_directory(),
+        "OBJECT_CONSTRUCT": lambda self: self._parse_object_construct(),
         "OBJECT_CONSTRUCT_KEEP_NULL": lambda self: self._parse_object_construct_keep_null(),
         "LISTAGG": lambda self: self._parse_listagg(),
         "SEMANTIC_VIEW": lambda self: self._parse_semantic_view(),
@@ -1124,6 +1124,33 @@ class SnowflakeParser(parser.Parser):
         expression = self._parse_string_agg()
         expression.set("empty_string_on_empty", True)
         return expression
+
+    def _parse_object_construct(self) -> exp.StarMap | exp.Struct | exp.Anonymous:
+        token = self._tokens[self._index - 2]
+        args = self._parse_function_args(alias=False)
+
+        if self._curr.token_type != TokenType.R_PAREN:
+            self.raise_error("Expecting )")
+
+        if (
+            self._curr.token_type == TokenType.R_PAREN
+            and (comments := self._curr.comments)
+            and any(comment.lstrip().startswith(exp.SQLGLOT_ANONYMOUS) for comment in comments)
+        ):
+            name: str | exp.Identifier = token.text
+            if token.token_type == TokenType.IDENTIFIER:
+                name = exp.Identifier(this=name, quoted=True).update_positions(token)
+            return self.expression(exp.Anonymous(this=name, expressions=args), token)
+
+        if len(args) % 2 != 0 and not (len(args) == 1 and args[0].is_star):
+            self.raise_error(
+                f"Expected an even number of arguments for OBJECT_CONSTRUCT, got {len(args)}"
+            )
+
+        result = self.expression(build_object_construct(args), token)
+        if name_key := self.dialect.ORIGINAL_NAME_META_KEY:
+            result.meta[name_key] = token.text
+        return result
 
     def _parse_object_construct_keep_null(self) -> exp.JSONObject:
         index = self._index

@@ -31,7 +31,6 @@ if t.TYPE_CHECKING:
 
     from sqlglot._typing import BuilderArgs, E
     from sqlglot.dialects.dialect import Dialect, DialectType
-    from sqlglot.expressions import ExpOrStr
 
     T = t.TypeVar("T")
     TCeilFloor = t.TypeVar("TCeilFloor", exp.Ceil, exp.Floor)
@@ -52,16 +51,10 @@ def build_var_map(args: BuilderArgs) -> exp.StarMap | exp.VarMap:
     if len(args) == 1 and args[0].is_star:
         return exp.StarMap(this=args[0])
 
-    if len(args) % 2 != 0:
-        raise ParseError.new(f"Expected an even number of arguments for MAP, got {len(args)}.")
-
-    keys: list[ExpOrStr] = []
-    values: list[ExpOrStr] = []
-    for i in range(0, len(args), 2):
-        keys.append(args[i])
-        values.append(args[i + 1])
-
-    return exp.VarMap(keys=exp.array(*keys, copy=False), values=exp.array(*values, copy=False))
+    return exp.VarMap(
+        keys=exp.array(*args[0::2], copy=False),
+        values=exp.array(*args[1::2], copy=False),
+    )
 
 
 def build_like(args: BuilderArgs) -> exp.Escape | exp.Like:

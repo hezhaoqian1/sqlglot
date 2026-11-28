@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import typing as t
 
 from sqlglot.expressions.core import (
     Expression,
@@ -13,6 +14,9 @@ from sqlglot.expressions.core import (
 )
 from sqlglot.helper import trait
 from sqlglot.expressions.query import UDTF
+
+if t.TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 # Array creation / construction
@@ -373,6 +377,22 @@ class VarMap(Expression, Func):
     @property
     def values(self) -> list[Expr]:
         return self.args["values"].expressions
+
+    def error_messages(self, args: Sequence[object] | None = None) -> list[str]:
+        errors = super().error_messages(args)
+        keys = self.args.get("keys")
+        values = self.args.get("values")
+        if (
+            isinstance(keys, Array)
+            and isinstance(values, Array)
+            and len(keys.expressions) != len(values.expressions)
+        ):
+            total = len(keys.expressions) + len(values.expressions)
+            errors = [
+                *errors,
+                f"Expected an even number of arguments for MAP, got {total}",
+            ]
+        return errors
 
 
 # Struct
