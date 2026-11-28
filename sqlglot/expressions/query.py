@@ -562,6 +562,8 @@ class Into(Expression):
 
 
 class From(Expression):
+    arg_types = {"this": True, "joins": False}
+
     @property
     def name(self) -> str:
         return self.this.name

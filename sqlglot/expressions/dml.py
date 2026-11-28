@@ -73,6 +73,7 @@ class Delete(Expression, DML):
         "with_": False,
         "this": False,
         "using": False,
+        "joins": False,
         "where": False,
         "returning": False,
         "order": False,

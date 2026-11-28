@@ -772,12 +772,15 @@ def _traverse_scope(scope: Scope) -> Iterator[Scope]:
 
         if isinstance(from_, exp.From):
             relations.append(from_.this)
+            _extend_join_targets(relations, from_.args.get("joins"))
 
         using = expression.args.get("using")
         if isinstance(using, list):
             relations.extend(using)
         elif isinstance(using, exp.Expr):
             relations.append(using)
+
+        _extend_join_targets(relations, expression.args.get("joins"))
 
         for relation in relations:
             if isinstance(relation, exp.Table):
@@ -976,6 +979,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     from_ = scope.expression.args.get("from_")
     if from_:
         expressions.append(from_.this)
+        _extend_join_targets(expressions, from_.args.get("joins"))
 
     _extend_join_targets(expressions, scope.expression.args.get("joins"))
 

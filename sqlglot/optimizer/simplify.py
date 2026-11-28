@@ -1895,6 +1895,7 @@ class Gen:
         self._binary(e, " = ")
 
     def from_sql(self, e: exp.From) -> None:
+        self._args(e, 1)
         self.stack.extend((e.this, "FROM "))
 
     def gt_sql(self, e: exp.GT) -> None:

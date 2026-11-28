@@ -4181,15 +4181,20 @@ class Parser:
             tables = self._parse_csv(lambda: self._parse_table(alias_tokens=alias_tokens)) or None
 
         returning = self._parse_returning()
+        this = self._match(TokenType.FROM) and self._parse_table(
+            joins=True, alias_tokens=alias_tokens
+        )
+        using = self._match(TokenType.USING) and self._parse_csv(
+            lambda: self._parse_table(joins=True)
+        )
+        joins = list(self._parse_joins()) or None if using else None
 
-        return self.expression(
+        delete = self.expression(
             exp.Delete(
                 hint=hint,
                 tables=tables,
-                this=self._match(TokenType.FROM)
-                and self._parse_table(joins=True, alias_tokens=alias_tokens),
-                using=self._match(TokenType.USING)
-                and self._parse_csv(lambda: self._parse_table(joins=True)),
+                this=this,
+                using=using,
                 cluster=self._match(TokenType.ON) and self._parse_on_property(),
                 where=self._parse_where(),
                 returning=returning or self._parse_returning(),
@@ -4197,6 +4202,9 @@ class Parser:
                 limit=self._parse_limit(),
             )
         )
+        if joins:
+            delete.set("joins", joins)
+        return delete
 
     def _parse_update_assignment(self) -> exp.Expr | None:
         this = self._parse_comparison()
@@ -4889,10 +4897,16 @@ class Parser:
             return None
 
         comments = self._prev_comments
-        return self.expression(
-            exp.From(this=self._parse_table(joins=joins, consume_pipe=consume_pipe)),
-            comments=comments,
+        this = self._parse_table(joins=joins, consume_pipe=consume_pipe)
+        from_joins = (
+            list(self._parse_joins()) or None
+            if joins and this is not None and "joins" not in this.arg_types
+            else None
         )
+        from_expr = self.expression(exp.From(this=this), comments=comments)
+        if from_joins:
+            from_expr.set("joins", from_joins)
+        return from_expr
 
     def _parse_match_recognize_measure(self) -> exp.MatchRecognizeMeasure:
         return self.expression(

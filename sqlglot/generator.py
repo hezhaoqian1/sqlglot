@@ -1929,6 +1929,9 @@ class Generator:
         this = f" FROM {this}" if this else ""
         using = self.expressions(expression, key="using")
         using = f" USING {using}" if using else ""
+        joins = self.indent(
+            self.expressions(expression, key="joins", sep="", flat=True), skip_first=True
+        )
         cluster = self.sql(expression, "cluster")
         cluster = f" {cluster}" if cluster else ""
         where = self.sql(expression, "where")
@@ -1938,9 +1941,9 @@ class Generator:
         tables = self.expressions(expression, key="tables")
         tables = f" {tables}" if tables else ""
         if self.RETURNING_END:
-            expression_sql = f"{this}{using}{cluster}{where}{returning}{order}{limit}"
+            expression_sql = f"{this}{using}{joins}{cluster}{where}{returning}{order}{limit}"
         else:
-            expression_sql = f"{returning}{this}{using}{cluster}{where}{order}{limit}"
+            expression_sql = f"{returning}{this}{using}{joins}{cluster}{where}{order}{limit}"
         return self.prepend_ctes(expression, f"DELETE{hint}{tables}{expression_sql}")
 
     def drop_sql(self, expression: exp.Drop) -> str:
@@ -2878,12 +2881,16 @@ class Generator:
                     col.set("table", target_name)
 
         table = from_expr.this
-        if nested_joins := table.args.get("joins", []):
+        nested_joins = list(table.args.get("joins") or [])
+        if nested_joins:
             table.set("joins", None)
+        if from_joins := from_expr.args.get("joins"):
+            nested_joins.extend(from_joins)
 
         join_sql = self.sql(exp.Join(this=table, on=exp.true()))
         for nested in nested_joins:
-            if not nested.args.get("on") and not nested.args.get("using"):
+            if not nested.args.get("on") and not nested.args.get("using") and not nested.method:
+                nested = nested.copy()
                 nested.set("on", exp.true())
             join_sql += self.sql(nested)
 
@@ -2975,7 +2982,10 @@ class Generator:
         return f"{self.seg('INTO')}{temporary or unlogged} {self.sql(expression, 'this')}"
 
     def from_sql(self, expression: exp.From) -> str:
-        return f"{self.seg('FROM')} {self.sql(expression, 'this')}"
+        joins = self.indent(
+            self.expressions(expression, key="joins", sep="", flat=True), skip_first=True
+        )
+        return f"{self.seg('FROM')} {self.sql(expression, 'this')}{joins}"
 
     def groupingsets_sql(self, expression: exp.GroupingSets) -> str:
         grouping_sets = self.expressions(expression, indent=False)
