@@ -816,8 +816,19 @@ class ClickHouseParser(parser.Parser):
             # tbl ARRAY JOIN arr <-- this should be a `Column` reference, not a `Table`
             # https://clickhouse.com/docs/en/sql-reference/statements/select/array-join
             if join.kind == "ARRAY":
-                for table in join.find_all(exp.Table):
-                    table.replace(table.to_column())
+                for operand in (join.this, *join.expressions):
+                    node = operand
+                    while isinstance(node, (exp.Bracket, exp.Alias)) or (
+                        isinstance(node, exp.Subquery)
+                        and not node.args.get("joins")
+                        and not node.args.get("with_")
+                    ):
+                        node = node.this
+                    if isinstance(node, exp.Table) and node.parts and not node.args.get("joins"):
+                        col = node.to_column()
+                        if node.comments:
+                            col.add_comments(node.comments)
+                        node.replace(col)
 
         return join
 
