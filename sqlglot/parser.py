@@ -4381,16 +4381,37 @@ class Parser:
 
         # duckdb supports leading with FROM x
         from_ = (
-            self._parse_from(joins=True, consume_pipe=True)
+            self._parse_from(consume_pipe=True)
             if self._match(TokenType.FROM, advance=False)
             else None
         )
+        from_joins = list(self._parse_joins()) if from_ else None
         laterals = list(iter(self._parse_lateral, None)) if from_ else None
 
         # Hive supports multi-table inserts: FROM x INSERT ... SELECT ... [INSERT ... SELECT ...]
         if from_ and self._match(TokenType.INSERT, advance=False):
             source = from_.this
-            source.set("laterals", laterals or None)
+            if from_joins:
+                if source and "joins" in source.arg_types:
+                    existing_joins = source.args.get("joins")
+                    source.set(
+                        "joins", [*existing_joins, *from_joins] if existing_joins else from_joins
+                    )
+                else:
+                    self.raise_error(
+                        f"{source.key if source else 'FROM'} does not support joins in multitable insert"
+                    )
+            if laterals:
+                if source and "laterals" in source.arg_types:
+                    existing_laterals = source.args.get("laterals")
+                    source.set(
+                        "laterals",
+                        [*existing_laterals, *laterals] if existing_laterals else laterals,
+                    )
+                else:
+                    self.raise_error(
+                        f"{source.key if source else 'FROM'} does not support laterals in multitable insert"
+                    )
 
             inserts = []
             while self._match(TokenType.INSERT, advance=False):
@@ -4475,7 +4496,18 @@ class Parser:
 
             if from_:
                 this.set("from_", from_)
+                if from_joins:
+                    this.set("joins", from_joins)
+                if laterals:
+                    this.set("laterals", laterals)
 
+            this = self._parse_query_modifiers(this)
+        elif from_:
+            this = self.expression(exp.Select(expressions=[exp.Star()], from_=from_))
+            if from_joins:
+                this.set("joins", from_joins)
+            if laterals:
+                this.set("laterals", laterals)
             this = self._parse_query_modifiers(this)
         elif not table and self._is_table_query():
             self._advance()
@@ -4503,9 +4535,6 @@ class Parser:
             return self._parse_subquery(this, parse_alias=parse_subquery_alias)
         elif self._match(TokenType.VALUES, advance=False):
             this = self._parse_derived_table_values()
-        elif from_:
-            this = exp.select("*").from_(from_.this, copy=False)
-            this = self._parse_query_modifiers(this)
         elif self._match(TokenType.SUMMARIZE):
             table = self._match(TokenType.TABLE)
             this = self._parse_select() or self._parse_string() or self._parse_table()
@@ -4514,9 +4543,6 @@ class Parser:
             this = self._parse_describe()
         else:
             this = None
-
-        if laterals and isinstance(this, exp.Select):
-            this.set("laterals", [*laterals, *(this.args.get("laterals") or [])])
 
         return self._parse_set_operations(this) if parse_set_operation else this
 
