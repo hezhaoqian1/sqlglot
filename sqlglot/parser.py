@@ -10849,28 +10849,110 @@ class Parser:
         if not node:
             return node
 
-        lambda_types = {e.name: e.args.get("to") or False for e in expressions}
+        lambda_types: dict[str, exp.DataType | bool] = {
+            e.name: e.args.get("to") or False for e in expressions if e and e.name
+        }
+        if not lambda_types:
+            return node
 
-        for column in node.find_all(exp.Column):
-            typ = lambda_types.get(column.parts[0].name)
-            if typ is not None:
-                dot_or_id = column.to_dot() if column.table else column.this
+        def _build_ref(
+            parts: list[exp.Expr],
+            typ: exp.DataType | bool,
+            comments: list[str] | None,
+        ) -> exp.Expr:
+            copied = [p.copy() for p in parts]
+            if isinstance(typ, exp.DataType):
+                copied[0] = self.expression(exp.Cast(this=copied[0], to=typ.copy()))
+            result: exp.Expr = exp.Dot.build(copied) if len(copied) > 1 else copied[0]
+            if comments:
+                result.add_comments(comments)
+            return result
 
-                if isinstance(typ, exp.DataType):
-                    dot_or_id = self.expression(exp.Cast(this=dot_or_id, to=typ.copy()))
+        stack: list[
+            tuple[exp.Expr, dict[str, exp.DataType | bool], exp.Expr | None, str | None, int | None]
+        ] = [(node, lambda_types, None, None, None)]
 
-                parent = column.parent
+        while stack:
+            current, active_types, parent, arg_key, list_index = stack.pop()
 
-                while isinstance(parent, exp.Dot):
-                    if not isinstance(parent.parent, exp.Dot):
-                        parent.replace(dot_or_id)
-                        break
-                    parent = parent.parent
-                else:
-                    if column is node:
-                        node = dot_or_id
-                    else:
-                        column.replace(dot_or_id)
+            if isinstance(current, (exp.Query, exp.Subquery)):
+                continue
+
+            if isinstance(current, exp.Lambda):
+                shadowed = {e.name for e in current.expressions if e and e.name}
+                if shadowed:
+                    active_types = {k: v for k, v in active_types.items() if k not in shadowed}
+                    if not active_types:
+                        continue
+                if isinstance(current.this, exp.Expr):
+                    stack.append((current.this, active_types, current, "this", None))
+                continue
+
+            replacement: exp.Expr | None = None
+
+            if isinstance(current, exp.Column):
+                parts = current.parts
+                if parts:
+                    typ = active_types.get(parts[0].name)
+                    if typ is not None:
+                        replacement = _build_ref(parts, typ, current.comments)
+            elif isinstance(current, exp.Dot):
+                dots: list[exp.Dot] = []
+                base: exp.Expr | None = current
+                while isinstance(base, exp.Dot):
+                    dots.append(base)
+                    base = base.this
+
+                if (
+                    isinstance(base, exp.Column)
+                    and base.parts
+                    and all(isinstance(d.expression, exp.Expr) for d in dots)
+                ):
+                    typ = active_types.get(base.parts[0].name)
+                    if typ is not None:
+                        dot_comments = list(base.comments) if base.comments else []
+                        extra_parts: list[exp.Expr] = []
+                        for dot in reversed(dots):
+                            if dot.comments:
+                                dot_comments.extend(dot.comments)
+                            extra_parts.append(dot.expression)
+                        replacement = _build_ref([*base.parts, *extra_parts], typ, dot_comments)
+
+                if replacement is None:
+                    if isinstance(base, exp.Expr):
+                        stack.append((base, active_types, dots[-1], "this", None))
+                    for dot in dots:
+                        if isinstance(dot.expression, exp.Expr):
+                            stack.append((dot.expression, active_types, dot, "expression", None))
+                    continue
+
+            if replacement is not None:
+                if parent is None:
+                    node = replacement
+                elif list_index is not None and arg_key is not None:
+                    parent.args[arg_key][list_index] = replacement
+                    replacement.parent = parent
+                    replacement.arg_key = arg_key
+                    replacement.index = list_index
+                elif arg_key is not None:
+                    parent.set(arg_key, replacement)
+
+                if isinstance(current, exp.Dot):
+                    cur: exp.Expr | None = replacement
+                    while isinstance(cur, exp.Dot):
+                        if isinstance(cur.expression, exp.Expr):
+                            stack.append((cur.expression, active_types, cur, "expression", None))
+                        cur = cur.this
+                continue
+
+            for key, value in current.args.items():
+                if isinstance(value, exp.Expr):
+                    stack.append((value, active_types, current, key, None))
+                elif isinstance(value, list):
+                    for i, item in enumerate(value):
+                        if isinstance(item, exp.Expr):
+                            stack.append((item, active_types, current, key, i))
+
         return node
 
     def _parse_truncate_table(self) -> exp.TruncateTable | None | exp.Expr:
