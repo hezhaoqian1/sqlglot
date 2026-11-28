@@ -351,6 +351,23 @@ class IsPredicatePrecedence(Enum):
     LOW = auto()
 
 
+_IS_PREDICATES = (exp.Is, exp.NullSafeEQ, exp.NullSafeNEQ)
+_IS_LHS_WRAP_TYPES = (exp.Connector, exp.Not, exp.NullSafeNEQ)
+_IS_RHS_WRAP_TYPES = (exp.Predicate, exp.Connector, exp.Not, exp.Escape)
+_AT_WORDS: frozenset[str] = frozenset(("AT", "at", "At", "aT"))
+_WINDOW_TEXT_FIRST_CHARS: frozenset[str] = frozenset(("W", "w", "I", "i", "R", "r"))
+
+
+def _build_no_paren_func_first_chars(parsers: t.Mapping[str, t.Any]) -> frozenset[str]:
+    chars: set[str] = set()
+    for key in parsers:
+        if key:
+            first = key[0]
+            chars.add(first.upper())
+            chars.add(first.lower())
+    return frozenset(chars)
+
+
 class Parser:
     """
     Parser consumes a list of tokens produced by the Tokenizer and produces a parsed syntax tree.
@@ -2040,6 +2057,100 @@ class Parser:
     SHOW_TRIE: t.ClassVar[dict] = new_trie(key.split(" ") for key in SHOW_PARSERS)
     SET_TRIE: t.ClassVar[dict] = new_trie(key.split(" ") for key in SET_PARSERS)
 
+    _BITWISE_FAST_TOKENS: t.ClassVar[frozenset[TokenType]] = (
+        frozenset(BITWISE)
+        | frozenset(JSON_OPERATORS)
+        | frozenset({TokenType.DPIPE, TokenType.DQMARK, TokenType.LT, TokenType.GT})
+    )
+    _RANGE_FAST_TOKENS: t.ClassVar[frozenset[TokenType]] = (
+        frozenset(RANGE_PARSERS)
+        | frozenset(IS_PREDICATE_TOKENS)
+        | frozenset({TokenType.NOT, TokenType.ISNULL, TokenType.NOTNULL})
+    )
+    _COLUMN_STOP_TOKENS: t.ClassVar[frozenset[TokenType]] = frozenset(COLUMN_OPERATORS) | frozenset(
+        COLUMN_POSTFIX_TOKENS
+    )
+    _EQUALITY_CLASSES: t.ClassVar[frozenset[type[exp.Expr]]] = frozenset(EQUALITY.values())
+    _COMPARISON_CLASSES: t.ClassVar[frozenset[type[exp.Expr]]] = frozenset(COMPARISON.values())
+    _HAS_CUSTOM_FACTOR_OPERAND: t.ClassVar[bool] = False
+    _HAS_CUSTOM_AT_TIME_ZONE: t.ClassVar[bool] = False
+    _HAS_CUSTOM_IS_PREDICATE_AHEAD: t.ClassVar[bool] = False
+    _HAS_CUSTOM_RESPECT_NULLS: t.ClassVar[bool] = False
+    _HAS_CUSTOM_ID_VAR_HELPERS: t.ClassVar[bool] = False
+    _HAS_CUSTOM_ALIAS_GUARDS: t.ClassVar[bool] = False
+    _HAS_CUSTOM_ID_VAR: t.ClassVar[bool] = False
+    _NO_PAREN_FUNC_FIRST_CHARS: t.ClassVar[frozenset[str]] = _build_no_paren_func_first_chars(
+        NO_PAREN_FUNCTION_PARSERS
+    )
+    _ALIAS_START_TOKENS: t.ClassVar[frozenset[TokenType]] = (
+        frozenset(ALIAS_TOKENS)
+        | frozenset(PLACEHOLDER_PARSERS)
+        | frozenset({TokenType.ALIAS, TokenType.L_PAREN, TokenType.IDENTIFIER})
+        | (frozenset({TokenType.STRING}) if STRING_ALIASES else frozenset())
+    )
+    _WINDOW_START_TOKENS: t.ClassVar[frozenset[TokenType]] = frozenset(
+        WINDOW_BEFORE_PAREN_TOKENS
+    ) | frozenset({TokenType.FILTER})
+
+    @classmethod
+    def __init_subclass__(cls, **kwargs: t.Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._BITWISE_FAST_TOKENS = (
+            frozenset(cls.BITWISE)
+            | frozenset(cls.JSON_OPERATORS)
+            | frozenset({TokenType.DPIPE, TokenType.DQMARK, TokenType.LT, TokenType.GT})
+        )
+        cls._RANGE_FAST_TOKENS = (
+            frozenset(cls.RANGE_PARSERS)
+            | frozenset(cls.IS_PREDICATE_TOKENS)
+            | frozenset({TokenType.NOT, TokenType.ISNULL, TokenType.NOTNULL})
+        )
+        cls._COLUMN_STOP_TOKENS = frozenset(cls.COLUMN_OPERATORS) | frozenset(
+            cls.COLUMN_POSTFIX_TOKENS
+        )
+        cls._EQUALITY_CLASSES = frozenset(cls.EQUALITY.values())
+        cls._COMPARISON_CLASSES = frozenset(cls.COMPARISON.values())
+        sub_mro = [base for base in cls.__mro__ if base is not Parser]
+        cls._HAS_CUSTOM_FACTOR_OPERAND = any(
+            "_parse_factor_operand" in base.__dict__ for base in sub_mro
+        )
+        cls._HAS_CUSTOM_AT_TIME_ZONE = any(
+            "_parse_at_time_zone" in base.__dict__ for base in sub_mro
+        )
+        cls._HAS_CUSTOM_IS_PREDICATE_AHEAD = any(
+            "_is_predicate_ahead" in base.__dict__ for base in sub_mro
+        )
+        cls._HAS_CUSTOM_RESPECT_NULLS = any(
+            "_parse_respect_or_ignore_nulls" in base.__dict__ for base in sub_mro
+        )
+        cls._HAS_CUSTOM_ID_VAR_HELPERS = any(
+            "_parse_identifier" in base.__dict__
+            or "_parse_placeholder" in base.__dict__
+            or "_advance_any" in base.__dict__
+            for base in sub_mro
+        )
+        cls._HAS_CUSTOM_ALIAS_GUARDS = any(
+            "_can_parse_limit_or_offset" in base.__dict__
+            or "_can_parse_named_window" in base.__dict__
+            for base in sub_mro
+        )
+        cls._HAS_CUSTOM_ID_VAR = cls._HAS_CUSTOM_ID_VAR_HELPERS or any(
+            "_parse_id_var" in base.__dict__ or "_parse_string_as_identifier" in base.__dict__
+            for base in sub_mro
+        )
+        cls._NO_PAREN_FUNC_FIRST_CHARS = _build_no_paren_func_first_chars(
+            cls.NO_PAREN_FUNCTION_PARSERS
+        )
+        cls._ALIAS_START_TOKENS = (
+            frozenset(cls.ALIAS_TOKENS)
+            | frozenset(cls.PLACEHOLDER_PARSERS)
+            | frozenset({TokenType.ALIAS, TokenType.L_PAREN, TokenType.IDENTIFIER})
+            | (frozenset({TokenType.STRING}) if cls.STRING_ALIASES else frozenset())
+        )
+        cls._WINDOW_START_TOKENS = frozenset(cls.WINDOW_BEFORE_PAREN_TOKENS) | frozenset(
+            {TokenType.FILTER}
+        )
+
     def __init__(
         self,
         error_level: ErrorLevel | None = None,
@@ -2091,8 +2202,15 @@ class Parser:
         self._index = index
         tokens = self._tokens
         size = self._tokens_size
-        self._curr = tokens[index] if index < size else SENTINEL_NONE
-        self._next = tokens[index + 1] if index + 1 < size else SENTINEL_NONE
+        if index + 1 < size:
+            self._curr = tokens[index]
+            self._next = tokens[index + 1]
+        elif index < size:
+            self._curr = tokens[index]
+            self._next = SENTINEL_NONE
+        else:
+            self._curr = SENTINEL_NONE
+            self._next = SENTINEL_NONE
 
         if index > 0:
             prev = tokens[index - 1]
@@ -2124,7 +2242,9 @@ class Parser:
         if self._curr.token_type == token_type:
             if advance:
                 self._advance()
-            self._add_comments(expression)
+            if expression and self._prev_comments:
+                expression.add_comments(self._prev_comments)
+                self._prev_comments = []
             return True
         return False
 
@@ -2155,10 +2275,24 @@ class Parser:
         return False
 
     def _match_text_seq(self, *texts: str, advance: bool = True) -> bool:
-        index = self._index
+        if not texts:
+            return True
+
+        curr = self._curr
         excluded_tokens = self.TEXT_MATCH_EXCLUDED_TOKENS
-        for text in texts:
-            if self._curr.token_type not in excluded_tokens and self._curr.text.upper() == text:
+        if curr.token_type in excluded_tokens or curr.text.upper() != texts[0]:
+            return False
+
+        if len(texts) == 1:
+            if advance:
+                self._advance()
+            return True
+
+        index = self._index
+        self._advance()
+        for i in range(1, len(texts)):
+            curr = self._curr
+            if curr.token_type not in excluded_tokens and curr.text.upper() == texts[i]:
                 self._advance()
             else:
                 self._retreat(index)
@@ -2166,7 +2300,7 @@ class Parser:
 
         if not advance:
             self._retreat(index)
-        elif len(texts) > 1:
+        else:
             matched = self._tokens[index : self._index]
             comments = [comment for token in matched for comment in token.comments]
             if comments:
@@ -2306,7 +2440,11 @@ class Parser:
     ) -> E:
         if token:
             instance.update_positions(token)
-        instance.add_comments(comments) if comments else self._add_comments(instance)
+        if comments:
+            instance.add_comments(comments)
+        elif self._prev_comments:
+            instance.add_comments(self._prev_comments)
+            self._prev_comments = []
         if not instance.is_primitive:
             instance = self.validate_expression(instance)
         return instance
@@ -6350,21 +6488,21 @@ class Parser:
 
     def _parse_assignment(self) -> exp.Expr | None:
         this = self._parse_disjunction()
-        if not this and self._next.token_type in self.ASSIGNMENT:
+        assignment = self.ASSIGNMENT
+        if not this and self._next.token_type in assignment:
             # This allows us to parse <non-identifier token> := <expr>
             this = exp.column(
                 t.cast(str, self._advance_any(ignore_reserved=True) and self._prev.text)
             )
 
-        while self._match_set(self.ASSIGNMENT):
+        while (token_type := self._curr.token_type) in assignment:
+            self._advance()
             if isinstance(this, exp.Column) and len(this.parts) == 1:
                 this = this.this
 
             comments = self._prev_comments
             this = self.expression(
-                self.ASSIGNMENT[self._prev.token_type](
-                    this=this, expression=self._parse_assignment()
-                ),
+                assignment[token_type](this=this, expression=self._parse_assignment()),
                 comments=comments,
             )
 
@@ -6372,24 +6510,24 @@ class Parser:
 
     def _parse_disjunction(self) -> exp.Expr | None:
         this = self._parse_conjunction()
-        while self._match_set(self.DISJUNCTION):
+        disjunction = self.DISJUNCTION
+        while (token_type := self._curr.token_type) in disjunction:
+            self._advance()
             comments = self._prev_comments
             this = self.expression(
-                self.DISJUNCTION[self._prev.token_type](
-                    this=this, expression=self._parse_conjunction()
-                ),
+                disjunction[token_type](this=this, expression=self._parse_conjunction()),
                 comments=comments,
             )
         return this
 
     def _parse_conjunction(self) -> exp.Expr | None:
         this = self._parse_equality()
-        while self._match_set(self.CONJUNCTION):
+        conjunction = self.CONJUNCTION
+        while (token_type := self._curr.token_type) in conjunction:
+            self._advance()
             comments = self._prev_comments
             this = self.expression(
-                self.CONJUNCTION[self._prev.token_type](
-                    this=this, expression=self._parse_equality()
-                ),
+                conjunction[token_type](this=this, expression=self._parse_equality()),
                 comments=comments,
             )
         return this
@@ -6402,22 +6540,22 @@ class Parser:
         comments: list[str] | None = None,
         negate: bool = False,
     ) -> exp.Expr:
-        is_predicates = (exp.Is, exp.NullSafeEQ, exp.NullSafeNEQ)
-        if klass in is_predicates:
+        if klass in _IS_PREDICATES:
+            this_type = type(this)
             if (
-                isinstance(this, (exp.Connector, exp.Not, exp.NullSafeNEQ))
-                or type(this) in self.EQUALITY.values()
-                or type(this) in self.COMPARISON.values()
+                isinstance(this, _IS_LHS_WRAP_TYPES)
+                or this_type in self._EQUALITY_CLASSES
+                or this_type in self._COMPARISON_CLASSES
                 or (klass is not exp.Is and isinstance(this, exp.Is))
             ):
                 this = exp.Paren(this=this)
-            if isinstance(expression, (exp.Predicate, exp.Connector, exp.Not, exp.Escape)):
+            if isinstance(expression, _IS_RHS_WRAP_TYPES):
                 expression = exp.Paren(this=expression)
         else:
-            if isinstance(this.this if isinstance(this, exp.Not) else this, is_predicates):
+            if isinstance(this.this if isinstance(this, exp.Not) else this, _IS_PREDICATES):
                 this = exp.Paren(this=this)
             if isinstance(
-                expression.this if isinstance(expression, exp.Not) else expression, is_predicates
+                expression.this if isinstance(expression, exp.Not) else expression, _IS_PREDICATES
             ):
                 expression = exp.Paren(this=expression)
 
@@ -6428,16 +6566,31 @@ class Parser:
 
     def _parse_equality(self, parse_is: bool = True) -> exp.Expr | None:
         this = self._parse_comparison()
+        equality = self.EQUALITY
+        custom_is_pred = self._HAS_CUSTOM_IS_PREDICATE_AHEAD
+        check_is = parse_is and (
+            self.IS_PREDICATE_PRECEDENCE is not IsPredicatePrecedence.HIGH or custom_is_pred
+        )
+        is_predicate_tokens = self.IS_PREDICATE_TOKENS
         while True:
-            if self._match_set(self.EQUALITY):
+            token_type = self._curr.token_type
+            if token_type in equality:
+                self._advance()
                 comments = self._prev_comments
                 this = self._build_predicate(
-                    self.EQUALITY[self._prev.token_type],
+                    equality[token_type],
                     this,
                     self._parse_comparison(),
                     comments=comments,
                 )
-            elif parse_is and self._is_predicate_ahead():
+            elif check_is and (
+                self._is_predicate_ahead()
+                if custom_is_pred
+                else (
+                    token_type in is_predicate_tokens
+                    and (token_type != TokenType.NOT or self._next.token_type == TokenType.NULL)
+                )
+            ):
                 index = self._index
                 # A postfix predicate can itself be an operand, e.g. x IS NULL = FALSE.
                 this = self._parse_comparison(self._parse_range(this, parse_is=True))
@@ -6449,10 +6602,12 @@ class Parser:
 
     def _parse_comparison(self, this: exp.Expr | None = None) -> exp.Expr | None:
         this = this or self._parse_range()
-        while self._match_set(self.COMPARISON):
+        comparison = self.COMPARISON
+        while (token_type := self._curr.token_type) in comparison:
+            self._advance()
             comments = self._prev_comments
             this = self._build_predicate(
-                self.COMPARISON[self._prev.token_type],
+                comparison[token_type],
                 this,
                 self._parse_range(),
                 comments=comments,
@@ -6470,19 +6625,42 @@ class Parser:
     def _parse_range(self, this: exp.Expr | None = None, parse_is: bool = False) -> exp.Expr | None:
         this = this or self._parse_bitwise()
 
-        while True:
-            if not parse_is and self._is_predicate_ahead():
+        range_fast = self._RANGE_FAST_TOKENS
+        range_parsers = self.RANGE_PARSERS
+        custom_is_pred = self._HAS_CUSTOM_IS_PREDICATE_AHEAD
+        check_is = not parse_is and (
+            self.IS_PREDICATE_PRECEDENCE is not IsPredicatePrecedence.HIGH or custom_is_pred
+        )
+        is_predicate_tokens = self.IS_PREDICATE_TOKENS
+        while (token_type := self._curr.token_type) in range_fast:
+            if check_is and (
+                self._is_predicate_ahead()
+                if custom_is_pred
+                else (
+                    token_type in is_predicate_tokens
+                    and (token_type != TokenType.NOT or self._next.token_type == TokenType.NULL)
+                )
+            ):
                 break
-            negate = self._match(TokenType.NOT)
-            if self._match_set(self.RANGE_PARSERS):
-                expression = self.RANGE_PARSERS[self._prev.token_type](self, this)
+            if token_type == TokenType.NOT:
+                negate = True
+                self._advance()
+                token_type = self._curr.token_type
+            else:
+                negate = False
+
+            if token_type in range_parsers:
+                self._advance()
+                expression = range_parsers[token_type](self, this)
                 if not expression:
                     return this
 
                 this = expression
-            elif self._match(TokenType.ISNULL) or (negate and self._match(TokenType.NULL)):
+            elif token_type == TokenType.ISNULL or (negate and token_type == TokenType.NULL):
+                self._advance()
                 this = self._build_predicate(exp.Is, this, exp.Null())
-            elif self._match(TokenType.NOTNULL):
+            elif token_type == TokenType.NOTNULL:
+                self._advance()
                 # Postgres supports ISNULL and NOTNULL for conditions.
                 # https://blog.andreiavram.ro/postgresql-null-composite-type/
                 if self.dialect.NORMALIZE_NOT_NULL:
@@ -6498,8 +6676,7 @@ class Parser:
             if negate:
                 this = self._negate_range(this)
             if (negate or (isinstance(this, exp.Not) and isinstance(this.this, exp.Is))) and (
-                self._curr.token_type == TokenType.NOT
-                or self._curr.token_type in self.RANGE_PARSERS
+                self._curr.token_type == TokenType.NOT or self._curr.token_type in range_parsers
             ):
                 this = self.expression(exp.Paren(this=this))
 
@@ -6731,12 +6908,15 @@ class Parser:
     def _parse_bitwise(self) -> exp.Expr | None:
         this = self._parse_term()
 
-        while True:
-            if self._match_set(self.BITWISE):
+        bitwise_fast = self._BITWISE_FAST_TOKENS
+        while (token_type := self._curr.token_type) in bitwise_fast:
+            if token_type in self.BITWISE:
+                self._advance()
                 this = self.expression(
-                    self.BITWISE[self._prev.token_type](this=this, expression=self._parse_term())
+                    self.BITWISE[token_type](this=this, expression=self._parse_term())
                 )
-            elif self.dialect.DPIPE_IS_STRING_CONCAT and self._match(TokenType.DPIPE):
+            elif token_type == TokenType.DPIPE and self.dialect.DPIPE_IS_STRING_CONCAT:
+                self._advance()
                 this = self.expression(
                     exp.DPipe(
                         this=this,
@@ -6744,20 +6924,24 @@ class Parser:
                         safe=not self.dialect.STRICT_STRING_CONCAT,
                     )
                 )
-            elif self._match(TokenType.DQMARK):
+            elif token_type == TokenType.DQMARK:
+                self._advance()
                 this = self.expression(
                     exp.Coalesce(this=this, expressions=ensure_list(self._parse_term()))
                 )
-            elif self._match_pair(TokenType.LT, TokenType.LT):
+            elif token_type == TokenType.LT and self._next.token_type == TokenType.LT:
+                self._advance(2)
                 this = self.expression(
                     exp.BitwiseLeftShift(this=this, expression=self._parse_term())
                 )
-            elif self._match_pair(TokenType.GT, TokenType.GT):
+            elif token_type == TokenType.GT and self._next.token_type == TokenType.GT:
+                self._advance(2)
                 this = self.expression(
                     exp.BitwiseRightShift(this=this, expression=self._parse_term())
                 )
-            elif self.JSON_OPERATORS and self._match_set(self.JSON_OPERATORS):
-                this = self.JSON_OPERATORS[self._prev.token_type](self, this, self._parse_term())
+            elif self.JSON_OPERATORS and token_type in self.JSON_OPERATORS:
+                self._advance()
+                this = self.JSON_OPERATORS[token_type](self, this, self._parse_term())
             else:
                 break
 
@@ -6766,8 +6950,10 @@ class Parser:
     def _parse_term(self, parse_mod: bool = True) -> exp.Expr | None:
         this = self._parse_factor(parse_mod=parse_mod)
 
-        while self._match_set(self.TERM):
-            klass = self.TERM[self._prev.token_type]
+        term = self.TERM
+        while (token_type := self._curr.token_type) in term:
+            self._advance()
+            klass = term[token_type]
             comments = self._prev_comments
             expression = self._parse_factor(parse_mod=parse_mod)
 
@@ -6789,17 +6975,30 @@ class Parser:
                 collate.set("expression", ident if ident.quoted else exp.var(ident.name))
 
     def _parse_factor(self, parse_mod: bool = True) -> exp.Expr | None:
-        parse_method = self._parse_factor_operand
-        this = self._parse_at_time_zone(parse_method())
+        if self._HAS_CUSTOM_FACTOR_OPERAND:
+            this = self._parse_factor_operand()
+        elif self.EXPONENT:
+            this = self._parse_exponent()
+        else:
+            this = self._parse_unary()
 
-        while self._match_set(self.FACTOR, advance=False):
-            if not parse_mod and self._curr.token_type == TokenType.MOD:
+        if self._curr.text in _AT_WORDS or self._HAS_CUSTOM_AT_TIME_ZONE:
+            this = self._parse_at_time_zone(this)
+
+        factor = self.FACTOR
+        while (token_type := self._curr.token_type) in factor:
+            if not parse_mod and token_type == TokenType.MOD:
                 break
 
             self._advance()
-            klass = self.FACTOR[self._prev.token_type]
+            klass = factor[token_type]
             comments = self._prev_comments
-            expression = parse_method()
+            if self._HAS_CUSTOM_FACTOR_OPERAND:
+                expression = self._parse_factor_operand()
+            elif self.EXPONENT:
+                expression = self._parse_exponent()
+            else:
+                expression = self._parse_unary()
 
             if not expression and klass is exp.IntDiv and self._prev.text.isalpha():
                 self._retreat(self._index - 1)
@@ -6820,17 +7019,21 @@ class Parser:
 
     def _parse_exponent(self) -> exp.Expr | None:
         this = self._parse_unary()
-        while self._match_set(self.EXPONENT):
+        exponent = self.EXPONENT
+        while (token_type := self._curr.token_type) in exponent:
+            self._advance()
             comments = self._prev_comments
             this = self.expression(
-                self.EXPONENT[self._prev.token_type](this=this, expression=self._parse_unary()),
+                exponent[token_type](this=this, expression=self._parse_unary()),
                 comments=comments,
             )
         return this
 
     def _parse_unary(self) -> exp.Expr | None:
-        if self._match_set(self.UNARY_PARSERS):
-            return self.UNARY_PARSERS[self._prev.token_type](self)
+        token_type = self._curr.token_type
+        if token_type in self.UNARY_PARSERS:
+            self._advance()
+            return self.UNARY_PARSERS[token_type](self)
         return self._parse_type()
 
     def _parse_type(
@@ -7252,29 +7455,28 @@ class Parser:
         return self._parse_at_time_zone(at_time_zone)
 
     def _parse_atom(self) -> exp.Expr | None:
-        if (
-            self._curr.token_type in self.IDENTIFIER_TOKENS
-            and (column := self._parse_column()) is not None
-        ):
-            return column
-
         token = self._curr
         token_type = token.token_type
 
-        if not (primary_parser := self.PRIMARY_PARSERS.get(token_type)):
+        if token_type in self.IDENTIFIER_TOKENS:
+            if (column := self._parse_column()) is not None:
+                return column
+            token = self._curr
+            token_type = token.token_type
+
+        primary_parsers = self.PRIMARY_PARSERS
+        if token_type not in primary_parsers:
             return None
 
         next_type = self._next.token_type
 
-        if (
-            next_type in self.COLUMN_OPERATORS
-            or next_type in self.COLUMN_POSTFIX_TOKENS
-            or (token_type == TokenType.STRING and next_type == TokenType.STRING)
+        if next_type in self._COLUMN_STOP_TOKENS or (
+            token_type == TokenType.STRING and next_type == TokenType.STRING
         ):
             return None
 
         self._advance()
-        return primary_parser(self, token)
+        return primary_parsers[token_type](self, token)
 
     def _parse_column(self) -> exp.Expr | None:
         column: exp.Expr | None = self._parse_column_parts_fast()
@@ -7285,9 +7487,13 @@ class Parser:
             column = self._parse_column_ops(this) if this else this
 
         if column:
-            if self.dialect.SUPPORTS_COLUMN_JOIN_MARKS and self._match(TokenType.JOIN_MARKER):
+            if (
+                self._curr.token_type == TokenType.JOIN_MARKER
+                and self.dialect.SUPPORTS_COLUMN_JOIN_MARKS
+            ):
+                self._advance()
                 column.set("join_mark", True)
-            if self.COLON_IS_VARIANT_EXTRACT:
+            if self.COLON_IS_VARIANT_EXTRACT and self._curr.token_type == TokenType.COLON:
                 column = self._parse_colon_as_variant_extract(column)
 
         return column
@@ -7299,34 +7505,88 @@ class Parser:
         that nothing complex follows. If it does, retreats and returns None so
         the slow path can handle it. For >4 parts, wraps in exp.Dot nodes.
         """
+        token = self._curr
+        identifier_tokens = self.IDENTIFIER_TOKENS
+        if token.token_type not in identifier_tokens:
+            return None
+
+        text = token.text
+        if text:
+            first = text[0]
+            if (
+                (first in self._NO_PAREN_FUNC_FIRST_CHARS or first > "\x7f")
+                and text.upper() in self.NO_PAREN_FUNCTION_PARSERS
+            ) or (self._prior_depth and (first == "P" or first == "p") and text.upper() == "PRIOR"):
+                return None
+
+        column_stop_tokens = self._COLUMN_STOP_TOKENS
+        next_tt = self._next.token_type
+        if next_tt != TokenType.DOT:
+            if next_tt in column_stop_tokens:
+                return None
+
+            self._advance()
+            comments = self._prev_comments
+            if comments:
+                self._prev_comments = []
+            ident = exp.Identifier(this=text, quoted=token.token_type == TokenType.IDENTIFIER)
+            ident.update_positions(token)
+            column: exp.Column | exp.Dot = exp.Column(this=ident)
+            if comments:
+                column.add_comments(comments)
+            return column
+
         index = self._index
-        parts: list[exp.Identifier] | None = None
+        size = self._tokens_size
+        tokens = self._tokens
+        if index + 2 >= size:
+            return None
+        t2 = tokens[index + 2]
+        if t2.token_type not in identifier_tokens:
+            return None
+
+        next3_tt = tokens[index + 3].token_type if index + 3 < size else TokenType.SENTINEL
+        if next3_tt != TokenType.DOT:
+            if next3_tt in column_stop_tokens:
+                return None
+
+            t1 = self._next
+            self._advance(3)
+            ident0 = exp.Identifier(this=text, quoted=token.token_type == TokenType.IDENTIFIER)
+            ident0.update_positions(token)
+            ident1 = exp.Identifier(this=t2.text, quoted=t2.token_type == TokenType.IDENTIFIER)
+            ident1.update_positions(t2)
+            column = exp.Column(this=ident1, table=ident0)
+            c0 = token.comments
+            c2 = t2.comments
+            if c0:
+                column.add_comments(c0)
+            elif t1.comments:
+                ident0.add_comments(t1.comments)
+            if c2:
+                column.add_comments(c2)
+                self._prev_comments = []
+            return column
+
+        parts: list[exp.Identifier] = []
         all_comments: list[str] | None = None
 
-        while self._match_set(self.IDENTIFIER_TOKENS):
+        while self._curr.token_type in identifier_tokens:
+            self._advance()
             token = self._prev
             comments = self._prev_comments
 
-            if parts is None and (
-                (upper := token.text.upper()) in self.NO_PAREN_FUNCTION_PARSERS
-                or (self._prior_depth and upper == "PRIOR")
-            ):
-                self._retreat(index)
-                return None
-
-            has_dot = self._match(TokenType.DOT)
             curr_tt = self._curr.token_type
-
-            if not has_dot:
-                if curr_tt in self.COLUMN_OPERATORS or curr_tt in self.COLUMN_POSTFIX_TOKENS:
+            has_dot = curr_tt == TokenType.DOT
+            if has_dot:
+                self._advance()
+                curr_tt = self._curr.token_type
+                if curr_tt not in identifier_tokens:
                     self._retreat(index)
                     return None
-            elif curr_tt not in self.IDENTIFIER_TOKENS:
+            elif curr_tt in column_stop_tokens:
                 self._retreat(index)
                 return None
-
-            if parts is None:
-                parts = []
 
             if comments:
                 if all_comments is None:
@@ -7334,28 +7594,18 @@ class Parser:
                 all_comments.extend(comments)
                 self._prev_comments = []
 
-            parts.append(
-                self.expression(
-                    exp.Identifier(
-                        this=token.text, quoted=token.token_type == TokenType.IDENTIFIER
-                    ),
-                    token,
-                )
-            )
+            ident = exp.Identifier(this=token.text, quoted=token.token_type == TokenType.IDENTIFIER)
+            ident.update_positions(token)
+            if self._prev_comments:
+                ident.add_comments(self._prev_comments)
+                self._prev_comments = []
+            parts.append(ident)
 
             if not has_dot:
                 break
 
-        if parts is None:
-            return None
-
         n = len(parts)
-
-        if n == 1:
-            column: exp.Column | exp.Dot = exp.Column(this=parts[0])
-        elif n == 2:
-            column = exp.Column(this=parts[1], table=parts[0])
-        elif n == 3:
+        if n == 3:
             column = exp.Column(this=parts[2], table=parts[1], db=parts[0])
         else:
             column = exp.Column(this=parts[3], table=parts[2], db=parts[1], catalog=parts[0])
@@ -7681,22 +7931,32 @@ class Parser:
         comments = self._curr.comments
         prev = self._prev
         token = self._curr
-        token_type = self._curr.token_type
-        this: str | exp.Expr = self._curr.text
-        upper = self._curr.text.upper()
+        token_type = token.token_type
+        token_text = token.text
+        this: str | exp.Expr = token_text
+        upper: str | None = None
 
         after_dot = prev.token_type == TokenType.DOT
-        parser = self.NO_PAREN_FUNCTION_PARSERS.get(upper)
         if (
             optional_parens
-            and (parser or (self._prior_depth and upper == "PRIOR"))
-            and token_type not in self.INVALID_FUNC_NAME_TOKENS
             and not after_dot
+            and token_type not in self.INVALID_FUNC_NAME_TOKENS
+            and token_text
         ):
-            self._advance()
-            return self._parse_window(
-                parser(self) if parser else self.expression(exp.Prior(this=self._parse_bitwise()))
-            )
+            first = token_text[0]
+            if first in self._NO_PAREN_FUNC_FIRST_CHARS or first > "\x7f":
+                upper = token_text.upper()
+                if parser := self.NO_PAREN_FUNCTION_PARSERS.get(upper):
+                    self._advance()
+                    return self._parse_window(parser(self))
+            if self._prior_depth and (first == "P" or first == "p"):
+                if upper is None:
+                    upper = token_text.upper()
+                if upper == "PRIOR":
+                    self._advance()
+                    return self._parse_window(
+                        self.expression(exp.Prior(this=self._parse_bitwise()))
+                    )
 
         if self._next.token_type != TokenType.L_PAREN:
             if optional_parens and token_type in self.NO_PAREN_FUNCTIONS and not after_dot:
@@ -7713,6 +7973,8 @@ class Parser:
 
         self._advance(2)
 
+        if upper is None:
+            upper = token_text.upper()
         parser = self.FUNCTION_PARSERS.get(upper)
         if parser and not anonymous:
             result = parser(self)
@@ -7957,7 +8219,13 @@ class Parser:
             )
         else:
             self._match(TokenType.ALL)  # ALL is the default/no-op aggregate modifier (SQL-92)
-            this = self._parse_per(self._parse_select_or_expression(alias=alias))
+            this = self._parse_select_or_expression(alias=alias)
+            if self._curr.token_type in self.LAMBDA_ARG_TERMINATORS:
+                return this
+            this = self._parse_per(this)
+
+        if self._curr.token_type in self.LAMBDA_ARG_TERMINATORS:
+            return this
 
         return self._parse_limit(
             self._parse_respect_or_ignore_nulls(
@@ -9177,6 +9445,24 @@ class Parser:
         return self.expression(exp.Ordered(this=this, nulls_first=False, with_fill=with_fill))
 
     def _parse_window(self, this: exp.Expr | None, alias: bool = False) -> exp.Expr | None:
+        if not alias and not isinstance(this, exp.AggFunc) and not self._HAS_CUSTOM_RESPECT_NULLS:
+            curr = self._curr
+            if curr.token_type not in self._WINDOW_START_TOKENS:
+                text = curr.text
+                if not text:
+                    return this
+                first_char = text[0]
+                if (
+                    first_char not in _WINDOW_TEXT_FIRST_CHARS
+                    and first_char <= "\x7f"
+                    and not (
+                        self.SUPPORTS_NTH_VALUE_FROM_MODIFIER
+                        and isinstance(this, exp.NthValue)
+                        and (first_char == "F" or first_char == "f")
+                    )
+                ):
+                    return this
+
         func = this
         comments = func.comments if isinstance(func, exp.Expr) else None
 
@@ -9315,24 +9601,38 @@ class Parser:
         }
 
     def _parse_alias(self, this: exp.Expr | None, explicit: bool = False) -> exp.Expr | None:
+        token_type = self._curr.token_type
+        if explicit:
+            if token_type != TokenType.ALIAS:
+                return this
+        elif not self._HAS_CUSTOM_ID_VAR and token_type not in self._ALIAS_START_TOKENS:
+            return this
+
         # In some dialects, LIMIT and OFFSET can act as both identifiers and keywords (clauses)
         # so this section tries to parse the clause version and if it fails, it treats the token
         # as an identifier (alias)
-        if self._can_parse_limit_or_offset():
+        if (
+            token_type in self.AMBIGUOUS_ALIAS_TOKENS or self._HAS_CUSTOM_ALIAS_GUARDS
+        ) and self._can_parse_limit_or_offset():
             return this
 
         # WINDOW is in ID_VAR_TOKENS, so it can be consumed as an implicit alias. Detect the
         # named-window clause shape (`WINDOW <ident> AS (...)`) and avoid swallowing it.
-        if self._can_parse_named_window():
+        if (
+            token_type == TokenType.WINDOW or self._HAS_CUSTOM_ALIAS_GUARDS
+        ) and self._can_parse_named_window():
             return this
 
-        any_token = self._match(TokenType.ALIAS)
+        if token_type == TokenType.ALIAS:
+            any_token = True
+            self._advance()
+        else:
+            any_token = False
+
         comments = self._prev_comments
 
-        if explicit and not any_token:
-            return this
-
-        if self._match(TokenType.L_PAREN):
+        if self._curr.token_type == TokenType.L_PAREN:
+            self._advance()
             aliases = self.expression(
                 exp.Aliases(
                     this=this, expressions=self._parse_csv(lambda: self._parse_id_var(any_token))
@@ -9362,14 +9662,35 @@ class Parser:
         any_token: bool = True,
         tokens: t.Collection[TokenType] | None = None,
     ) -> exp.Expr | None:
-        expression = self._parse_identifier()
-        if not expression and (
-            (any_token and self._advance_any()) or self._match_set(tokens or self.ID_VAR_TOKENS)
-        ):
-            quoted = self._prev.token_type == TokenType.STRING
-            expression = self._identifier_expression(quoted=quoted)
+        if self._HAS_CUSTOM_ID_VAR_HELPERS:
+            expression = self._parse_identifier()
+            if not expression and (
+                (any_token and self._advance_any()) or self._match_set(tokens or self.ID_VAR_TOKENS)
+            ):
+                quoted = self._prev.token_type == TokenType.STRING
+                expression = self._identifier_expression(quoted=quoted)
+            return expression
 
-        return expression
+        token = self._curr
+        token_type = token.token_type
+        if token_type == TokenType.IDENTIFIER:
+            self._advance()
+            return self._identifier_expression(token, quoted=True)
+
+        if token_type in self.PLACEHOLDER_PARSERS:
+            expression = self._parse_placeholder()
+            if expression:
+                return expression
+            token = self._curr
+            token_type = token.token_type
+
+        if (any_token and token and token_type not in self.RESERVED_TOKENS) or token_type in (
+            tokens or self.ID_VAR_TOKENS
+        ):
+            self._advance()
+            return self._identifier_expression(token, quoted=token_type == TokenType.STRING)
+
+        return None
 
     def _parse_string(self) -> exp.Expr | None:
         if self._match_set(self.STRING_PARSERS):
@@ -9465,9 +9786,11 @@ class Parser:
         parse_result = parse_method()
         items = [parse_result] if parse_result is not None else []
 
-        while self._match(sep):
-            if isinstance(parse_result, exp.Expr):
-                self._add_comments(parse_result)
+        while self._curr.token_type == sep:
+            self._advance()
+            if self._prev_comments and isinstance(parse_result, exp.Expr):
+                parse_result.add_comments(self._prev_comments)
+                self._prev_comments = []
             parse_result = parse_method()
             if parse_result is not None:
                 items.append(parse_result)
