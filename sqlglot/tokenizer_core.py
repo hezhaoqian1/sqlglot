@@ -567,6 +567,7 @@ _NON_OPERATOR_COMMENT_TOKENS = (
 class _CoreTables:
     __slots__ = (
         "comment_starts_by_char",
+        "nested_comment_starts",
         "var_re",
         "fast_re",
         "trie_word_heads",
@@ -576,12 +577,14 @@ class _CoreTables:
     def __init__(
         self,
         comment_starts_by_char: dict[str, tuple[str, ...]],
+        nested_comment_starts: dict[str, str],
         var_re: re.Pattern[str],
         fast_re: re.Pattern[str],
         trie_word_heads: frozenset[str],
         has_var_single: bool,
     ) -> None:
         self.comment_starts_by_char = comment_starts_by_char
+        self.nested_comment_starts = nested_comment_starts
         self.var_re = var_re
         self.fast_re = fast_re
         self.trie_word_heads = trie_word_heads
@@ -679,9 +682,23 @@ def _get_core_tables(
         return cached.tables
 
     comment_starts: dict[str, list[str]] = {}
-    for cs in comments:
+    nested_comment_starts: dict[str, str] = {}
+    for cs, ce in comments.items():
         if cs:
             comment_starts.setdefault(cs[0], []).append(cs)
+            if ce:
+                for other_cs, other_ce in comments.items():
+                    if (
+                        other_cs
+                        and other_ce == ce
+                        and len(other_cs) < len(cs)
+                        and cs.startswith(other_cs)
+                        and (
+                            cs not in nested_comment_starts
+                            or len(other_cs) < len(nested_comment_starts[cs])
+                        )
+                    ):
+                        nested_comment_starts[cs] = other_cs
     comment_starts_by_char: dict[str, tuple[str, ...]] = {
         ch: tuple(sorted(starts, key=len, reverse=True)) for ch, starts in comment_starts.items()
     }
@@ -840,6 +857,7 @@ def _get_core_tables(
 
     tables = _CoreTables(
         comment_starts_by_char=comment_starts_by_char,
+        nested_comment_starts=nested_comment_starts,
         var_re=var_re,
         fast_re=fast_re,
         trie_word_heads=frozenset(trie_word_heads_set),
@@ -879,6 +897,7 @@ class TokenizerCore:
         "_prev_has_comments",
         "_has_unicode_identifiers",
         "_comment_starts_by_char",
+        "_nested_comment_starts",
         "_var_re",
         "_fast_re",
         "_trie_word_heads",
@@ -1018,6 +1037,7 @@ class TokenizerCore:
             bool(unescaped_sequences or "\\" in string_escapes),
         )
         self._comment_starts_by_char = tables.comment_starts_by_char
+        self._nested_comment_starts = tables.nested_comment_starts
         self._var_re = tables.var_re
         self._fast_re = tables.fast_re
         self._trie_word_heads = tables.trie_word_heads
@@ -1684,6 +1704,12 @@ class TokenizerCore:
 
             comment_end_size = len(comment_end)
             nested_comments = self.nested_comments
+            nested_start = (
+                self._nested_comment_starts.get(comment_start, comment_start)
+                if nested_comments and self._nested_comment_starts
+                else comment_start
+            )
+            nested_start_size = len(nested_start)
             end_idx = sql.find(comment_end, body_start)
             if end_idx == -1:
                 self._current = size
@@ -1691,12 +1717,9 @@ class TokenizerCore:
                 raise TokenError("Unterminated comment")
 
             end_pos = end_idx + comment_end_size
-            nested_search_end = min(size, max(end_pos, end_idx + comment_start_size - 1))
+            nested_search_end = min(size, max(end_pos, end_idx + nested_start_size - 1))
             if (
-                (
-                    not nested_comments
-                    or sql.find(comment_start, body_start, nested_search_end) == -1
-                )
+                (not nested_comments or sql.find(nested_start, body_start, nested_search_end) == -1)
                 and sql.find("\r", self._start, end_pos) == -1
                 and "\n" not in comment_start
                 and "\n" not in comment_end
@@ -1725,11 +1748,11 @@ class TokenizerCore:
                         if self._current + comment_end_size > size:
                             break
                         self._advance(comment_end_size)
-                    elif nested_comments and self._chars(comment_start_size) == comment_start:
+                    elif nested_comments and self._chars(nested_start_size) == nested_start:
                         comment_count += 1
-                        if self._current + comment_start_size > size:
+                        if self._current + nested_start_size > size:
                             break
-                        self._advance(comment_start_size)
+                        self._advance(nested_start_size)
                     elif self._end:
                         break
                     else:
