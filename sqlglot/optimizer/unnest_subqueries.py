@@ -84,8 +84,8 @@ def unnest(select, parent_select, next_alias_name):
     predicate = select.find_ancestor(exp.Condition)
     if (
         not predicate
-        # EXISTS tests row presence, so joining its potentially many or NULL-valued rows is unsafe.
-        or isinstance(predicate, exp.Exists)
+        # EXISTS tests row presence; ALL quantifies over all rows and cannot be unnested into a scalar cross join.
+        or isinstance(predicate, (exp.Exists, exp.All))
         # Scalar IN-list elements cannot replace the entire membership predicate.
         or (isinstance(predicate, exp.In) and predicate.expressions)
         # Do not unnest subqueries inside table-valued functions such as
@@ -96,6 +96,7 @@ def unnest(select, parent_select, next_alias_name):
         )
         or parent_select is not predicate.parent_select
         or not parent_select.args.get("from_")
+        or _has_enclosing_limit_or_offset(select)
     ):
         return
 
@@ -238,7 +239,12 @@ def unnest(select, parent_select, next_alias_name):
 def decorrelate(select, parent_select, external_columns, next_alias_name):
     where = select.args.get("where")
 
-    if not where or where.find(exp.Or) or select.find(exp.Limit, exp.Offset, exp.Fetch):
+    if (
+        not where
+        or where.find(exp.Or)
+        or select.find(exp.Limit, exp.Offset, exp.Fetch)
+        or _has_enclosing_limit_or_offset(select)
+    ):
         return
 
     parent_predicate = select.find_ancestor(exp.Predicate)
@@ -717,6 +723,15 @@ def _has_aggregate_projection(select: exp.Select) -> bool:
 def _has_order_aggregate(select: exp.Select) -> bool:
     order = select.args.get("order")
     return order is not None and projection_has_aggregate(order, select.args.get("windows"))
+
+
+def _has_enclosing_limit_or_offset(select: exp.Expr) -> bool:
+    parent = select.parent
+    while isinstance(parent, exp.Subquery):
+        if parent.args.get("limit") or parent.args.get("offset"):
+            return True
+        parent = parent.parent
+    return False
 
 
 def _other_operand(expression: object) -> exp.Expr | None:

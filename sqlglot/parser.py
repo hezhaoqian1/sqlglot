@@ -2091,6 +2091,14 @@ class Parser:
     _WINDOW_START_TOKENS: t.ClassVar[frozenset[TokenType]] = frozenset(
         WINDOW_BEFORE_PAREN_TOKENS
     ) | frozenset({TokenType.FILTER})
+    _QUANTIFIER_RANGE_TOKENS: t.ClassVar[frozenset[TokenType]] = frozenset(
+        {TokenType.RLIKE, TokenType.IRLIKE, TokenType.SIMILAR_TO, TokenType.TILDE}
+    )
+    _QUANTIFIER_PREV_TOKENS: t.ClassVar[frozenset[TokenType]] = (
+        frozenset(EQUALITY)
+        | frozenset(COMPARISON)
+        | (_QUANTIFIER_RANGE_TOKENS & frozenset(RANGE_PARSERS))
+    )
 
     @classmethod
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
@@ -2149,6 +2157,11 @@ class Parser:
         )
         cls._WINDOW_START_TOKENS = frozenset(cls.WINDOW_BEFORE_PAREN_TOKENS) | frozenset(
             {TokenType.FILTER}
+        )
+        cls._QUANTIFIER_PREV_TOKENS = (
+            frozenset(cls.EQUALITY)
+            | frozenset(cls.COMPARISON)
+            | (cls._QUANTIFIER_RANGE_TOKENS & frozenset(cls.RANGE_PARSERS))
         )
 
     def __init__(
@@ -7986,11 +7999,30 @@ class Parser:
                 if self._curr.token_type in self.SUBQUERY_TOKENS:
                     expr = self._parse_select()
                     self._match_r_paren()
-                elif prev and prev.token_type in (TokenType.LIKE, TokenType.ILIKE):
+                elif prev and (
+                    prev.token_type in (TokenType.LIKE, TokenType.ILIKE)
+                    or (
+                        token_type in (TokenType.ALL, TokenType.SOME)
+                        and prev.token_type in self._QUANTIFIER_PREV_TOKENS
+                    )
+                ):
                     # Backtrack one token since we've consumed the L_PAREN here. Instead, we'd like
-                    # to parse "LIKE [ANY | ALL] (...)" as a whole into an exp.Tuple or exp.Paren
+                    # to parse "<op> [ANY | ALL | SOME] (...)" as a whole into an exp.Tuple,
+                    # exp.Paren, or subquery expression.
                     self._advance(-1)
                     expr = self._parse_bitwise()
+                    if subquery_predicate is exp.All:
+                        subquery_comments: list[str] = []
+                        while (
+                            isinstance(expr, exp.Subquery)
+                            and expr.this is not None
+                            and not any(v for k, v in expr.args.items() if k != "this")
+                        ):
+                            if expr.comments:
+                                subquery_comments.extend(expr.comments)
+                            expr = expr.this
+                        if subquery_comments and expr is not None:
+                            expr.comments = [*subquery_comments, *(expr.comments or ())]
 
                 if expr:
                     return self.expression(subquery_predicate(this=expr), comments=comments)

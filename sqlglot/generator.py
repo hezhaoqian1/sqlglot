@@ -3917,12 +3917,19 @@ class Generator:
         this = self.sql(expression, "this")
         if not isinstance(expression.this, (exp.Tuple, exp.Paren)):
             this = self.wrap(this)
+        elif isinstance(expression.this, exp.Paren) and isinstance(
+            expression.this.this, exp.UNWRAPPED_QUERIES
+        ):
+            return f"ALL{this}"
         return f"ALL {this}"
 
     def any_sql(self, expression: exp.Any) -> str:
         this = self.sql(expression, "this")
-        if isinstance(expression.this, (*exp.UNWRAPPED_QUERIES, exp.Paren)):
-            if isinstance(expression.this, exp.UNWRAPPED_QUERIES):
+        if isinstance(expression.this, (*exp.UNWRAPPED_QUERIES, exp.Values, exp.Paren)) or (
+            isinstance(expression.this, exp.Subquery)
+            and any(v for k, v in expression.this.args.items() if k != "this")
+        ):
+            if not isinstance(expression.this, exp.Paren):
                 this = self.wrap(this)
             return f"ANY{this}"
         return f"ANY {this}"
