@@ -7999,6 +7999,42 @@ class Parser:
                 if self._curr.token_type in self.SUBQUERY_TOKENS:
                     expr = self._parse_select()
                     self._match_r_paren()
+                elif (
+                    token_type == TokenType.EXISTS
+                    and not after_dot
+                    and not anonymous
+                    and (
+                        self._curr.token_type in (TokenType.L_PAREN, TokenType.VALUES)
+                        or self._is_table_query()
+                    )
+                ):
+                    index = self._index
+                    open_paren_comments = self._prev_comments
+                    candidate = self._try_parse(
+                        lambda: self._parse_select_or_expression(alias=False)
+                    )
+                    if (
+                        isinstance(candidate, (exp.Query, exp.Values))
+                        and self._curr.token_type != TokenType.COMMA
+                    ):
+                        expr = self._parse_query_modifiers(candidate)
+                        if open_paren_comments:
+                            expr.comments = [*open_paren_comments, *(expr.comments or ())]
+                        post_func_comments = self._curr.comments if self._curr else None
+                        if post_func_comments and any(
+                            comment.lstrip().startswith(exp.SQLGLOT_ANONYMOUS)
+                            for comment in post_func_comments
+                        ):
+                            node: exp.Expr = self.expression(
+                                exp.Anonymous(this=this, expressions=[expr])
+                            )
+                        else:
+                            node = self.expression(subquery_predicate(this=expr))
+                        node = node.update_positions(token)
+                        node.add_comments(comments)
+                        self._match_r_paren(node)
+                        return node
+                    self._retreat(index)
                 elif prev and (
                     prev.token_type in (TokenType.LIKE, TokenType.ILIKE)
                     or (

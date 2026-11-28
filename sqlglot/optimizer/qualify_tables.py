@@ -136,9 +136,11 @@ def qualify_tables(
                     # We can reach this from a wrapped derived table, which must keep its alias
                     continue
 
-                if isinstance(unwrapped.parent, exp.Create) and unwrapped is not subquery:
-                    # Function bodies may require wrapping parentheses, e.g. in BigQuery
-                    # `... AS ((SELECT 1))` the outer parens delimit the body itself
+                if (
+                    isinstance(unwrapped.parent, exp.Create) or not unwrapped.is_wrapper
+                ) and unwrapped is not subquery:
+                    # Keep the outer Subquery when it delimits a CREATE body (e.g. BigQuery
+                    # `... AS ((SELECT 1))`) or carries modifiers/alias (e.g. LIMIT/OFFSET/ORDER BY).
                     unwrapped.set("this", subquery)
                 else:
                     unwrapped.replace(subquery)
