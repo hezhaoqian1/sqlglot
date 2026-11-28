@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import typing as t
 from enum import IntEnum, auto
 
@@ -12,6 +13,8 @@ _CHAR_UPPER: dict[str, str] = {chr(i): chr(i).upper() for i in range(97, 123)}
 _DIGIT_CHARS: frozenset[str] = frozenset("0123456789")
 _DIGIT_VALUES: dict[str, int] = {c: int(c, 16) for c in "0123456789abcdefABCDEF"}
 _OCTAL_CHARS: frozenset[str] = frozenset("01234567")
+_SPACE_CHARS: frozenset[str] = frozenset(" \t\n\r\f\v\x1c\x1d\x1e\x1f")
+_POSSESSIVE: str = "+" if sys.version_info >= (3, 11) else ""
 # PostgreSQL continues a quoted string across a newline, including after a line comment.
 _QUOTE_CONTINUATION = re.compile(
     r"[ \t\f\v]*(?:--[^\r\n]*)?[\r\n](?:[ \t\f\v\r\n]|--[^\r\n]*[\r\n])*'"
@@ -561,6 +564,304 @@ _NON_OPERATOR_COMMENT_TOKENS = (
 )
 
 
+class _CoreTables:
+    __slots__ = (
+        "comment_starts_by_char",
+        "var_re",
+        "fast_re",
+        "trie_word_heads",
+        "has_var_single",
+    )
+
+    def __init__(
+        self,
+        comment_starts_by_char: dict[str, tuple[str, ...]],
+        var_re: re.Pattern[str],
+        fast_re: re.Pattern[str],
+        trie_word_heads: frozenset[str],
+        has_var_single: bool,
+    ) -> None:
+        self.comment_starts_by_char = comment_starts_by_char
+        self.var_re = var_re
+        self.fast_re = fast_re
+        self.trie_word_heads = trie_word_heads
+        self.has_var_single = has_var_single
+
+
+def _copy_trie(trie: dict[t.Any, t.Any]) -> dict[t.Any, t.Any]:
+    return {k: _copy_trie(v) if isinstance(v, dict) else v for k, v in trie.items()}
+
+
+class _CacheEntry:
+    __slots__ = (
+        "single_tokens",
+        "quotes",
+        "format_strings",
+        "identifiers",
+        "comments",
+        "string_escapes",
+        "commands",
+        "var_single_tokens",
+        "keyword_trie",
+        "tables",
+    )
+
+    def __init__(
+        self,
+        single_tokens: dict[str, TokenType],
+        quotes: dict[str, str],
+        format_strings: dict[str, tuple[str, TokenType]],
+        identifiers: dict[str, str],
+        comments: dict[str, str | None],
+        string_escapes: set[str],
+        commands: set[TokenType],
+        var_single_tokens: set[str],
+        keyword_trie: dict[t.Any, t.Any],
+        tables: _CoreTables,
+    ) -> None:
+        self.single_tokens = single_tokens
+        self.quotes = quotes
+        self.format_strings = format_strings
+        self.identifiers = identifiers
+        self.comments = comments
+        self.string_escapes = string_escapes
+        self.commands = commands
+        self.var_single_tokens = var_single_tokens
+        self.keyword_trie = keyword_trie
+        self.tables = tables
+
+
+_CORE_TABLES_CACHE: dict[
+    tuple[int, int, int, int, int, int, int, int, int, bool, bool],
+    _CacheEntry,
+] = {}
+
+
+def _get_core_tables(
+    single_tokens: dict[str, TokenType],
+    quotes: dict[str, str],
+    format_strings: dict[str, tuple[str, TokenType]],
+    identifiers: dict[str, str],
+    comments: dict[str, str | None],
+    string_escapes: set[str],
+    commands: set[TokenType],
+    var_single_tokens: set[str],
+    keyword_trie: dict[t.Any, t.Any],
+    numbers_can_have_decimals: bool,
+    has_str_backslash: bool,
+) -> _CoreTables:
+    key = (
+        id(single_tokens),
+        id(quotes),
+        id(format_strings),
+        id(identifiers),
+        id(comments),
+        id(string_escapes),
+        id(commands),
+        id(var_single_tokens),
+        id(keyword_trie),
+        numbers_can_have_decimals,
+        has_str_backslash,
+    )
+    cached = _CORE_TABLES_CACHE.get(key)
+    if (
+        cached is not None
+        and single_tokens == cached.single_tokens
+        and quotes == cached.quotes
+        and format_strings == cached.format_strings
+        and identifiers == cached.identifiers
+        and comments == cached.comments
+        and string_escapes == cached.string_escapes
+        and commands == cached.commands
+        and var_single_tokens == cached.var_single_tokens
+        and keyword_trie == cached.keyword_trie
+    ):
+        return cached.tables
+
+    comment_starts: dict[str, list[str]] = {}
+    for cs in comments:
+        if cs:
+            comment_starts.setdefault(cs[0], []).append(cs)
+    comment_starts_by_char: dict[str, tuple[str, ...]] = {
+        ch: tuple(sorted(starts, key=len, reverse=True)) for ch, starts in comment_starts.items()
+    }
+
+    pure_single_tokens: dict[str, TokenType] = {}
+    safe_trie_single: list[str] = []
+    all_single: set[str] = set()
+    for ch, tt in single_tokens.items():
+        if len(ch) == 1:
+            all_single.add(ch)
+            if (
+                ch not in _DIGIT_CHARS
+                and ch not in identifiers
+                and ch not in quotes
+                and ch not in format_strings
+                and ch not in comments
+                and tt not in commands
+                and tt != TokenType.SEMICOLON
+                and not ch.isspace()
+            ):
+                ch_upper = _CHAR_UPPER.get(ch, ch)
+                if ch not in keyword_trie and ch_upper not in keyword_trie:
+                    pure_single_tokens[ch] = tt
+                elif ch == ch_upper:
+                    sub = keyword_trie.get(ch)
+                    if (
+                        isinstance(sub, dict)
+                        and 0 not in sub
+                        and not any(
+                            isinstance(k, str) and (k.isalnum() or k == "_" or k.isspace())
+                            for k in sub
+                        )
+                    ):
+                        safe_trie_single.append(ch)
+
+    pure_quotes: list[tuple[str, bool]] = []
+    if TokenType.STRING not in commands:
+        for q, q_end in quotes.items():
+            if (
+                len(q) == 1
+                and q == q_end
+                and q not in _DIGIT_CHARS
+                and q not in identifiers
+                and q not in comments
+                and not q.isspace()
+                and q == _CHAR_UPPER.get(q, q)
+            ):
+                sub = keyword_trie.get(q)
+                if isinstance(sub, dict) and 0 in sub:
+                    if len(sub) == 1:
+                        pure_quotes.append((q, q in string_escapes))
+                    elif len(sub) == 2 and q in sub:
+                        sub2 = sub[q]
+                        if (
+                            isinstance(sub2, dict)
+                            and 0 not in sub2
+                            and len(sub2) == 1
+                            and q in sub2
+                        ):
+                            pure_quotes.append((q, True))
+
+    var_stop = all_single - var_single_tokens
+    var_re = re.compile(r"[^\s" + "".join(re.escape(c) for c in sorted(var_stop)) + "]+")
+    has_var_single = bool(var_single_tokens & all_single)
+
+    trie_word_heads_set: set[str] = set()
+    fast_word_enabled = not any(c != c.lower() for c in all_single)
+    stack: list[tuple[dict[t.Any, t.Any], str]] = [(keyword_trie, "")]
+    while stack:
+        node, prefix = stack.pop()
+        for k, v in node.items():
+            if k == 0:
+                if not prefix:
+                    fast_word_enabled = False
+                    continue
+                first = prefix[0]
+                if (
+                    first in all_single
+                    or first in _DIGIT_CHARS
+                    or first in identifiers
+                    or first.isspace()
+                ):
+                    continue
+                if not prefix.isascii():
+                    fast_word_enabled = False
+                    continue
+                stop_idx = -1
+                for idx, ch in enumerate(prefix):
+                    if ch in all_single or ch.isspace():
+                        stop_idx = idx
+                        break
+                if stop_idx == -1:
+                    fast_word_enabled = False
+                else:
+                    trie_word_heads_set.add(prefix[:stop_idx].upper())
+            elif isinstance(v, dict):
+                stack.append((v, prefix + str(k)))
+
+    p = _POSSESSIVE
+    branches: list[str] = []
+
+    # Group 1: plain identifiers and single-word keywords (hottest branch)
+    if fast_word_enabled:
+        ident_1 = {c for c in identifiers if len(c) == 1}
+        quote_1 = {q for q in quotes if len(q) == 1}
+        word_no_start = all_single | set(_DIGIT_CHARS) | ident_1 | quote_1
+        ws_esc = "".join(re.escape(c) for c in sorted(word_no_start))
+        wc_esc = "".join(re.escape(c) for c in sorted(all_single))
+        branches.append(rf"([^\s{ws_esc}][^\s{wc_esc}]*{p})")
+    else:
+        branches.append("((?!))")
+
+    # Group 2: pure single-character punctuation (single char-class lookup)
+    if pure_single_tokens:
+        ps_esc = "".join(re.escape(c) for c in sorted(pure_single_tokens))
+        branches.append(f"([{ps_esc}])")
+    else:
+        branches.append("((?!))")
+
+    # Group 3: pure numbers (integers and optionally simple decimals)
+    if TokenType.NUMBER not in commands:
+        if numbers_can_have_decimals:
+            branches.append(
+                rf"([0-9]+{p}(?:\.[0-9]*{p})?)(?=[ \t\n\r,);+\-*/=<>!|&%:~^\]}}\[(]|\Z)"
+            )
+        else:
+            branches.append(rf"([0-9]+{p})(?=[ \t\n\r,);+\-*/=<>!|&%:~^\]}}\[(]|\Z)")
+    else:
+        branches.append("((?!))")
+
+    # Group 4: LF / CRLF newline
+    branches.append(r"(\r?\n)")
+
+    # Group 5: trie-safe single-char operators (e.g. '=', '+', '>', '<', '-') followed by safe char
+    if safe_trie_single:
+        st_esc = "".join(re.escape(c) for c in sorted(safe_trie_single))
+        branches.append(rf"([{st_esc}])(?=[ \t\n\r0-9A-Za-z_]|\Z)")
+    else:
+        branches.append("((?!))")
+
+    # Groups 6 & 7: pure single-line single-character quoted strings (up to 2 quote chars, e.g. ' and ")
+    bs_esc = r"\\" if has_str_backslash else ""
+    for i in range(2):
+        if i < len(pure_quotes):
+            q, need_neg_look = pure_quotes[i]
+            q_esc = re.escape(q)
+            neg_look = f"(?!{q_esc})" if need_neg_look else ""
+            branches.append(rf"{q_esc}([^{q_esc}{bs_esc}\n\r]*{p}){q_esc}{neg_look}")
+        else:
+            branches.append("((?!))")
+
+    # Group 8: fallback sentinel (matches after skipping spaces/tabs with zero backtracking)
+    branches.append("()")
+
+    fast_re = re.compile(rf"[ \t]*{p}(?:" + "|".join(branches) + ")")
+
+    tables = _CoreTables(
+        comment_starts_by_char=comment_starts_by_char,
+        var_re=var_re,
+        fast_re=fast_re,
+        trie_word_heads=frozenset(trie_word_heads_set),
+        has_var_single=has_var_single,
+    )
+    if len(_CORE_TABLES_CACHE) >= 256:
+        _CORE_TABLES_CACHE.clear()
+    _CORE_TABLES_CACHE[key] = _CacheEntry(
+        single_tokens=dict(single_tokens),
+        quotes=dict(quotes),
+        format_strings=dict(format_strings),
+        identifiers=dict(identifiers),
+        comments=dict(comments),
+        string_escapes=set(string_escapes),
+        commands=set(commands),
+        var_single_tokens=set(var_single_tokens),
+        keyword_trie=_copy_trie(keyword_trie),
+        tables=tables,
+    )
+    return tables
+
+
 class TokenizerCore:
     __slots__ = (
         "sql",
@@ -575,8 +876,13 @@ class TokenizerCore:
         "_end",
         "_peek",
         "_prev_token_line",
+        "_prev_has_comments",
         "_has_unicode_identifiers",
         "_comment_starts_by_char",
+        "_var_re",
+        "_fast_re",
+        "_trie_word_heads",
+        "_has_var_single",
         "single_tokens",
         "keywords",
         "quotes",
@@ -696,15 +1002,26 @@ class TokenizerCore:
         self._end = False
         self._peek = ""
         self._prev_token_line = -1
+        self._prev_has_comments = False
         self._has_unicode_identifiers = False
-        comment_starts: dict[str, list[str]] = {}
-        for cs in comments:
-            if cs:
-                comment_starts.setdefault(cs[0], []).append(cs)
-        self._comment_starts_by_char: dict[str, tuple[str, ...]] = {
-            ch: tuple(sorted(starts, key=len, reverse=True))
-            for ch, starts in comment_starts.items()
-        }
+        tables = _get_core_tables(
+            single_tokens,
+            quotes,
+            format_strings,
+            identifiers,
+            comments,
+            string_escapes,
+            commands,
+            var_single_tokens,
+            keyword_trie,
+            numbers_can_have_decimals,
+            bool(unescaped_sequences or "\\" in string_escapes),
+        )
+        self._comment_starts_by_char = tables.comment_starts_by_char
+        self._var_re = tables.var_re
+        self._fast_re = tables.fast_re
+        self._trie_word_heads = tables.trie_word_heads
+        self._has_var_single = tables.has_var_single
 
     def reset(self) -> None:
         self.sql = ""
@@ -719,6 +1036,7 @@ class TokenizerCore:
         self._end = False
         self._peek = ""
         self._prev_token_line = -1
+        self._prev_has_comments = False
         self._has_unicode_identifiers = False
 
     def tokenize(self, sql: str) -> list[Token]:
@@ -796,39 +1114,276 @@ class TokenizerCore:
             self.tokens.append(token)
 
     def _scan(self, check_semicolon: bool = False) -> None:
+        sql = self.sql
+        size = self.size
         identifiers = self.identifiers
         digit_chars = _DIGIT_CHARS
 
-        while self.size and not self._end:
-            current = self._current
+        if check_semicolon:
+            while size and not self._end:
+                current = self._current
 
-            # Skip spaces here rather than iteratively calling advance() for performance reasons
-            while current < self.size:
-                char = self.sql[current]
+                while current < size:
+                    char = sql[current]
 
-                if char == " " or char == "\t":
-                    current += 1
-                else:
+                    if char == " " or char == "\t":
+                        current += 1
+                    else:
+                        break
+
+                offset = current - self._current if current > self._current else 1
+
+                self._start = current
+                self._advance(offset)
+
+                char = self._char
+                if not (char in _SPACE_CHARS or (char > "\x7f" and char.isspace())):
+                    if char in digit_chars:
+                        self._scan_number()
+                    elif char in identifiers:
+                        self._scan_identifier(identifiers[char])
+                    else:
+                        self._scan_keywords()
+
+                if self._peek == ";":
                     break
 
-            offset = current - self._current if current > self._current else 1
+            if self.tokens and self._comments:
+                self.tokens[-1].comments.extend(self._comments)
+                self._prev_has_comments = True
+            return
 
-            self._start = current
-            self._advance(offset)
+        if not size or self._end:
+            if self.tokens and self._comments:
+                self.tokens[-1].comments.extend(self._comments)
+                self._prev_has_comments = True
+            return
 
-            if not self._char.isspace():
-                if self._char in digit_chars:
-                    self._scan_number()
-                elif self._char in identifiers:
-                    self._scan_identifier(identifiers[self._char])
+        space_chars = _SPACE_CHARS
+        single_tokens = self.single_tokens
+        var_single_tokens = self.var_single_tokens
+        has_var_single = self._has_var_single
+        keywords = self.keywords
+        commands = self.commands
+        trie_word_heads = self._trie_word_heads
+        fast_match = self._fast_re.match
+        tokens = self.tokens
+        tokens_append = tokens.append
+        token_cls = Token
+        tok_number = TokenType.NUMBER
+        tok_string = TokenType.STRING
+        tok_var = TokenType.VAR
+        tok_parameter = TokenType.PARAMETER
+
+        current = self._current
+        line = self._line
+        col = self._col
+        prev_char = self._char
+        prev_token_line = self._prev_token_line
+        has_comments = bool(self._comments) or self._prev_has_comments
+        prev_is_param = bool(tokens) and tokens[-1].token_type == tok_parameter
+
+        while current < size:
+            if (
+                not has_comments
+                and not self._has_unicode_identifiers
+                and prev_char != "\n"
+                and prev_char != "\r"
+            ):
+                line_start = current - col
+                while current < size:
+                    m = fast_match(sql, current)
+                    if m is None:
+                        col = current - line_start
+                        prev_char = ""
+                        break
+                    g = m.lastindex
+                    end = m.end()
+                    if g == 1:
+                        text = m.group(1)
+                        start = end - len(text)
+                        if has_var_single and end < size and sql[end] in var_single_tokens:
+                            current = start
+                            col = start - line_start
+                            prev_char = ""
+                            break
+                        text_upper = text.upper()
+                        if text_upper in trie_word_heads:
+                            current = start
+                            col = start - line_start
+                            prev_char = ""
+                            break
+                        tt = tok_var if prev_is_param else keywords.get(text_upper, tok_var)
+                        if tt in commands:
+                            current = start
+                            col = start - line_start
+                            prev_char = ""
+                            break
+                        tokens_append(
+                            token_cls(tt, text, line, end - line_start, start, end - 1, [])
+                        )
+                        prev_token_line = line
+                        prev_is_param = tt == tok_parameter
+                        current = end
+                    elif g == 2 or g == 5:
+                        text = sql[end - 1]
+                        tt = single_tokens[text]
+                        tokens_append(
+                            token_cls(tt, text, line, end - line_start, end - 1, end - 1, [])
+                        )
+                        prev_token_line = line
+                        prev_is_param = tt == tok_parameter
+                        current = end
+                    elif g == 3:
+                        text = m.group(3)
+                        start = end - len(text)
+                        if prev_is_param and "." in text:
+                            current = start
+                            col = start - line_start
+                            prev_char = ""
+                            break
+                        tokens_append(
+                            token_cls(tok_number, text, line, end - line_start, start, end - 1, [])
+                        )
+                        prev_token_line = line
+                        prev_is_param = False
+                        current = end
+                    elif g == 4:
+                        line += 1
+                        line_start = end
+                        current = end
+                    elif g == 6 or g == 7:
+                        text = m.group(6) if g == 6 else m.group(7)
+                        start = end - len(text) - 2
+                        tokens_append(
+                            token_cls(tok_string, text, line, end - line_start, start, end - 1, [])
+                        )
+                        prev_token_line = line
+                        prev_is_param = False
+                        current = end
+                    else:
+                        current = end
+                        col = end - line_start
+                        prev_char = ""
+                        break
                 else:
-                    self._scan_keywords()
+                    col = current - line_start
+                    prev_char = sql[current - 1] if current > 0 else ""
+                    break
 
-            if check_semicolon and self._peek == ";":
-                break
+                if current >= size:
+                    prev_char = sql[current - 1] if current > 0 else ""
+                    break
 
-        if self.tokens and self._comments:
-            self.tokens[-1].comments.extend(self._comments)
+            c = sql[current]
+            if (
+                c in space_chars
+                or (c > "\x7f" and c.isspace())
+                or prev_char == "\n"
+                or prev_char == "\r"
+            ):
+                while True:
+                    if c == " " or c == "\t":
+                        ws_start = current
+                        current += 1
+                        while current < size:
+                            nxt = sql[current]
+                            if nxt == " " or nxt == "\t":
+                                current += 1
+                            else:
+                                break
+                        run_len = current - ws_start
+                        if prev_char == "\n" or prev_char == "\r":
+                            line += 1
+                            col = run_len
+                        else:
+                            col += run_len
+                        prev_char = sql[current - 1]
+                        if current >= size:
+                            break
+                        c = sql[current]
+                    elif c == "\n":
+                        if prev_char == "\n":
+                            line += 1
+                            col = 1
+                        elif prev_char != "\r":
+                            col += 1
+                        prev_char = "\n"
+                        current += 1
+                        if current >= size:
+                            break
+                        c = sql[current]
+                    elif c == "\r":
+                        if prev_char == "\n" or prev_char == "\r":
+                            line += 1
+                            col = 1
+                        else:
+                            col += 1
+                        prev_char = "\r"
+                        current += 1
+                        if current >= size:
+                            break
+                        c = sql[current]
+                    elif c in space_chars or (c > "\x7f" and c.isspace()):
+                        if prev_char == "\n" or prev_char == "\r":
+                            line += 1
+                            col = 1
+                        else:
+                            col += 1
+                        prev_char = c
+                        current += 1
+                        if current >= size:
+                            break
+                        c = sql[current]
+                    else:
+                        if prev_char == "\n" or prev_char == "\r":
+                            line += 1
+                            col = 0
+                            prev_char = ""
+                        break
+                if current >= size:
+                    break
+
+            start = current
+            current = start + 1
+            col += 1
+            self._start = start
+            self._current = current
+            self._line = line
+            self._col = col
+            self._end = current >= size
+            self._char = c
+            self._peek = "" if self._end else sql[current]
+            self._prev_token_line = prev_token_line
+
+            if c in digit_chars:
+                self._scan_number()
+            elif c in identifiers:
+                self._scan_identifier(identifiers[c])
+            else:
+                self._scan_keywords()
+
+            current = self._current
+            line = self._line
+            col = self._col
+            prev_char = self._char
+            prev_token_line = self._prev_token_line
+            tokens = self.tokens
+            tokens_append = tokens.append
+            has_comments = bool(self._comments) or self._prev_has_comments
+            prev_is_param = bool(tokens) and tokens[-1].token_type == tok_parameter
+
+        self._current = current
+        self._line = line
+        self._col = col
+        self._end = current >= size
+        self._char = prev_char
+        self._peek = "" if self._end else sql[current]
+        self._prev_token_line = prev_token_line
+
+        if tokens and self._comments:
+            tokens[-1].comments.extend(self._comments)
+            self._prev_has_comments = True
 
     def _chars(self, size: int) -> str:
         if size == 1:
@@ -883,12 +1438,15 @@ class TokenizerCore:
     def _add(self, token_type: TokenType, text: str | None = None) -> None:
         self._prev_token_line = self._line
 
-        if self._comments and token_type == TokenType.SEMICOLON and self.tokens:
-            self.tokens[-1].comments.extend(self._comments)
-            self._comments = []
-
+        comments = self._comments
         tokens = self.tokens
-        if tokens and (self._comments or tokens[-1].comments):
+        if comments and token_type == TokenType.SEMICOLON and tokens:
+            tokens[-1].comments.extend(comments)
+            comments = []
+            self._comments = []
+            self._prev_has_comments = True
+
+        if tokens and (comments or self._prev_has_comments):
             prev = tokens[-1]
             if prev.token_type not in self.commands:
                 sql = self.sql
@@ -897,38 +1455,53 @@ class TokenizerCore:
                 )
                 if keyword in self.keywords:
                     tokens.pop()
-                    prev.comments.extend(self._comments)
-                    self._comments = prev.comments
+                    prev.comments.extend(comments)
+                    comments = prev.comments
                     self._start = prev.start
                     token_type, text = self.keywords[keyword], keyword
 
         if text is None:
             text = self.sql[self._start : self._current]
 
-        self.tokens.append(
-            Token(
-                token_type,
-                text=text,
-                line=self._line,
-                col=self._col,
-                start=self._start,
-                end=self._current - 1,
-                comments=self._comments,
+        if comments:
+            tokens.append(
+                Token(
+                    token_type,
+                    text,
+                    self._line,
+                    self._col,
+                    self._start,
+                    self._current - 1,
+                    comments,
+                )
             )
-        )
-        self._comments = []
+            self._comments = []
+            self._prev_has_comments = True
+        else:
+            tokens.append(
+                Token(
+                    token_type,
+                    text,
+                    self._line,
+                    self._col,
+                    self._start,
+                    self._current - 1,
+                )
+            )
+            self._prev_has_comments = False
 
         # If we have either a semicolon or a begin token before the command's token, we'll parse
         # whatever follows the command's token as a string
         if (
             token_type in self.commands
             and self._peek != ";"
-            and (len(self.tokens) == 1 or self.tokens[-2].token_type in self.command_prefix_tokens)
+            and (len(tokens) == 1 or tokens[-2].token_type in self.command_prefix_tokens)
         ):
             start = self._current
-            count = len(self.tokens)
+            count = len(tokens)
             self._scan(check_semicolon=True)
             self.tokens = self.tokens[:count]
+            self._prev_has_comments = bool(self.tokens[-1].comments)
             text = self.sql[start : self._current].strip()
             if text:
                 self._add(TokenType.STRING, text)
@@ -938,43 +1511,80 @@ class TokenizerCore:
         sql_size = self.size
         single_tokens = self.single_tokens
         char_upper = _CHAR_UPPER
+        space_chars = _SPACE_CHARS
+        char = self._char
+        trie = self.keyword_trie.get(char_upper.get(char, char))
+        if trie is None:
+            if char in single_tokens:
+                self._add(single_tokens[char], char)
+                return
+            self._scan_var()
+            return
+
+        single_token = char in single_tokens
+        if 0 not in trie:
+            peek = self._peek
+            if not peek:
+                if single_token:
+                    self._add(single_tokens[char], char)
+                    return
+                self._scan_var()
+                return
+            peek_is_space = peek in space_chars or (peek > "\x7f" and peek.isspace())
+            peek_key = " " if peek_is_space else char_upper.get(peek, peek)
+            if peek_key not in trie:
+                if single_token:
+                    self._add(single_tokens[char], char)
+                    return
+                self._scan_var()
+                return
+
         size = 0
-        word = None
-        chars = self._char
-        char = chars
+        word: str | None = None
+        chars = char
         prev_space = False
         skip = False
-        trie = self.keyword_trie
-        single_token = char in single_tokens
+        start = self._start
+        collapsed = False
 
-        while chars:
-            if not skip:
-                sub = trie.get(char_upper.get(char, char))
-                if sub is None:
-                    break
-                trie = sub
-                if 0 in trie:
-                    word = chars
+        if 0 in trie:
+            word = chars
 
+        while True:
             end = self._current + size
             size += 1
 
             if end < sql_size:
                 char = sql[end]
                 single_token = single_token or char in single_tokens
-                is_space = char.isspace()
+                is_space = char in space_chars or (char > "\x7f" and char.isspace())
 
                 if not is_space or not prev_space:
-                    if is_space:
+                    if is_space and char != " ":
+                        if not collapsed:
+                            chars = sql[start:end]
+                            collapsed = True
                         char = " "
-                    chars += char
+                    if collapsed:
+                        chars += char
                     prev_space = is_space
                     skip = False
                 else:
+                    if not collapsed:
+                        chars = sql[start:end]
+                        collapsed = True
                     skip = True
             else:
                 char = ""
                 break
+
+            if not skip:
+                sub = trie.get(char_upper.get(char, char))
+                if sub is None:
+                    break
+                trie = sub
+                if 0 in trie:
+                    word = chars if collapsed else sql[start : end + 1]
 
         if word:
             if self._scan_string(word):
@@ -986,6 +1596,7 @@ class TokenizerCore:
                 token_type = self.keywords.get(word)
                 if (
                     token_type is not None
+                    and self._comment_starts_by_char
                     and len(word) > 1
                     and " " not in word
                     and token_type not in _NON_OPERATOR_COMMENT_TOKENS
@@ -1000,20 +1611,21 @@ class TokenizerCore:
                             prefix_type = self.keywords.get(prefix)
                             if prefix_type is not None and prefix not in self.comments:
                                 self._advance(p - 1)
-                                self._add(prefix_type, text=prefix)
+                                self._add(prefix_type, prefix)
                                 return
                         token_type = None
 
                 if token_type is not None:
-                    self._advance(size - 1)
+                    if size > 1:
+                        self._advance(size - 1)
                     if token_type in (TokenType.STAGE_PATH, TokenType.URI_START):
                         self._scan_unquoted_path(token_type)
                     else:
-                        self._add(token_type, text=word)
+                        self._add(token_type, word)
                     return
 
         if self._char in single_tokens:
-            self._add(single_tokens[self._char], text=self._char)
+            self._add(single_tokens[self._char], self._char)
             return
 
         self._scan_var()
@@ -1062,52 +1674,101 @@ class TokenizerCore:
         comment_start_line = self._line
         comment_start_size = len(comment_start)
         comment_end = self.comments[comment_start]
+        sql = self.sql
+        size = self.size
 
         if comment_end:
-            # Skip the comment's start delimiter
-            if self._current + comment_start_size > self.size:
+            body_start = self._start + comment_start_size
+            if body_start >= size:
                 raise TokenError("Unterminated comment")
-            self._advance(comment_start_size)
 
-            comment_count = 1
             comment_end_size = len(comment_end)
             nested_comments = self.nested_comments
-
-            while True:
-                if self._chars(comment_end_size) == comment_end:
-                    comment_count -= 1
-                    if not comment_count:
-                        break
-                    if self._current + comment_end_size > self.size:
-                        break
-                    self._advance(comment_end_size)
-                elif nested_comments and self._chars(comment_start_size) == comment_start:
-                    comment_count += 1
-                    if self._current + comment_start_size > self.size:
-                        break
-                    self._advance(comment_start_size)
-                elif self._end:
-                    break
-                else:
-                    self._advance(alnum=True)
-
-            if comment_count:
+            end_idx = sql.find(comment_end, body_start)
+            if end_idx == -1:
+                self._current = size
+                self._end = True
                 raise TokenError("Unterminated comment")
 
-            self._comments.append(self._text[comment_start_size:-1])
-            if comment_end_size > 1:
-                self._advance(comment_end_size - 1)
-        else:
-            _peek = self._peek
-            terminates_at_carriage_return = not self.comments_terminate_at_newline_only
-            while (
-                not self._end
-                and _peek != "\n"
-                and (not terminates_at_carriage_return or _peek != "\r")
+            end_pos = end_idx + comment_end_size
+            nested_search_end = min(size, max(end_pos, end_idx + comment_start_size - 1))
+            if (
+                (
+                    not nested_comments
+                    or sql.find(comment_start, body_start, nested_search_end) == -1
+                )
+                and sql.find("\r", self._start, end_pos) == -1
+                and "\n" not in comment_start
+                and "\n" not in comment_end
             ):
-                self._advance(alnum=True)
+                newlines = sql.count("\n", self._start, end_pos)
+                if newlines:
+                    self._line += newlines
+                    self._col = end_pos - 1 - sql.rfind("\n", self._start, end_pos)
+                else:
+                    self._col += end_pos - self._current
+                self._current = end_pos
+                self._end = end_pos >= size
+                self._char = sql[end_pos - 1]
+                self._peek = "" if self._end else sql[end_pos]
+                self._comments.append(sql[body_start:end_idx])
+            else:
+                # Skip the comment's start delimiter
+                self._advance(comment_start_size)
+
+                comment_count = 1
+                while True:
+                    if self._chars(comment_end_size) == comment_end:
+                        comment_count -= 1
+                        if not comment_count:
+                            break
+                        if self._current + comment_end_size > size:
+                            break
+                        self._advance(comment_end_size)
+                    elif nested_comments and self._chars(comment_start_size) == comment_start:
+                        comment_count += 1
+                        if self._current + comment_start_size > size:
+                            break
+                        self._advance(comment_start_size)
+                    elif self._end:
+                        break
+                    else:
+                        self._advance(alnum=True)
+
+                if comment_count:
+                    raise TokenError("Unterminated comment")
+
+                self._comments.append(self._text[comment_start_size:-1])
+                if comment_end_size > 1:
+                    self._advance(comment_end_size - 1)
+        else:
+            pos = self._current
+            nl = sql.find("\n", pos)
+            end = size if nl == -1 else nl
+            terminates_at_carriage_return = not self.comments_terminate_at_newline_only
+            cr = sql.find("\r", pos, end)
+            if terminates_at_carriage_return:
+                if cr != -1:
+                    end = cr
+                if end > pos:
+                    self._col += end - pos
+                    self._current = end
+                    self._end = end >= size
+                    self._char = sql[end - 1]
+                    self._peek = "" if self._end else sql[end]
+            elif cr == -1 or cr == end - 1:
+                if end > pos:
+                    self._col += end - pos
+                    self._current = end
+                    self._end = end >= size
+                    self._char = sql[end - 1]
+                    self._peek = "" if self._end else sql[end]
+            else:
                 _peek = self._peek
-            self._comments.append(self._text[comment_start_size:])
+                while not self._end and _peek != "\n":
+                    self._advance(alnum=True)
+                    _peek = self._peek
+            self._comments.append(sql[self._start + comment_start_size : self._current])
 
         if (
             comment_start == self.hint_start
@@ -1119,8 +1780,10 @@ class TokenizerCore:
         # Leading comment is attached to the succeeding token, whilst trailing comment to the preceding.
         # Multiple consecutive comments are preserved by appending them to the current comments list.
         if comment_start_line == self._prev_token_line:
-            self.tokens[-1].comments.extend(self._comments)
-            self._comments = []
+            if self._comments:
+                self.tokens[-1].comments.extend(self._comments)
+                self._comments = []
+                self._prev_has_comments = True
             self._prev_token_line = self._line
 
         return True
@@ -1394,21 +2057,23 @@ class TokenizerCore:
         self._add(TokenType.PARAMETER if text == "@" else token_type, text=text)
 
     def _scan_var(self) -> None:
-        var_single_tokens = self.var_single_tokens
-        single_tokens = self.single_tokens
+        sql = self.sql
+        current = self._current
+        m = self._var_re.match(sql, current)
+        if m is not None:
+            end = m.end()
+            self._col += end - current
+            self._current = end
+            self._end = end >= self.size
+            self._char = sql[end - 1]
+            self._peek = "" if self._end else sql[end]
 
-        while True:
-            peek = self._peek
-            if not peek or peek.isspace():
-                break
-            if peek not in var_single_tokens and peek in single_tokens:
-                break
-            self._advance(alnum=True)
-
+        text = sql[self._start : self._current]
         self._add(
             TokenType.VAR
             if self.tokens and self.tokens[-1].token_type == TokenType.PARAMETER
-            else self.keywords.get(self.sql[self._start : self._current].upper(), TokenType.VAR)
+            else self.keywords.get(text.upper(), TokenType.VAR),
+            text,
         )
 
     def _read_numeric_escape(
