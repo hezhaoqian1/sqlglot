@@ -1,7 +1,7 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `97bc797` — **31 commits**, `001a0eb..97bc797` pending one-time GCM GitHub re-auth push)
-**Last Updated**: 2026-11-29 02:08 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `4a41daa` — **33 commits**, `001a0eb..4a41daa` pending one-time GCM GitHub re-auth push)
+**Last Updated**: 2026-11-29 02:36 +08:00
 
 ---
 
@@ -9,7 +9,7 @@
 
 - **One long-lived session per role (NO time/milestone rotation)**: Keep reusing each role's active subagent via `send_message`; rotate ONLY on (1) context pressure, (2) two consecutive zero-output rounds, or (3) role track change, and always write a handoff in `MEMORY.md` before rotating.
 - **Active Long-Lived Subagents**:
-  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `8d939364-c9af-4af4-807c-20db00ee9ff0` (alive, verified `PAR-6`).
+  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `8d939364-c9af-4af4-807c-20db00ee9ff0` (alive, verified `PAR-6` & `PAR-7`).
 - **Resource & Pacing Rules**: Keep **at most 1 heavy process** (full `unittest` / benchmark / 5x fuzz) running at a time; strictly **1 bug / 1 commit per round** with clear design rationale (**为什么这么改**).
 - **Pre-commit Gate**: Every commit requires (1) read-only diff review via our persistent reviewer, (2) full `ruff check .`, `ruff format --check .`, `mypy sqlglot tests`, 33-dialect AST gate, and full `python -m unittest` (`$env:OPENBLAS_NUM_THREADS="1"`), (3) `git push github ai-lab/sqlglot-hardening` when credentials allow (never force push, never `--no-verify`, never push to `origin`).
 - **Heartbeat**: 15-minute cron (`*/15 * * * *`, `IsDaemon: true`). If nothing actionable on tick, end turn immediately with zero tool calls and zero chat repetition.
@@ -70,8 +70,12 @@
 29. `7c3b01f` — **[PAR-5]** `parser.py` + `dialects/dialect.py` + `generators/postgres.py` + `tests/lab/test_regressions_parser_par5_array_fetch.py`: guarded `TokenType.FETCH` in `_parse_limit` with `this is None` (eliminated silent deletion of function args on `ARRAY_AGG(... FETCH FIRST ...)` & `ARRAY(... FETCH FIRST ...)`), probed single-query `ARRAY(...)` arguments with `_parse_query_modifiers` via `_try_parse` before `_parse_function_args` (preserving Doris custom `ARRAY`, `/* sqlglot.anonymous */`, comments, and positions), and aligned `inline_array_unless_query` & `PostgresGenerator.array_sql` with `DorisGenerator.array_sql` (`len == 1 and isinstance(..., (exp.Query, exp.Values)) and not value_constructor`, fixing DuckDB/Postgres `ARRAY(VALUES ...)` and Postgres `ARRAY[(SELECT 1), (SELECT 2)]` silent element drop). Verified `ruff`/`mypy` (280 files 0 issues), 33-dialect AST gate `2,015/2,015` (`7,083/7,083` hashes 100% PASS), `1,952/1,952` full `unittest` OK (`144.9s`).
 30. `1613da8` — `docs(lab)` updated `MEMORY.md` and `HOURLY_BRIEF.md` after Commit #29 (`PAR-5`).
 31. `97bc797` — **[PAR-6]** `parsers/clickhouse.py` + `tests/lab/test_regressions_parser_par6_clickhouse_joins.py`: refactored `ClickHouseParser._parse_join_parts()` into strictness (`ALL`/`ANY`/`ASOF`/`SEMI`/`ANTI`), optional `INNER`/`OUTER` (`fallback_kind`), standalone (`CROSS`/`PASTE`/`STRAIGHT_JOIN`), and `ARRAY` buckets with `__init_subclass__` cache rebuild and non-mutating `Token` comment merging. Fixed `ParseError` crashes on `LEFT/RIGHT/FULL OUTER ANY/ALL/ASOF/SEMI/ANTI JOIN` and `side`/`kind` AST corruption on `INNER ANY/ALL/ASOF JOIN` & `ANY/ALL/ASOF INNER JOIN` (restoring optimizer `ASOF`/`ANY` guards). Verified `ruff`/`mypy` (281 files 0 issues), 33-dialect AST gate `2,015/2,015` (`7,083/7,083` hashes 100% PASS), `1,957/1,957` full `unittest` OK (`158.6s`), persistent reviewer `8d939364` verified production code clean.
+32. `a0ad263` — `docs(lab)` updated `MEMORY.md` (2026-11-29 subagent policy) and `HOURLY_BRIEF.md` after Commit #31 (`PAR-6`).
+33. `4a41daa` — **[PAR-7]** `parsers/clickhouse.py` + `tests/lab/test_regressions_parser_par7_clickhouse_array_join.py`: replaced scope-blind `join.find_all(exp.Table)` in ClickHouse `ARRAY JOIN` with top-level operand traversal `(join.this, *join.expressions)` unwrapping only `Bracket`/`Alias`/plain `Subquery`, guarded by `node.parts and not node.args.get("joins")`, and preserving `node.comments`. Fixed silent subquery `exp.Table` -> `exp.Column` corruption (`ARRAY JOIN (SELECT arr FROM b) AS x`, unaliased `[1, (SELECT x FROM b)]`, `arrayMap`, `arr1[(SELECT idx FROM b)]`), malformed empty-`Table` `IndexError`, parenthesized `(b JOIN c ON ...)` join erasure, and dropped trailing comments. Verified `ruff`/`mypy` (282 files 0 issues), 33-dialect AST gate `2,015/2,015` (`7,083/7,083` hashes 100% PASS), `1,960/1,960` full `unittest` OK (`136.3s`), persistent reviewer `8d939364` verified production code clean.
 
 ### Review Conclusions & Constraints Archived (Never Lose in Subagent Transcripts!)
+- **PAR-7 Review (`8d939364`, persistent reviewer kept alive)**:
+  - Caught & fixed in `4a41daa`: empty `Table.parts` `IndexError` on malformed `ARRAY JOIN` under `IGNORE`/`WARN`, `Table.to_column()` dropping `node.comments`, and `ARRAY JOIN (b JOIN c ON b.id = c.id)` losing `Table.args["joins"]`.
 - **PAR-6 Review (`8d939364`, persistent reviewer kept alive)**:
   - Caught & fixed in `97bc797`: separating `_STANDALONE_JOIN_KINDS` (`CROSS`/`PASTE`/`STRAIGHT_JOIN`) and `ARRAY` from `_STRICTNESS_JOIN_KINDS` so invalid `INNER CROSS`/`LEFT PASTE`/`RIGHT ARRAY`/`LEFT OUTER ARRAY`/`ARRAY LEFT`/`LEFT STRAIGHT_JOIN` raise `ParseError`; non-mutating `Token` copy to preserve comments on dropped `OUTER`/`INNER` tokens in `start` order without polluting `self._retreat(index)`.
 - **PAR-5 Review (`09d94e78`)**:
@@ -92,7 +96,7 @@
   - Therefore `F6` MUST reject bare `e`/`E` ONLY when followed by an identifier continuation char (`next == "_" or next.isidentifier()`, e.g., `1ELSE`, `1END`, `1EXCEPT`), NOT when followed by `,`/space/EOF/`+`/`-`!
 
 ### Pre-Commit Review & Patch Status Saved (Strict 1-Item-at-a-Time Cadence!)
-- **Next Active Single Item — Commit #32**: **PAR-7** (`sqlglot/parsers/clickhouse.py:746-748` `ARRAY JOIN` scope-blind `join.find_all(exp.Table)` destroying real `exp.Table` nodes inside subqueries like `ARRAY JOIN (SELECT arr FROM b) AS x`) OR **F3** (`sqlglot/optimizer/pushdown_predicates.py` comma-join 100% silent row loss in live DuckDB 2.0.1).
+- **Next Active Single Item — Commit #34**: **F7** (`sqlglot/parser.py:55-56` `build_var_map` raising `ParseError.new` directly & bypassing `ErrorLevel.IGNORE`/`WARN` on odd-arg `MAP` across Spark/Hive/Databricks/DuckDB/Trino) OR **F3** (`sqlglot/optimizer/pushdown_predicates.py` comma-join 100% silent row loss in live DuckDB 2.0.1).
 - **Subagent Policy (2026-11-29)**: Per updated `AGENTS.md` / `D:\oss-labs\SUBAGENT_POLICY.md`, maintain one long-lived session per role (no time-based rotation; rotate only on context pressure, two consecutive zero-output rounds, or role track change, writing handoff in `MEMORY.md` before rotating).
 - **Batch 3 (`sqlglot/expressions/core.py`, `scratch/perf_batch3_expr_core.patch`)**: Ready on disk (`410/410` unit tests, `mypyc` C-codegen 0 errors, `20/20` deep AST SHA-256 match); queued after correctness fixes.
 - **Pre-Commit Review Pacing Rule**: Use fast single-pass read-only reviewer (`research`, 1–4 min) instead of 35-min multi-layer pipelines, and strictly execute ONE commit/bug at a time!
