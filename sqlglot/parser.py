@@ -5048,8 +5048,10 @@ class Parser:
         skip_join_token: bool = False,
         parse_bracket: bool = False,
         alias_tokens: t.Collection[TokenType] | None = None,
+        nested: bool = False,
+        unconditioned: bool = False,
     ) -> exp.Join | None:
-        if self._match(TokenType.COMMA):
+        if not nested and self._match(TokenType.COMMA):
             table = self._try_parse(lambda: self._parse_table(alias_tokens=alias_tokens))
             cross_join = self.expression(exp.Join(this=table)) if table else None
 
@@ -5097,18 +5099,28 @@ class Parser:
         if self._match(TokenType.MATCH_CONDITION):
             kwargs["match_condition"] = self._parse_wrapped(self._parse_comparison)
 
-        if self._match(TokenType.ON):
+        unconditioned = bool(
+            unconditioned
+            or outer_apply
+            or cross_apply
+            or (method and method.token_type in (TokenType.NATURAL, TokenType.POSITIONAL))
+            or (kind and kind.token_type in (TokenType.CROSS, TokenType.ARRAY, TokenType.PASTE))
+        )
+
+        if not (nested and unconditioned) and self._match(TokenType.ON):
             kwargs["on"] = self._parse_disjunction()
-        elif self._match(TokenType.USING):
+        elif not (nested and unconditioned) and self._match(TokenType.USING):
             kwargs["using"] = self._parse_using_identifiers()
         elif (
-            not method
-            and not (outer_apply or cross_apply)
-            and not isinstance(kwargs["this"], exp.Unnest)
-            and not (kind and kind.token_type in (TokenType.CROSS, TokenType.ARRAY))
+            not unconditioned
+            and not kwargs.get("match_condition")
+            and kwargs["this"] is not None
+            and "joins" in kwargs["this"].arg_types
         ):
             index = self._index
-            joins: list | None = list(self._parse_joins(alias_tokens=alias_tokens))
+            error_count = len(self.errors)
+            node_count = self._node_count
+            joins: list | None = list(self._parse_joins(alias_tokens=alias_tokens, nested=True))
 
             if joins and self._match(TokenType.ON):
                 kwargs["on"] = self._parse_disjunction()
@@ -5116,9 +5128,13 @@ class Parser:
                 kwargs["using"] = self._parse_using_identifiers()
             else:
                 joins = None
+                del self.errors[error_count:]
+                self._node_count = node_count
                 self._retreat(index)
 
-            kwargs["this"].set("joins", joins if joins else None)
+            if joins:
+                existing_joins = kwargs["this"].args.get("joins")
+                kwargs["this"].set("joins", [*existing_joins, *joins] if existing_joins else joins)
 
         kwargs["pivots"] = self._parse_pivots()
 
@@ -5753,9 +5769,11 @@ class Parser:
         return list(iter(self._parse_pivot, None)) or None
 
     def _parse_joins(
-        self, alias_tokens: t.Collection[TokenType] | None = None
+        self,
+        alias_tokens: t.Collection[TokenType] | None = None,
+        nested: bool = False,
     ) -> t.Iterator[exp.Join]:
-        return iter(lambda: self._parse_join(alias_tokens=alias_tokens), None)
+        return iter(lambda: self._parse_join(alias_tokens=alias_tokens, nested=nested), None)
 
     def _parse_unpivot_columns(self) -> exp.UnpivotColumns | None:
         if not self._match(TokenType.INTO):

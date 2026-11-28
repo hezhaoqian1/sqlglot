@@ -452,26 +452,35 @@ class DuckDBParser(parser.Parser):
         skip_join_token: bool = False,
         parse_bracket: bool = False,
         alias_tokens: Collection[TokenType] | None = None,
+        nested: bool = False,
+        unconditioned: bool = False,
     ) -> exp.Join | None:
-        join_type = None
+        join_type_parts: list[str] = []
         if self._match_text_seq("JOIN", "BY", "(", "TYPE"):
             join_type = self._parse_var(any_token=True)
             self._match_r_paren()
             skip_join_token = True
+            if join_type:
+                join_type_parts = join_type.name.upper().removesuffix("_JOIN").split("_")
+
+        join_type_unconditioned = unconditioned or any(
+            part in ("CROSS", "NATURAL", "POSITIONAL") for part in join_type_parts
+        )
 
         join = super()._parse_join(
             skip_join_token=skip_join_token,
             parse_bracket=parse_bracket,
             alias_tokens=alias_tokens,
+            nested=nested,
+            unconditioned=join_type_unconditioned,
         )
         if not join:
             return join
 
-        if join_type:
-            parts = join_type.name.upper().removesuffix("_JOIN").split("_")
-            if parts[0] in ("LEFT", "RIGHT", "FULL"):
-                join.set("side", parts.pop(0))
-            join.set("kind", " ".join(parts) or None)
+        if join_type_parts:
+            if join_type_parts[0] in ("LEFT", "RIGHT", "FULL"):
+                join.set("side", join_type_parts.pop(0))
+            join.set("kind", " ".join(join_type_parts) or None)
 
         approximate = self._match_text_seq("APPROX", "NEAREST")
         if approximate or self._match_text_seq("NEAREST"):

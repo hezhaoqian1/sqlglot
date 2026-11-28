@@ -804,9 +804,15 @@ class ClickHouseParser(parser.Parser):
         skip_join_token: bool = False,
         parse_bracket: bool = False,
         alias_tokens: t.Collection[TokenType] | None = None,
+        nested: bool = False,
+        unconditioned: bool = False,
     ) -> exp.Join | None:
         join = super()._parse_join(
-            skip_join_token=skip_join_token, parse_bracket=True, alias_tokens=alias_tokens
+            skip_join_token=skip_join_token,
+            parse_bracket=True,
+            alias_tokens=alias_tokens,
+            nested=nested,
+            unconditioned=unconditioned,
         )
         if join:
             if join.method == "GLOBAL":
