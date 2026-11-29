@@ -8,7 +8,7 @@ from sqlglot.errors import OptimizeError
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.helpers import has_implicit_grouping, projection_has_aggregate
 from sqlglot.optimizer.journal import Journal, record
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope, traverse_scope
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -221,6 +221,9 @@ def projection_reachability(
 
         return owners[id(node)]
 
+    # Collect QUALIFY scopes with no inline window so at least one SELECT window survives.
+    qualify_window_outputs: list[tuple[DependencyNode, list[DependencyNode]]] = []
+
     for scope in scopes:
         query = scope.expression
         scope_node = scope_nodes[scope]
@@ -324,6 +327,16 @@ def projection_reachability(
                 for output_node in non_aggregates:
                     output_node.dependencies.append(first_aggregate)
 
+            qualify = query.args.get("qualify")
+            if qualify and not find_in_scope(qualify, exp.Window):
+                window_outputs = [
+                    output_node
+                    for selection, output_node in zip(query.selects, outputs)
+                    if find_in_scope(selection, exp.Window)
+                ]
+                if window_outputs:
+                    qualify_window_outputs.append((scope_node, window_outputs))
+
         for name, reference in scope.references:
             source = scope.sources.get(name)
             if not isinstance(source, Scope):
@@ -388,17 +401,39 @@ def projection_reachability(
         pending.extend([scope_nodes[root], *root_outputs])
 
     queued = set(pending)
-    while pending:
-        node = pending.popleft()
-        queued.remove(node)
 
-        for dependency in node.dependencies:
-            required_by = dependency.required_by | node.required_by
-            if required_by != dependency.required_by:
-                dependency.required_by = required_by
-                if dependency not in queued:
-                    queued.add(dependency)
-                    pending.append(dependency)
+    def _propagate() -> None:
+        while pending:
+            node = pending.popleft()
+            queued.remove(node)
+
+            for dependency in node.dependencies:
+                required_by = dependency.required_by | node.required_by
+                if required_by != dependency.required_by:
+                    dependency.required_by = required_by
+                    if dependency not in queued:
+                        queued.add(dependency)
+                        pending.append(dependency)
+
+    _propagate()
+    if qualify_window_outputs:
+        changed = True
+        while changed:
+            changed = False
+            for scope_node, window_outputs in qualify_window_outputs:
+                covered = 0
+                for window_output in window_outputs:
+                    covered |= window_output.required_by
+                missing = scope_node.required_by & ~covered
+                if missing:
+                    first_window = window_outputs[0]
+                    first_window.required_by |= missing
+                    if first_window not in queued:
+                        queued.add(first_window)
+                        pending.append(first_window)
+                    changed = True
+            if changed:
+                _propagate()
 
     live = {}
     selections = {}
@@ -537,11 +572,15 @@ def _projection_properties(
 def _output_column_refs(expression: exp.Expr, scoped: bool) -> set[str]:
     refs: set[str] = set()
 
-    for arg in ("order", "sort", "distribute", "cluster"):
+    for arg in ("order", "sort", "distribute", "cluster", "group", "having", "qualify"):
         node = expression.args.get(arg)
         if node:
             columns = find_all_in_scope(node, exp.Column) if scoped else node.find_all(exp.Column)
             refs.update(c.name for c in columns if not c.table)
+
+    for window in expression.args.get("windows") or ():
+        columns = find_all_in_scope(window, exp.Column) if scoped else window.find_all(exp.Column)
+        refs.update(c.name for c in columns if not c.table)
 
     return refs
 
