@@ -426,7 +426,13 @@ class Scope:
                     not ancestor
                     or column.text("table")
                     or isinstance(ancestor, exp.Select)
-                    or (isinstance(ancestor, exp.Table) and not isinstance(ancestor.this, exp.Func))
+                    or (
+                        isinstance(ancestor, exp.Table)
+                        and (
+                            not isinstance(ancestor.this, exp.Func)
+                            or isinstance(ancestor.this, exp.GenerateSeries)
+                        )
+                    )
                     or (
                         isinstance(ancestor, (exp.Order, exp.Cluster, exp.Distinct))
                         and (
@@ -1058,14 +1064,16 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
         ):
             yield child_scope
 
+        # append the final child_scope yielded
+        if child_scope:
             # Tables without aliases will be set as ""
             # This shouldn't be a problem once qualify_columns runs, as it adds aliases on everything.
             # Until then, this means that only a single, unaliased derived table is allowed (rather,
-            # the latest one wins.
-            sources[_get_source_alias(node)] = child_scope
-
-        # append the final child_scope yielded
-        if child_scope:
+            # the latest one wins).
+            alias = _get_source_alias(node)
+            sources[find_new_name(sources, alias) if alias and alias in sources else alias] = (
+                child_scope
+            )
             scopes.append(child_scope)
             scope.table_scopes.append(child_scope)
 

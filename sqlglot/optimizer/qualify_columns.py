@@ -1185,6 +1185,12 @@ def _qualify_columns(
     allow_partial_qualification: bool,
 ) -> None:
     """Disambiguate columns, ensuring each column specifies a source"""
+    udtf_column_sources: dict[int, dict[str, exp.Table | Scope]] = {}
+    for udtf in scope.udtf_scopes:
+        for inner in udtf.traverse():
+            for col_id in inner.column_index:
+                udtf_column_sources[col_id] = udtf.lateral_sources
+
     for column in scope.columns:
         column_table = column.table
         column_name = column.name
@@ -1236,6 +1242,10 @@ def _qualify_columns(
             # column_table can be a '' because bigquery unnest has no table alias
             table = resolver.get_table(column)
 
+            lateral_sources = udtf_column_sources.get(id(column))
+            if table and lateral_sources is not None and table.name not in lateral_sources:
+                table = None
+
             if (
                 table
                 and isinstance(source := scope.sources.get(table.name), Scope)
@@ -1243,15 +1253,26 @@ def _qualify_columns(
             ):
                 continue
 
+            has_unknown = (
+                any(
+                    not (cols := resolver.get_source_columns(name)) or "*" in cols
+                    for name in lateral_sources
+                    if name in scope.selected_sources
+                )
+                if lateral_sources is not None
+                else resolver.has_unknown_sources
+            )
+
             if table:
                 column.set("table", table)
-            elif scope.can_be_correlated and resolver.has_unknown_sources:
+            elif scope.can_be_correlated and has_unknown:
                 raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
             elif (
                 resolver.dialect.TABLES_REFERENCEABLE_AS_COLUMNS
                 and len(column.parts) == 1
-                and column_name in scope.selected_sources
-                and not resolver.has_unknown_sources
+                and column_name
+                in (lateral_sources if lateral_sources is not None else scope.selected_sources)
+                and not has_unknown
             ):
                 outer_table = (
                     _get_outer_column_table(column, resolver)

@@ -338,7 +338,7 @@ def projection_reachability(
                     qualify_window_outputs.append((scope_node, window_outputs))
 
         for name, reference in scope.references:
-            source = scope.sources.get(name)
+            source = scopes_by_expression.get(id(reference)) or scope.sources.get(name)
             if not isinstance(source, Scope):
                 continue
 

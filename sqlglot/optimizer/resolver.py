@@ -52,13 +52,18 @@ class Resolver:
         """
         column_name = column.name
 
-        join_context = self._get_column_join_context(column) if source_columns is None else None
+        tvf_table = self._get_generate_series_table(column) if source_columns is None else None
+        join_context = (
+            self._get_column_join_context(tvf_table or column) if source_columns is None else None
+        )
         is_semi_or_anti_join = join_context is not None and join_context.is_semi_or_anti_join
 
-        # A SEMI/ANTI join's own table is excluded from the global lookup below, so skip it here
+        # A SEMI/ANTI join's own table is excluded from the global lookup below, so skip it here.
+        # Arguments of a GenerateSeries TVF (e.g. RANGE(k)) can only see preceding or lateral
+        # sources, never the TVF itself or later siblings.
         table_name = (
             None
-            if is_semi_or_anti_join
+            if is_semi_or_anti_join or tvf_table is not None
             else self._get_table_name_from_sources(column_name, source_columns)
         )
 
@@ -71,16 +76,25 @@ class Resolver:
                 try:
                     table_name = self._get_table_name_from_sources(
                         column_name,
-                        self._get_available_source_columns(join_context, join_group=join_group),
+                        self._get_available_source_columns(
+                            join_context, join_group=join_group, exclude_join=tvf_table is not None
+                        ),
                     )
                 except OptimizeError:
                     pass
                 if table_name:
                     break
 
+        if not table_name and tvf_table is not None and self.scope.lateral_sources:
+            lateral_columns = {
+                name: self.get_source_columns(name) for name in self.scope.lateral_sources
+            }
+            table_name = self._get_table_name_from_sources(column_name, lateral_columns)
+
         if (
             not table_name
             and source_columns is None
+            and tvf_table is None
             and column_name not in self.all_columns
             and column.find_ancestor(exp.Select) is self.scope.expression
             and not (
@@ -337,14 +351,25 @@ class Resolver:
 
         return unambiguous_columns.get(column_name)
 
-    def _get_column_join_context(self, column: exp.Column | exp.Identifier) -> exp.Join | None:
+    def _get_generate_series_table(self, column: exp.Column | exp.Identifier) -> exp.Table | None:
+        node = column.parent
+        while node is not None and node is not self.scope.expression:
+            if (
+                isinstance(node, exp.Table)
+                and isinstance(node.this, exp.GenerateSeries)
+                and node.find_ancestor(exp.Select) is self.scope.expression
+            ):
+                return node
+            node = node.parent
+        return None
+
+    def _get_column_join_context(self, column: exp.Expr) -> exp.Join | None:
         """
         Check if a column participating in a join can be qualified based on the source order.
         """
         args = self.scope.expression.args
-        joins = args.get("joins")
 
-        if not joins or args.get("laterals") or args.get("pivots"):
+        if args.get("laterals") or args.get("pivots"):
             # Feature gap: We currently don't try to disambiguate columns if other sources
             # (e.g laterals, pivots) exist alongside joins
             return None
@@ -364,7 +389,7 @@ class Resolver:
         return None
 
     def _get_available_source_columns(
-        self, join_ancestor: exp.Join, join_group: bool = False
+        self, join_ancestor: exp.Join, join_group: bool = False, exclude_join: bool = False
     ) -> dict[str, Sequence[str]]:
         """
         Get the source columns that are available at the point where a column is referenced.
@@ -393,17 +418,27 @@ class Resolver:
         from_ = args.get("from_")
         sources = [from_.this if from_ else expression]
 
-        target_join: exp.Expr | None = join_ancestor
-        while target_join is not None and target_join.parent is not expression:
-            target_join = target_join.parent
-        stop_index = (
-            t.cast(int, target_join.index) + 1
-            if isinstance(target_join, exp.Join) and target_join.parent is expression
-            else len(args["joins"])
-        )
+        ancestor_child: dict[int, exp.Expr] = {}
+        curr: exp.Expr | None = join_ancestor
+        while curr is not None and curr is not expression:
+            parent = curr.parent
+            if parent is not None:
+                ancestor_child[id(parent)] = curr
+            curr = parent
+
+        def _preceding_joins(container: exp.Expr) -> list[exp.Join]:
+            joins: list[exp.Join] = container.args.get("joins") or []
+            if not joins:
+                return []
+            child = ancestor_child.get(id(container))
+            if child is None:
+                return joins
+            if isinstance(child, exp.Join) and child.parent is container:
+                return joins[: t.cast(int, child.index) + 1]
+            return []
 
         pending_joins: list[exp.Join] = []
-        for join in args["joins"][:stop_index]:
+        for join in _preceding_joins(expression):
             if join_group and is_comma_join(join):
                 sources.clear()
                 pending_joins.clear()
@@ -414,22 +449,24 @@ class Resolver:
         while sources or pending_joins:
             if pending_joins:
                 join = pending_joins.pop()
+                if exclude_join and join is join_ancestor:
+                    continue
                 # An earlier SEMI/ANTI join's table is only visible within its own ON clause
                 if join is join_ancestor or not join.is_semi_or_anti_join:
                     sources.append(join.this)
-                    pending_joins.extend(join.args.get("joins") or [])
+                    pending_joins.extend(_preceding_joins(join))
                 continue
 
             source = sources.pop()
             if name := source.alias_or_name:
                 available_sources[name] = self.get_source_columns(name)
                 if source is not expression:
-                    pending_joins.extend(source.args.get("joins") or [])
+                    pending_joins.extend(_preceding_joins(source))
             elif isinstance(source, exp.Subquery):
                 sources.append(source.this)
                 if source is not expression:
-                    pending_joins.extend(source.args.get("joins") or [])
-                pending_joins.extend(source.this.args.get("joins") or [])
+                    pending_joins.extend(_preceding_joins(source))
+                pending_joins.extend(_preceding_joins(source.this))
 
         return available_sources
 
