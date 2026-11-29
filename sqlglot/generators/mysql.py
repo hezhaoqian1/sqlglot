@@ -166,9 +166,6 @@ class MySQLGenerator(generator.Generator):
         exp.Chr: lambda self, e: self.chr_sql(e, "CHAR"),
         exp.CurrentDate: no_paren_current_date_sql,
         exp.CurrentVersion: rename_func("VERSION"),
-        exp.DateDiff: remove_ts_or_ds_to_date(
-            lambda self, e: self.func("DATEDIFF", e.this, e.expression), ("this", "expression")
-        ),
         exp.DateAdd: date_add_sql("ADD"),
         exp.DateStrToDate: datestrtodate_sql,
         exp.DateSub: date_add_sql("SUB"),
@@ -230,7 +227,6 @@ class MySQLGenerator(generator.Generator):
         ),
         exp.TryCast: no_trycast_sql,
         exp.TsOrDsAdd: date_add_sql("ADD"),
-        exp.TsOrDsDiff: lambda self, e: self.func("DATEDIFF", e.this, e.expression),
         exp.TsOrDsToDate: _ts_or_ds_to_date_sql,
         exp.Unicode: lambda self, e: f"ORD(CONVERT({self.sql(e.this)} USING utf32))",
         exp.UnixToTime: _unix_to_time_sql,
@@ -878,6 +874,49 @@ class MySQLGenerator(generator.Generator):
         name = self.sql(expression, "this")
         values = self.expressions(expression, flat=True)
         return f"PARTITION {name} VALUES LESS THAN ({values})"
+
+    TIMESTAMPDIFF_UNITS: t.ClassVar[frozenset[str]] = frozenset(
+        generator.Generator.TIME_PART_SINGULARS.values()
+    )
+
+    def _datediff_sql(self, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
+        this = expression.this
+        expr = expression.expression
+        if isinstance(expression, exp.DateDiff):
+            if isinstance(this, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not this.args.get(
+                "format"
+            ):
+                this = this.this
+            if isinstance(expr, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not expr.args.get(
+                "format"
+            ):
+                expr = expr.this
+
+        unit = unit_to_var(expression, default="")
+        if unit is None:
+            return self.func("DATEDIFF", this, expr)
+
+        unit_expr: exp.Expr
+        if isinstance(unit, exp.WeekStart):
+            unit_expr = exp.var(self.weekstart_name(unit))
+        elif isinstance(unit, exp.Var):
+            unit_name = self.TIME_PART_SINGULARS.get(unit.name.upper(), unit.name.upper())
+            if unit_name == "DAY":
+                return self.func("DATEDIFF", this, expr)
+            if unit_name not in self.TIMESTAMPDIFF_UNITS:
+                self.unsupported(f"TIMESTAMPDIFF does not support unit '{unit_name}'.")
+            unit_expr = exp.var(unit_name) if unit_name != unit.name else unit
+        else:
+            unit_expr = unit
+
+        return self.func("TIMESTAMPDIFF", unit_expr, expr, this)
+
+    @unsupported_args("zone")
+    def datediff_sql(self, expression: exp.DateDiff) -> str:
+        return self._datediff_sql(expression)
+
+    def tsordsdiff_sql(self, expression: exp.TsOrDsDiff) -> str:
+        return self._datediff_sql(expression)
 
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
         this = expression.this

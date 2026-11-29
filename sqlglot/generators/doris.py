@@ -55,6 +55,10 @@ class DorisGenerator(MySQLGenerator):
 
     CAST_MAPPING: t.ClassVar[dict[exp.DType, str]] = {}
     TIMESTAMP_FUNC_TYPES: t.ClassVar[set[exp.DType]] = set()
+    # Apache Doris TIMESTAMPDIFF does not support MICROSECOND (use MICROSECONDS_DIFF instead).
+    TIMESTAMPDIFF_UNITS: t.ClassVar[frozenset[str]] = MySQLGenerator.TIMESTAMPDIFF_UNITS - {
+        "MICROSECOND"
+    }
 
     TRANSFORMS = {
         **MySQLGenerator.TRANSFORMS,
