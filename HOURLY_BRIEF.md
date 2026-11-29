@@ -1,6 +1,6 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-11-29 12:28 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `300667d` — **63 commits**, `001a0eb..300667d` pending one-time GCM GitHub re-auth push) | **Commits Merged**: **63** (`300667d`)
+**Updated**: 2026-11-29 13:38 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `33e4f78` — **69 commits**, `001a0eb..33e4f78` pending one-time GCM GitHub re-auth push) | **Commits Merged**: **69** (`33e4f78`)
 
 ---
 
@@ -68,6 +68,11 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
 37. **`a10f453` (`AUD2-2` — `generators/starrocks.py`)**: Fixed StarRocks `_eliminate_between_in_delete` bottom-up traversal, `BETWEEN SYMMETRIC` expansion, and precedence parenthesization under `NOT`/`IS NULL`/`XOR`/tighter parents — stopped `DELETE ... WHERE x NOT BETWEEN 1 AND 10` from silently skipping all `x > 10` rows (`2,025/2,025` PASS, 41/41 live DuckDB matrix, `8d939364` **`APPROVE`**).
 38. **`95d4df3` (`AUD2-6` — `dialects/dialect.py`)**: Copied inherited or ancestor-aliased `Generator.TRANSFORMS` in `_Dialect.__new__` before pruning unsupported `JSONPathPart` keys — fixed custom dialect subclasses permanently mutating `Postgres.Generator.TRANSFORMS` process-wide (`2,027/2,027` PASS, `8d939364` **`APPROVE`**).
 39. **`300667d` (`AUD2-3` — `optimizer/optimize_joins.py`)**: Added live DAG cycle detection (`_creates_cycle`) before cross-join predicate extraction — fixed `ValueError: Cycle error` crashes on valid multi-join SQL (`2,030/2,030` PASS, 1,000/1,000 graph fuzz, `8d939364` **`APPROVE`**).
+40. **`66c8940` (`F3` — `optimizer/{helpers,optimize_joins,pushdown_predicates}.py`)**: Shared `is_comma_join` / `comma_join_has_tighter_follower` (incl. unqualified `ON`, `LATERAL`, `UNNEST`, TVFs) and snapshotted `_JoinGroups` in `pushdown_predicates` — fixed live DuckDB 2.0.1 100% silent row loss (`a, b NATURAL JOIN c`), 100% NULL corruption (`NATURAL LEFT JOIN`), Binder Errors (`USING`/2-hop/unqualified `ON`/`LATERAL`/`UNNEST`/TVF), and cross-comma explicit `JOIN ON` pushdown (`2,044/2,044` PASS, `8d939364` **`APPROVE`**).
+41. **`6d9f555` (`F3b` — `optimizer/{qualify_columns,resolver}.py`)**: Isolated per-comma-group `USING`/`NATURAL` state in `_expand_using`, scoped bare `USING` column replacement to `JOIN ON` visibility, fixed `_expand_stars` dropping `a.id` on `b JOIN c USING (id), a`, and used `is_comma_join` in `Resolver` (fixing `CROSS APPLY`/`OUTER APPLY`) (`2,050/2,050` PASS, `8d939364` **`APPROVE`**).
+42. **`65cca20` (`F2` — `optimizer/eliminate_joins.py`)**: Preserved comma-join anchors before `RIGHT`/`FULL`/`POSITIONAL`/`PASTE`/`ASOF`/`ANY`/`ARRAY`/`NATURAL`/`USING`/`nearest` (incl. chained inner elimination) and non-comma joins before unexpanded `NATURAL`/`USING` — fixed phantom rows, NULL corruption, and Binder Errors in live DuckDB 2.0.1 (`2,054/2,054` PASS, `8d939364` **`APPROVE`**).
+43. **`6c8fd47` (`F4` — `optimizer/simplify.py`)**: Restricted `_simplify_binary` `exp.If` NULL folding to scalar `COMPARISONS` in `arg_key == "this"` excluding `SubqueryPredicate` — fixed `NULL <op> ALL/ANY (empty)` 3VL wrong results, `ARRAY_POSITION`, and Oracle `'a' || NULL` (`2,057/2,057` PASS, 36/36 live DuckDB matrix, `8d939364` **`APPROVE`**).
+44. **`33e4f78` (`F5` — `optimizer/simplify.py`)**: Enforced explicit LHS alignment and `SubqueryPredicate` guards in `_simplify_comparison` — fixed inverted `ANY`/`ALL`/`SOME` range merges in live DuckDB 2.0.1 (`2,060/2,060` PASS, 31/31 live DuckDB matrix, `8d939364` **`APPROVE`**).
 
 ### Category V — Lab Fuzzing, Shrinking & Benchmark Infrastructure
 19–20. **`a6879e7`** (27-dialect round-trip fuzzer, live SQLite/DuckDB oracle, `analytical_10k` baseline) & **`87470b3`** (Zeller `ddmin` shrinker + Hour-2 3VL fuzzer).
@@ -95,8 +100,8 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
   - **Batch 2 (`d02ab1f` — `sqlglot/parser.py`)**: `analytical_10k` parser-only **`441.84 ms -> 380.95 ms` (`1.16x`, `-13.8%`)**; combined `pg.parse` median **`681.83 ms` (`534.20 ms` best)**.
   - *(vs Round-1 cold baseline `baseline_round1.json` `1,834.45 ms -> 772.22 ms` `2.38x`; apples-to-apples same-day pre-P3 baseline `1,114.00 ms -> 772.22 ms` **`1.44x` / `-30.7%`**).*
 
-### Next Single Active Step (User Priority: Real-DB Optimizer Wrong Results First, 1 Bug = 1 Commit)
-1. **Commit #65 (NEXT) — Tier 1 Live-DB Optimizer**: **`F3`** (`pushdown_predicates.py` comma-join precedence & visibility guards — fixes 100% silent row loss, 100% NULL corruption, and Binder Errors in live DuckDB 2.0.1).
-2. **Queued Single-Focus Order (All Pre-Researched & Live-DB Verified)**: **`F3b`** (`qualify_columns._expand_using` + `resolver.py`) -> **`F2`** (`eliminate_joins.py`) -> **`F4`** (`simplify.py` `_simplify_binary` `NULL = ALL/ANY (empty)` / Oracle `||` / `ARRAY_POSITION`) -> **`F5`** (`simplify.py` `_simplify_comparison` `ANY`/`ALL` range merge) -> Tier 2 crashes (`PAR-18` Dremio `DATETYPE()`, `AUD2-7` MySQL `UPDATE ... FROM`, `F6`, `B-8`/`B-9`) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
+### Next Single Active Step (Wave 2 — Parallel Research In Flight, 1 Bug = 1 Commit)
+1. **Commit #71 (NEXT) — Tier 1 Live-DB Optimizer / Transpilation**: **`B-8`** (`pushdown_projections.py` alias/window under `QUALIFY`/`HAVING`/`GROUP BY`) -> **`B-9`** (`scope.py`/`qualify_columns.py` self-referenced `UNNEST`/`LATERAL` + `RANGE(k)` TVF) -> **`AUD2-7`** (`generator.py` MySQL `UPDATE ... FROM` join associativity).
+2. **Queued Tier-2 Crashes & Perf**: **`PAR-18`** (Dremio `DATETYPE()` unpack crash + full audit) -> DuckDB `INSERT INTO t BY POSITION VALUES (...) RETURNING *` -> **`F6`** (`tokenizer_core.py` refined bare-`e` identifier boundary) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
 
-- **Full `unittest` (pure Python)**: **2,030 / 2,030 PASS** (`1,812` native untouched + `218` lab tests; `ruff` 307 files / `mypy` 298 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps).
+- **Full `unittest` (pure Python)**: **2,060 / 2,060 PASS** (`1,812` native untouched + `248` lab tests; `ruff` 312 files / `mypy` 303 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps).
