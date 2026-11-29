@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.optimizer.scope import find_all_in_scope, find_in_scope, walk_in_scope
+from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, walk_in_scope
 
 WINDOW_HAS_AGGREGATE = "window_has_aggregate"
 
@@ -85,6 +85,74 @@ def projection_has_aggregate(
             isinstance(node, exp.AggFunc)
             and id(node) not in windowed_aggregates
             and (aggregate_filter is None or aggregate_filter(node))
+        ):
+            return True
+
+    return False
+
+
+def is_comma_join(join: exp.Join) -> bool:
+    return (
+        not any(join.args.get(k) for k in exp.Join.QUALIFIERS)
+        and not join.args.get("match_condition")
+        and not (
+            isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+        )
+    )
+
+
+def _has_unqualified_column(expression: exp.Expr | None) -> bool:
+    if not expression:
+        return False
+    if any(not col.table for col in find_all_in_scope(expression, exp.Column)):
+        return True
+    for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
+        subquery_scope = build_scope(subquery)
+        if subquery_scope and any(
+            not col.table for scope in subquery_scope.traverse() for col in scope.external_columns
+        ):
+            return True
+    return False
+
+
+def _has_unqualified_correlated_source(join: exp.Join) -> bool:
+    target = join.this
+    if isinstance(target, exp.Lateral):
+        return _has_unqualified_column(target.this)
+    if isinstance(target, exp.UDTF) or (
+        isinstance(target, exp.Table) and isinstance(target.this, exp.Func)
+    ):
+        return _has_unqualified_column(target)
+    return False
+
+
+def comma_join_has_tighter_follower(join: exp.Join) -> bool:
+    """
+    Comma joins bind looser than explicit JOINs in ANSI SQL: `a, b RIGHT JOIN c` parses as
+    `a, (b RIGHT JOIN c)`. Rewriting `, b` to `CROSS JOIN b` or `JOIN b ON ...` regroups it as
+    `(a JOIN b) RIGHT JOIN c`, which changes semantics whenever a following join in the
+    same explicit-join segment depends on its LHS row set or column scope.
+    """
+    parent = join.parent
+    if parent is None:
+        return False
+
+    siblings: list[exp.Join] = parent.args.get("joins") or []
+    idx = next((i for i, sibling in enumerate(siblings) if sibling is join), None)
+    if idx is None:
+        return False
+
+    for follower in siblings[idx + 1 :]:
+        if is_comma_join(follower):
+            break
+        if (
+            follower.side in ("RIGHT", "FULL")
+            or follower.method in ("NATURAL", "POSITIONAL", "ASOF")
+            or follower.kind in ("PASTE", "ASOF", "ANY", "ARRAY")
+            or follower.args.get("using")
+            or follower.args.get("nearest")
+            or _has_unqualified_column(follower.args.get("on"))
+            or _has_unqualified_correlated_source(follower)
         ):
             return True
 

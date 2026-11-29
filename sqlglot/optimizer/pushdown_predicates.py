@@ -5,7 +5,11 @@ from collections.abc import Iterable, Mapping
 import typing as t
 
 from sqlglot import exp
-from sqlglot.optimizer.helpers import projection_has_aggregate
+from sqlglot.optimizer.helpers import (
+    comma_join_has_tighter_follower,
+    is_comma_join,
+    projection_has_aggregate,
+)
 from sqlglot.optimizer.normalize import normalized
 from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, Scope
 from sqlglot.optimizer.simplify import simplify
@@ -16,6 +20,68 @@ if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
 
     Sources = Mapping[str, tuple[exp.Selectable, t.Union[exp.Table, Scope]]]
+
+
+class _JoinGroups(t.NamedTuple):
+    comma_joins: frozenset[int]
+    locked_comma_joins: frozenset[int]
+    group_by_position: Mapping[int, int]
+    locked_group_by_position: Mapping[int, int]
+
+
+def _build_join_groups(joins: list[exp.Join]) -> _JoinGroups:
+    comma_joins: set[int] = set()
+    locked_comma_joins: set[int] = set()
+    group_by_position: dict[int, int] = {-1: 0}
+    locked_group_by_position: dict[int, int] = {-1: 0}
+    group = 0
+    locked_group = 0
+
+    for i, join in enumerate(joins):
+        if is_comma_join(join):
+            comma_joins.add(i)
+            group += 1
+            if comma_join_has_tighter_follower(join):
+                locked_comma_joins.add(i)
+                locked_group += 1
+        group_by_position[i] = group
+        locked_group_by_position[i] = locked_group
+
+    return _JoinGroups(
+        comma_joins=frozenset(comma_joins),
+        locked_comma_joins=frozenset(locked_comma_joins),
+        group_by_position=group_by_position,
+        locked_group_by_position=locked_group_by_position,
+    )
+
+
+def _can_push_to_join(
+    name: str,
+    predicate_tables: set[str],
+    source_positions: Mapping[str, int],
+    join_groups: _JoinGroups | None = None,
+) -> bool:
+    this_index = source_positions[name]
+    if not all(
+        table in source_positions and source_positions[table] < this_index
+        for table in predicate_tables
+    ):
+        return False
+
+    if join_groups is None:
+        return True
+
+    if this_index in join_groups.locked_comma_joins:
+        return False
+
+    groups = (
+        join_groups.locked_group_by_position
+        if this_index in join_groups.comma_joins
+        else join_groups.group_by_position
+    )
+    this_group = groups[this_index]
+    return all(groups[source_positions[table]] == this_group for table in predicate_tables)
+
 
 WRAPPER_MODIFIER_KEYS = (
     "pivots",
@@ -127,8 +193,14 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                 selected_sources = reachable
 
                 if pushdown_allowed:
+                    join_groups = _build_join_groups(joins)
                     pushdown(
-                        where.this, selected_sources, scope_ref_count, dialect, source_positions
+                        where.this,
+                        selected_sources,
+                        scope_ref_count,
+                        dialect,
+                        source_positions,
+                        join_groups=join_groups,
                     )
 
             # joins should only pushdown into itself, not to other joins
@@ -164,6 +236,7 @@ def pushdown(
     scope_ref_count: Mapping[int, int],
     dialect: DialectType,
     source_positions: Mapping[str, int] | None = None,
+    join_groups: _JoinGroups | None = None,
 ) -> None:
     if not condition:
         return
@@ -178,9 +251,21 @@ def pushdown(
     )
 
     if cnf_like:
-        pushdown_cnf(predicates, sources, scope_ref_count, source_positions=source_positions)
+        pushdown_cnf(
+            predicates,
+            sources,
+            scope_ref_count,
+            source_positions=source_positions,
+            join_groups=join_groups,
+        )
     else:
-        pushdown_dnf(predicates, sources, scope_ref_count, source_positions=source_positions)
+        pushdown_dnf(
+            predicates,
+            sources,
+            scope_ref_count,
+            source_positions=source_positions,
+            join_groups=join_groups,
+        )
 
 
 def pushdown_cnf(
@@ -188,6 +273,7 @@ def pushdown_cnf(
     sources: Sources,
     scope_ref_count: Mapping[int, int],
     source_positions: Mapping[str, int] | None = None,
+    join_groups: _JoinGroups | None = None,
 ) -> None:
     """
     If the predicates are in CNF like form, we can simply replace each block in the parent.
@@ -197,16 +283,12 @@ def pushdown_cnf(
             if isinstance(node, exp.Join):
                 predicate_tables = _predicate_table_names(predicate, name)
 
-                if source_positions is not None:
-                    # Only push if every other referenced source precedes this join.
-                    this_index = source_positions[name]
-                    if all(
-                        table in source_positions and source_positions[table] < this_index
-                        for table in predicate_tables
-                    ):
-                        predicate.replace(exp.true())
-                        node.on(predicate, copy=False)
-                        break
+                if source_positions is not None and _can_push_to_join(
+                    name, predicate_tables, source_positions, join_groups
+                ):
+                    predicate.replace(exp.true())
+                    node.on(predicate, copy=False)
+                    break
             if isinstance(node, exp.Select):
                 predicate.replace(exp.true())
                 inner_predicate = replace_aliases(node, predicate, table=name)
@@ -221,6 +303,7 @@ def pushdown_dnf(
     sources: Sources,
     scope_ref_count: Mapping[int, int],
     source_positions: Mapping[str, int] | None = None,
+    join_groups: _JoinGroups | None = None,
 ) -> None:
     """
     If the predicates are in DNF form, we can only push down conditions that are in all blocks.
@@ -270,12 +353,8 @@ def pushdown_dnf(
 
         if isinstance(table_node, exp.Join):
             if source_positions is not None:
-                this_index = source_positions[table]
                 predicate_tables = _predicate_table_names(predicate, table)
-                if not all(
-                    t in source_positions and source_positions[t] < this_index
-                    for t in predicate_tables
-                ):
+                if not _can_push_to_join(table, predicate_tables, source_positions, join_groups):
                     continue
             table_node.on(predicate, copy=False)
         elif isinstance(table_node, exp.Select):
@@ -423,6 +502,8 @@ def nodes_for_predicate(
 
                 wrapper_node = node.this
                 node = pushable_source.expression
+            elif is_comma_join(node) and comma_join_has_tighter_follower(node):
+                continue
             elif (
                 node.args.get("using")
                 or node.args.get("pivots")
