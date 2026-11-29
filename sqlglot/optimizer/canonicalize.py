@@ -115,8 +115,8 @@ def coerce_type(node: exp.Expr, promote_to_inferred_datetime_type: bool) -> exp.
         _coerce_date(node.left, node.right, promote_to_inferred_datetime_type)
     elif isinstance(node, exp.Between):
         _coerce_date(node.this, node.args["low"], promote_to_inferred_datetime_type)
-    elif isinstance(node, exp.Extract) and not node.expression.is_type(
-        *exp.DataType.TEMPORAL_TYPES
+    elif isinstance(node, exp.Extract) and (
+        node.expression.is_string or node.expression.is_type(*exp.DataType.TEXT_TYPES)
     ):
         _replace_cast(node.expression, exp.DType.DATETIME)
     elif isinstance(node, (exp.DateAdd, exp.DateSub, exp.DateTrunc)):
