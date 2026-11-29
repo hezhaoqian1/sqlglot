@@ -1825,6 +1825,7 @@ class TokenizerCore:
 
         decimal = False
         scientific = 0
+        has_sign = False
         numbers_can_be_underscore_separated = self.numbers_can_be_underscore_separated
         single_tokens = self.single_tokens
         keywords = self.keywords
@@ -1858,6 +1859,7 @@ class TokenizerCore:
                 # Only consume +/- if followed by a digit
                 if self._current + 1 < self.size and self.sql[self._current + 1] in _DIGIT_CHARS:
                     scientific += 1
+                    has_sign = True
                     self._advance()
                 else:
                     break
@@ -1892,7 +1894,7 @@ class TokenizerCore:
 
                 if numeric_type:
                     break
-                elif identifiers_can_start_with_digit:
+                elif identifiers_can_start_with_digit and not decimal and not has_sign:
                     return self._add(TokenType.VAR)
 
                 self._advance(-len(numeric_literal))
