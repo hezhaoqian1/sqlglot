@@ -31,6 +31,7 @@ def isolate_table_selects(
                 not isinstance(source, exp.Table)
                 or not schema.column_names(source)
                 or source.args.get("joins")
+                or source.args.get("pivots")
                 or isinstance(source.parent, exp.Subquery)
                 or (
                     isinstance(source.parent, exp.Join)
@@ -42,13 +43,33 @@ def isolate_table_selects(
             if not source.alias:
                 raise OptimizeError("Tables require an alias. Run qualify_tables optimization.")
 
+            table_alias = source.args.get("alias")
+            alias_columns = (
+                [c.copy() for c in table_alias.columns]
+                if isinstance(table_alias, exp.TableAlias) and table_alias.columns
+                else None
+            )
+            quoted = (
+                True
+                if isinstance(table_alias, exp.TableAlias)
+                and isinstance(table_alias.this, exp.Identifier)
+                and table_alias.this.quoted
+                else None
+            )
+            inner_alias = exp.to_identifier(source.alias_or_name, quoted=quoted)
+            outer_alias: str | exp.TableAlias = (
+                exp.TableAlias(this=inner_alias.copy(), columns=alias_columns)
+                if alias_columns or quoted
+                else source.alias
+            )
+
             source.replace(
                 exp.select("*")
                 .from_(
-                    alias(source, source.alias_or_name, table=True),
+                    alias(source, inner_alias, table=True),
                     copy=False,
                 )
-                .subquery(source.alias, copy=False)
+                .subquery(outer_alias, copy=False)
             )
 
     return expression
