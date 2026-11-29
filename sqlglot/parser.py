@@ -8202,16 +8202,27 @@ class Parser:
             if alias and known_function:
                 args = self._kv_to_prop_eq(args)
 
+            func: exp.Expr | None = None
             if known_function:
                 func_builder = t.cast(t.Callable, function)
 
                 # mypyc compiled functions don't have __code__, so we use
                 # try/except to check if func_builder accepts 'dialect'.
                 try:
-                    func = func_builder(args)
-                except TypeError:
-                    func = func_builder(args, dialect=self.dialect)
+                    try:
+                        func = func_builder(args)
+                    except TypeError:
+                        func = func_builder(args, dialect=self.dialect)
+                except ParseError as e:
+                    if self.error_level != ErrorLevel.IGNORE:
+                        if e.errors:
+                            for err in e.errors:
+                                self.raise_error(str(err.get("description") or e))
+                        else:
+                            self.raise_error(str(e))
+                    func = None
 
+            if func is not None:
                 func = self.validate_expression(func, args)
                 if name_key := self.dialect.ORIGINAL_NAME_META_KEY:
                     func.meta[name_key] = this

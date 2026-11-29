@@ -15,11 +15,11 @@ from sqlglot.tokens import TokenType
 AGGREGATE_COLUMN_CONSTRAINTS = ("SUM", "MAX", "MIN", "REPLACE", "REPLACE_IF_NOT_NULL", "HLL_UNION")
 
 
-def _build_time_slice(args: list[exp.Expr]) -> exp.TimeSlice | None:
+def _build_time_slice(args: list[exp.Expr]) -> exp.TimeSlice:
     # TIME_SLICE(dt, INTERVAL n unit [, FLOOR | CEIL])
     # https://docs.starrocks.io/docs/sql-reference/sql-functions/date-time-functions/time_slice/
     if len(args) < 2:
-        return None
+        return exp.TimeSlice.from_arg_list(args)
 
     if isinstance(seq_get(args, 1), exp.Interval):
         time_slice = build_date_delta_with_interval(exp.TimeSlice)(args)
@@ -27,11 +27,9 @@ def _build_time_slice(args: list[exp.Expr]) -> exp.TimeSlice | None:
     else:
         time_slice = exp.TimeSlice.from_arg_list(args)
         boundary = seq_get(args, 3)
-    if not time_slice:
-        return None
 
     amount = time_slice.expression
-    if amount.is_string and is_int(amount.name):
+    if amount and amount.is_string and is_int(amount.name):
         time_slice.set("expression", exp.Literal.number(amount.name))
 
     if boundary:
