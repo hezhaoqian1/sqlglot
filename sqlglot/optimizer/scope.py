@@ -783,7 +783,13 @@ def _traverse_scope(scope: Scope) -> Iterator[Scope]:
         _extend_join_targets(relations, expression.args.get("joins"))
 
         for relation in relations:
-            if isinstance(relation, exp.Table):
+            if isinstance(relation, exp.Table) or (
+                isinstance(relation, exp.UDTF)
+                and (
+                    type(relation) is exp.Lateral
+                    or isinstance(relation.parent, (exp.From, exp.Join))
+                )
+            ):
                 yield from _traverse_scope(Scope(relation, cte_sources=scope.cte_sources))
 
         for query in find_all_in_scope(expression, exp.Query):

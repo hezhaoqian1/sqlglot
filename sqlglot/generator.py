@@ -5336,7 +5336,10 @@ class Generator:
             table_alias = f" AS {self.sql(table.args['alias'].pop())}"
 
         this = self.sql(table)
-        using = f"USING {self.sql(expression, 'using')}"
+        joins = self.indent(
+            self.expressions(expression, key="joins", sep="", flat=True), skip_first=True
+        )
+        using = f"USING {self.sql(expression, 'using')}{joins}"
         whens = self.sql(expression, "whens")
 
         on = self.sql(expression, "on")

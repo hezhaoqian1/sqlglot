@@ -512,6 +512,7 @@ class Merge(Expression, DML):
     arg_types = {
         "this": True,
         "using": True,
+        "joins": False,
         "on": False,
         "using_cond": False,
         "whens": True,

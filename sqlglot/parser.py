@@ -10631,8 +10631,9 @@ class Parser:
 
         self._match(TokenType.USING)
         using = self._parse_table()
+        joins = list(self._parse_joins(nested=True)) or None if using else None
 
-        return self.expression(
+        merge = self.expression(
             exp.Merge(
                 this=target,
                 using=using,
@@ -10643,6 +10644,9 @@ class Parser:
                 schema_evolution=schema_evolution or None,
             )
         )
+        if joins:
+            merge.set("joins", joins)
+        return merge
 
     def _parse_when_matched(self) -> exp.Whens:
         whens = []
