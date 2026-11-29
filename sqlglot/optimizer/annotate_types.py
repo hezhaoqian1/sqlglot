@@ -848,6 +848,34 @@ class TypeAnnotator:
             self._set_type(expression, self.binary_coercions[(left_type, right_type)](left, right))
         else:
             self._annotate_by_args(expression, left, right)
+            if (
+                expression.type
+                and expression.type.this in exp.DataType.TEXT_TYPES
+                and (
+                    (
+                        isinstance(expression, exp.Add)
+                        and not (
+                            self.dialect.PLUS_IS_STRING_CONCAT or type(self.dialect) is Dialect
+                        )
+                    )
+                    or isinstance(
+                        expression,
+                        (
+                            exp.Sub,
+                            exp.Mul,
+                            exp.Mod,
+                            exp.IntDiv,
+                            exp.Pow,
+                            exp.BitwiseAnd,
+                            exp.BitwiseOr,
+                            exp.BitwiseXor,
+                            exp.BitwiseLeftShift,
+                            exp.BitwiseRightShift,
+                        ),
+                    )
+                )
+            ):
+                self._set_type(expression, exp.DType.UNKNOWN)
 
         if isinstance(expression, exp.Is) or (
             left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
@@ -859,6 +887,12 @@ class TypeAnnotator:
     def _annotate_unary(self, expression: E) -> E:
         if isinstance(expression, exp.Not):
             self._set_type(expression, exp.DType.BOOLEAN)
+        elif (
+            isinstance(expression, (exp.Neg, exp.BitwiseNot))
+            and expression.this.type
+            and expression.this.type.this in exp.DataType.TEXT_TYPES
+        ):
+            self._set_type(expression, exp.DType.UNKNOWN)
         else:
             self._set_type(expression, expression.this.type)
 
@@ -1026,6 +1060,8 @@ class TypeAnnotator:
             self._set_type(expression, self._maybe_coerce(left_type, right_type))
             if expression.type and expression.type.this not in exp.DataType.REAL_TYPES:
                 self._set_type(expression, self._maybe_coerce(expression.type, exp.DType.DOUBLE))
+            if expression.type and expression.type.this in exp.DataType.TEXT_TYPES:
+                self._set_type(expression, exp.DType.UNKNOWN)
 
         return expression
 

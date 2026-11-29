@@ -36,6 +36,7 @@ class Redshift(Postgres):
     REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL = False
     ARRAY_FUNCS_PROPAGATES_NULLS = True
     ARRAY_REMOVE_PROPAGATES_NULLS = True
+    PLUS_IS_STRING_CONCAT = True
 
     # ref: https://docs.aws.amazon.com/redshift/latest/dg/r_FORMAT_strings.html
     TIME_FORMAT = "'YYYY-MM-DD HH24:MI:SS'"

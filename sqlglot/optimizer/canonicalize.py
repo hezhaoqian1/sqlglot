@@ -20,11 +20,13 @@ def canonicalize(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
     """
 
     _dialect = Dialect.get_or_raise(dialect)
+    plus_is_string_concat = _dialect.PLUS_IS_STRING_CONCAT or type(_dialect) is Dialect
 
     def _canonicalize(expression: exp.Expr) -> exp.Expr:
         if not isinstance(expression, _CANONICALIZE_TYPES):
             return expression
-        expression = add_text_to_concat(expression)
+        if plus_is_string_concat:
+            expression = add_text_to_concat(expression)
         expression = replace_date_funcs(expression, dialect=_dialect)
         expression = coerce_type(expression, _dialect.PROMOTE_TO_INFERRED_DATETIME_TYPE)
         expression = remove_redundant_casts(expression)

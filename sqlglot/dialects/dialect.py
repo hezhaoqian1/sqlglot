@@ -526,6 +526,9 @@ class Dialect(metaclass=_Dialect):
     CONCAT_WS_COALESCE = False
     """A `NULL` arg in `CONCAT_WS` yields `NULL` by default, but in some dialects it is skipped."""
 
+    PLUS_IS_STRING_CONCAT = False
+    """Whether `+` concatenates string operands (e.g. T-SQL, Fabric, Redshift, Tableau)."""
+
     HEX_LOWERCASE = False
     """Whether the `HEX` function returns a lowercase hexadecimal string."""
 
