@@ -2860,6 +2860,43 @@ class Generator:
     def tuple_sql(self, expression: exp.Tuple) -> str:
         return f"({self.expressions(expression, dynamic=True, new_line=True, skip_first=True, skip_last=True)})"
 
+    @staticmethod
+    def _is_comma_join(join: exp.Join) -> bool:
+        return (
+            not any(join.args.get(k) for k in exp.Join.QUALIFIERS)
+            and not join.args.get("match_condition")
+            and not (
+                isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+            )
+        )
+
+    @classmethod
+    def _has_tighter_following_join(cls, joins: t.Sequence[exp.Join], start: int) -> bool:
+        for join in joins[start:]:
+            if cls._is_comma_join(join):
+                break
+            if (
+                join.side in ("RIGHT", "FULL")
+                or join.method in ("NATURAL", "POSITIONAL", "ASOF")
+                or join.kind in ("PASTE", "ASOF", "ANY", "ARRAY")
+                or join.args.get("using")
+                or join.args.get("nearest")
+            ):
+                return True
+            on = join.args.get("on")
+            if on and any(not col.table for col in on.find_all(exp.Column)):
+                return True
+            target = join.this
+            if isinstance(target, exp.Lateral):
+                if target.this and any(not col.table for col in target.this.find_all(exp.Column)):
+                    return True
+            elif isinstance(target, exp.UDTF) or (
+                isinstance(target, exp.Table) and isinstance(target.this, exp.Func)
+            ):
+                if any(not col.table for col in target.find_all(exp.Column)):
+                    return True
+        return False
+
     def _update_from_joins_sql(self, expression: exp.Update) -> tuple[str, str]:
         """
         Returns (join_sql, from_sql) for UPDATE statements.
@@ -2880,16 +2917,36 @@ class Generator:
                 if isinstance(col, exp.Column) and not col.table:
                     col.set("table", target_name)
 
-        table = from_expr.this
+        table = from_expr.this.copy()
         nested_joins = list(table.args.get("joins") or [])
         if nested_joins:
             table.set("joins", None)
         if from_joins := from_expr.args.get("joins"):
             nested_joins.extend(from_joins)
 
-        join_sql = self.sql(exp.Join(this=table, on=exp.true()))
-        for nested in nested_joins:
-            if not nested.args.get("on") and not nested.args.get("using") and not nested.method:
+        # Comma joins bind looser than explicit joins in MySQL. When the FROM table (or a nested
+        # comma join) is followed by a tighter-binding join (e.g. RIGHT/FULL/NATURAL/USING or an
+        # unqualified ON), keep a comma join so target_table is not regrouped into that join.
+        first_join = (
+            exp.Join(this=table)
+            if self._has_tighter_following_join(nested_joins, 0)
+            else exp.Join(this=table, on=exp.true())
+        )
+        join_sql = self.sql(first_join)
+        for i, nested in enumerate(nested_joins):
+            if (
+                not nested.args.get("on")
+                and not nested.args.get("using")
+                and not nested.method
+                and not (
+                    isinstance(nested.this, exp.Lateral)
+                    and nested.this.args.get("cross_apply") is not None
+                )
+                and not (
+                    self._is_comma_join(nested)
+                    and self._has_tighter_following_join(nested_joins, i + 1)
+                )
+            ):
                 nested = nested.copy()
                 nested.set("on", exp.true())
             join_sql += self.sql(nested)
