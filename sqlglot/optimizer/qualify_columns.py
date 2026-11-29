@@ -892,6 +892,40 @@ def _qualify_comprehensions(scope: Scope, resolver: Resolver) -> None:
         scope.clear_cache()
 
 
+def _iter_outer_visible_sources(
+    scope: Scope, resolver: Resolver
+) -> t.Iterator[tuple[Scope, set[str]]]:
+    cur: Scope | None = scope
+    if scope.is_udtf and scope.parent:
+        semi_anti = scope.parent.semi_or_anti_join_tables
+        yield scope.parent, {name for name in scope.lateral_sources if name not in semi_anti}
+        cur = scope.parent if scope.can_be_correlated else None
+    while cur and cur.can_be_correlated and cur.parent:
+        parent = cur.parent
+        if parent.is_udtf:
+            host = parent.parent
+            if host:
+                semi_anti = host.semi_or_anti_join_tables
+                yield host, {name for name in parent.lateral_sources if name not in semi_anti}
+            cur = host if parent.can_be_correlated else None
+            continue
+
+        join = cur.expression.find_ancestor(exp.Join, exp.Select) if cur.is_subquery else None
+        if isinstance(join, exp.Join) and join.find_ancestor(exp.Select) is parent.expression:
+            parent_resolver = Resolver(parent, resolver.schema)
+            yield parent, set(parent_resolver._get_available_source_columns(join, join_group=False))
+        else:
+            yield (
+                parent,
+                {
+                    name
+                    for name, (_, source) in parent.selected_sources.items()
+                    if source is not cur
+                },
+            )
+        cur = parent
+
+
 def _convert_columns_to_dots(
     scope: Scope, resolver: Resolver, prefer_projection_aliases: bool = False
 ) -> None:
@@ -914,6 +948,30 @@ def _convert_columns_to_dots(
             alias_roots.difference_update(outer.scope.selected_sources)
 
     join_columns: dict[str, set[str]] = {}
+    outer_visible: list[tuple[Scope, set[str]]] | None = None
+    outer_resolvers: dict[int, Resolver] = {}
+
+    def _get_outer_visible() -> list[tuple[Scope, set[str]]]:
+        nonlocal outer_visible
+        if outer_visible is None:
+            outer_visible = list(_iter_outer_visible_sources(scope, resolver))
+        return outer_visible
+
+    def _get_outer_resolver(outer_scope: Scope) -> Resolver:
+        scope_id = id(outer_scope)
+        outer_resolver = outer_resolvers.get(scope_id)
+        if outer_resolver is None:
+            outer_resolver = outer_resolvers[scope_id] = Resolver(outer_scope, resolver.schema)
+        return outer_resolver
+
+    def _is_outer_source_column(root_name: str, field_name: str) -> bool:
+        for outer_scope, visible_names in _get_outer_visible():
+            if root_name not in visible_names:
+                continue
+            cols = _get_outer_resolver(outer_scope).get_source_columns(root_name)
+            return not cols or "*" in cols or field_name in cols
+        return False
+
     for column in itertools.chain(scope.columns, scope.stars):
         if isinstance(column, exp.Dot):
             continue
@@ -973,21 +1031,26 @@ def _convert_columns_to_dots(
 
         if not root_resolver and not is_star and column.db and column_table in scope_sources:
             root, field = column.parts[:2]
-            for candidate_resolver in itertools.chain((resolver,), resolver.outer_resolvers()):
-                if root.name not in candidate_resolver.scope.selected_sources:
-                    continue
-                if field.name in candidate_resolver.get_source_columns(root.name):
-                    root_resolver = candidate_resolver
-                break
+            if root.name in scope_sources:
+                if field.name in resolver.get_source_columns(root.name):
+                    root_resolver = resolver
+            elif scope.can_be_correlated:
+                for outer_scope, visible_names in _get_outer_visible():
+                    if root.name not in visible_names:
+                        continue
+                    candidate_resolver = _get_outer_resolver(outer_scope)
+                    if field.name in candidate_resolver.get_source_columns(root.name):
+                        root_resolver = candidate_resolver
+                    break
         if (
             column_table
             and (column_table not in scope_sources or (is_star and column.db) or root_resolver)
             and (
                 root_resolver
                 or is_star
-                or not scope.parent
-                or column_table not in scope.parent.sources
-                or not scope.is_correlated_subquery
+                or not scope.can_be_correlated
+                or column.parts[0].name in scope_sources
+                or not _is_outer_source_column(column.parts[0].name, column.parts[1].name)
             )
         ):
             root, *parts = column.parts
