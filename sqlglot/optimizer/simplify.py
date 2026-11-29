@@ -11,7 +11,7 @@ from functools import reduce, wraps
 
 import sqlglot
 from sqlglot import Dialect, exp
-from sqlglot.helper import first, merge_ranges, to_int, while_changing
+from sqlglot.helper import merge_ranges, to_int, while_changing
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.scope import find_all_in_scope, walk_in_scope
 from sqlglot.parser import Parser
@@ -1034,68 +1034,66 @@ class Simplifier:
             ll, lr = left.this, left.expression
             rl, rr = right.this, right.expression
 
-            largs = {ll, lr}
-            rargs = {rl, rr}
+            if (
+                not (ll and lr and rl and rr)
+                or ll != rl
+                or _is_constant(ll)
+                or _starts_with_subquery_predicate(ll)
+                or _starts_with_subquery_predicate(lr)
+                or _starts_with_subquery_predicate(rr)
+                or ll.find(*self.NONDETERMINISTIC)
+            ):
+                return None
 
-            matching = largs & rargs
-            columns = {
-                m for m in matching if not _is_constant(m) and not m.find(*self.NONDETERMINISTIC)
-            }
-
-            if matching and columns:
-                try:
-                    l = first(largs - columns)
-                    r = first(rargs - columns)
-                except StopIteration:
-                    return expression
-
-                if l.is_number and r.is_number:
-                    l = l.to_py()
-                    r = r.to_py()
-                elif l.is_string and r.is_string:
-                    if not all(c.is_type(*exp.DataType.TEXT_TYPES) for c in columns):
-                        return None
-                    l = l.name
-                    r = r.name
-                elif datetimes := _comparable_datetimes(l, r, self.dialect):
-                    l, r = datetimes
-                else:
+            l: t.Any
+            r: t.Any
+            if lr.is_number and rr.is_number:
+                l = lr.to_py()
+                r = rr.to_py()
+            elif lr.is_string and rr.is_string:
+                if not ll.is_type(*exp.DataType.TEXT_TYPES):
                     return None
+                l = lr.name
+                r = rr.name
+            elif datetimes := _comparable_datetimes(lr, rr, self.dialect):
+                l, r = datetimes
+            else:
+                return None
 
-                if same_direction and left.__class__ is not right.__class__ and l == r:
-                    preferred = (exp.LTE, exp.GTE) if or_ else (exp.LT, exp.GT)
-                    return left if isinstance(left, preferred) else right
+            if same_direction and left.__class__ is not right.__class__ and l == r:
+                preferred = (exp.LTE, exp.GTE) if or_ else (exp.LT, exp.GT)
+                return left if isinstance(left, preferred) else right
 
-                false = (
-                    exp.false()
-                    if left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
-                    else None
-                )
+            false = (
+                exp.false()
+                if left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
+                else None
+            )
 
-                for (a, av), (b, bv) in itertools.permutations(((left, l), (right, r))):
-                    if isinstance(a, self.LT_LTE) and isinstance(b, self.LT_LTE):
-                        return left if (av > bv if or_ else av <= bv) else right
-                    if isinstance(a, self.GT_GTE) and isinstance(b, self.GT_GTE):
-                        return left if (av < bv if or_ else av >= bv) else right
+            for (a, av), (b, bv) in itertools.permutations(((left, l), (right, r))):
+                if isinstance(a, self.LT_LTE) and isinstance(b, self.LT_LTE):
+                    return left if (av > bv if or_ else av <= bv) else right
+                if isinstance(a, self.GT_GTE) and isinstance(b, self.GT_GTE):
+                    return left if (av < bv if or_ else av >= bv) else right
 
-                    if not or_:
-                        if isinstance(a, exp.LT) and isinstance(b, self.GT_GTE):
-                            if av <= bv:
-                                return false
-                        elif isinstance(a, exp.GT) and isinstance(b, self.LT_LTE):
-                            if av >= bv:
-                                return false
-                        elif isinstance(a, exp.EQ):
-                            if isinstance(b, exp.LT):
-                                return false if av >= bv else a
-                            if isinstance(b, exp.LTE):
-                                return false if av > bv else a
-                            if isinstance(b, exp.GT):
-                                return false if av <= bv else a
-                            if isinstance(b, exp.GTE):
-                                return false if av < bv else a
-                            if isinstance(b, exp.NEQ):
-                                return false if av == bv else a
+                if not or_:
+                    if isinstance(a, exp.LT) and isinstance(b, self.GT_GTE):
+                        if av <= bv:
+                            return false
+                    elif isinstance(a, exp.GT) and isinstance(b, self.LT_LTE):
+                        if av >= bv:
+                            return false
+                    elif isinstance(a, exp.EQ):
+                        if isinstance(b, exp.LT):
+                            return false if av >= bv else a
+                        if isinstance(b, exp.LTE):
+                            return false if av > bv else a
+                        if isinstance(b, exp.GT):
+                            return false if av <= bv else a
+                        if isinstance(b, exp.GTE):
+                            return false if av < bv else a
+                        if isinstance(b, exp.NEQ):
+                            return false if av == bv else a
         return None
 
     @annotate_types_on_change
