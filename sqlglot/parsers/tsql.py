@@ -211,6 +211,42 @@ def _build_hashbytes(args: list) -> exp.Expr:
     return exp.func("HASHBYTES", *args)
 
 
+def _parse_int_datetime(arg: exp.Expr | None) -> tuple[exp.Expr | None, bool]:
+    if arg is None:
+        return None, False
+
+    node = arg.unnest()
+    sign = 1
+    while isinstance(node, exp.Neg) and node.this is not None:
+        sign = -sign
+        node = node.this.unnest()
+
+    if node.is_number:
+        # Numeric types are valid DATETIME values
+        if node.is_int:
+            try:
+                adds = DEFAULT_START_DATE + datetime.timedelta(days=sign * int(node.to_py()))
+            except OverflowError:
+                pass
+            else:
+                return exp.Literal.string(adds.strftime("%F")), False
+
+        return arg, True
+
+    return arg, False
+
+
+_BUILD_DATE_ADD = build_date_delta(exp.DateAdd, unit_mapping=DATE_DELTA_INTERVAL)
+
+
+def _build_date_add(args: list) -> exp.DateAdd:
+    if len(args) >= 3:
+        date_arg, is_unconverted_numeric = _parse_int_datetime(args[2])
+        if not is_unconverted_numeric and date_arg is not args[2]:
+            args = [*args[:2], exp.TimeStrToTime(this=date_arg), *args[3:]]
+    return _BUILD_DATE_ADD(args)
+
+
 def _build_date_delta(
     exp_class: type[E], unit_mapping: dict[str, str] | None = None, big_int: bool = False
 ) -> t.Callable[[list], E]:
@@ -219,24 +255,9 @@ def _build_date_delta(
         if unit and unit_mapping and (unit_name := unit_mapping.get(unit.name.lower(), unit.name)):
             unit = exp.var(unit_name)
 
-        start_date = seq_get(args, 1)
-        end_date = seq_get(args, 2)
-        if start_date and start_date.is_number:
-            # Numeric types are valid DATETIME values
-            if start_date.is_int:
-                try:
-                    adds = DEFAULT_START_DATE + datetime.timedelta(days=start_date.to_py())
-                except OverflowError:
-                    pass
-                else:
-                    start_date = exp.Literal.string(adds.strftime("%F"))
-                    return exp_class(
-                        this=exp.TimeStrToTime(this=end_date) if end_date else None,
-                        expression=exp.TimeStrToTime(this=start_date),
-                        unit=unit,
-                        big_int=big_int,
-                    )
-
+        start_date, start_unconverted = _parse_int_datetime(seq_get(args, 1))
+        end_date, end_unconverted = _parse_int_datetime(seq_get(args, 2))
+        if start_unconverted or end_unconverted:
             # We currently don't handle float or out-of-range integer values, i.e. they're not converted to equivalent DATETIMEs.
             # This is not a problem when generating T-SQL code, it is when transpiling to other dialects.
             return exp_class(this=end_date, expression=start_date, unit=unit, big_int=big_int)
@@ -398,7 +419,7 @@ class TSQLParser(parser.Parser):
         "COUNT_BIG": lambda args: exp.Count(
             this=seq_get(args, 0), expressions=args[1:], big_int=True
         ),
-        "DATEADD": build_date_delta(exp.DateAdd, unit_mapping=DATE_DELTA_INTERVAL),
+        "DATEADD": _build_date_add,
         "DATEDIFF": _build_date_delta(exp.DateDiff, unit_mapping=DATE_DELTA_INTERVAL),
         "DATEDIFF_BIG": _build_date_delta(
             exp.DateDiff, unit_mapping=DATE_DELTA_INTERVAL, big_int=True
