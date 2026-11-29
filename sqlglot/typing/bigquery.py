@@ -3,7 +3,12 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA, TIMESTAMP_EXPRESSIONS, annotate_int_as_double
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    TIMESTAMP_EXPRESSIONS,
+    annotate_int_as_double,
+    annotate_numeric_by_args,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -104,6 +109,10 @@ def _annotate_by_args_with_coerce(self: TypeAnnotator, expression: exp.Expr) -> 
     | FLOAT64    | FLOAT64    | FLOAT64    | FLOAT64     | FLOAT64 |
     +------------+------------+------------+-------------+---------+
     """
+    if expression.this.is_type(*exp.DataType.TEXT_TYPES) or expression.expression.is_type(
+        *exp.DataType.TEXT_TYPES
+    ):
+        return self._set_type(expression, exp.DType.UNKNOWN)
     self._set_type(expression, self._maybe_coerce(expression.this.type, expression.expression.type))
     return expression
 
@@ -279,12 +288,17 @@ EXPRESSION_METADATA = {
             exp.Reverse,
             exp.Right,
             exp.SafeFunc,
-            exp.SafeNegate,
-            exp.Sign,
             exp.Substring,
             exp.Translate,
             exp.Trim,
             exp.Upper,
+        }
+    },
+    **{
+        expr_type: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")}
+        for expr_type in {
+            exp.SafeNegate,
+            exp.Sign,
         }
     },
     **{

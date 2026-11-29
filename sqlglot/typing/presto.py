@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA
+from sqlglot.typing import EXPRESSION_METADATA, annotate_numeric_by_args
 
 EXPRESSION_METADATA = {
     **EXPRESSION_METADATA,
@@ -19,17 +19,19 @@ EXPRESSION_METADATA = {
         }
     },
     **{
-        expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this")}
+        expr_type: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")}
         for expr_type in {
             exp.Round,
             exp.Sign,
         }
     },
     exp.Div: {"annotator": lambda self, e: self._annotate_div(e, coerce_integer_operands=True)},
-    exp.Mod: {"annotator": lambda self, e: self._annotate_by_args(e, "this", "expression")},
+    exp.Mod: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this", "expression")},
     exp.Rand: {
         "annotator": lambda self, e: (
-            self._annotate_by_args(e, "this") if e.this else self._set_type(e, exp.DType.DOUBLE)
+            annotate_numeric_by_args(self, e, "this")
+            if e.this
+            else self._set_type(e, exp.DType.DOUBLE)
         )
     },
     exp.MD5Digest: {"returns": exp.DType.VARBINARY},

@@ -4,7 +4,7 @@ import typing as t
 from decimal import Decimal
 
 from sqlglot import exp
-from sqlglot.helper import subclasses
+from sqlglot.helper import ensure_list, subclasses
 from builtins import type as Type
 
 if t.TYPE_CHECKING:
@@ -47,20 +47,37 @@ def annotate_negated_literal(self: TypeAnnotator, expression: exp.Neg) -> exp.Ex
 
 def annotate_by_numeric_arg(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
     """
-    Annotates math functions (e.g. FLOOR) that preserve numeric and unknown types, and return INT
+    Annotates math functions (e.g. FLOOR) that preserve numeric and unknown types, return UNKNOWN
+    for text inputs (whose numeric coercion is dialect- and value-dependent), and return INT
     otherwise.
 
     Assumes `this` is set, which holds for valid ASTs because it's a required argument.
     """
     this: exp.Expr = expression.this
 
-    self._set_type(
-        expression,
-        this.type
-        if this.is_type(exp.DType.UNKNOWN, *exp.DataType.NUMERIC_TYPES)
-        else exp.DType.INT,
-    )
+    if this.is_type(*exp.DataType.TEXT_TYPES):
+        dtype: exp.DataType | exp.DType | None = exp.DType.UNKNOWN
+    elif this.is_type(exp.DType.UNKNOWN, *exp.DataType.NUMERIC_TYPES):
+        dtype = this.type
+    else:
+        dtype = exp.DType.INT
+
+    self._set_type(expression, dtype)
     return expression
+
+
+def annotate_numeric_by_args(
+    self: TypeAnnotator,
+    expression: exp.Expr,
+    *args: str,
+    promote: bool = False,
+    array: bool = False,
+) -> exp.Expr:
+    for arg in args:
+        for expr in ensure_list(expression.args.get(arg)):
+            if expr.is_type(*exp.DataType.TEXT_TYPES):
+                return self._set_type(expression, exp.DType.UNKNOWN)
+    return self._annotate_by_args(expression, *args, promote=promote, array=array)
 
 
 def annotate_int_as_double(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
@@ -357,7 +374,6 @@ EXPRESSION_METADATA: ExprMetadataType = {
     **{
         expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this")}
         for expr_type in {
-            exp.Abs,
             exp.AnyValue,
             exp.ArrayConcatAgg,
             exp.ArrayReverse,
@@ -373,6 +389,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.Window,
         }
     },
+    exp.Abs: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")},
     **{
         expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this", "expressions")}
         for expr_type in {
@@ -472,7 +489,9 @@ EXPRESSION_METADATA: ExprMetadataType = {
     exp.PropertyEQ: {"annotator": lambda self, e: self._annotate_by_args(e, "expression")},
     exp.Struct: {"annotator": lambda self, e: self._annotate_struct(e)},
     exp.Sum: {
-        "annotator": lambda self, e: self._annotate_by_args(e, "this", "expressions", promote=True)
+        "annotator": lambda self, e: annotate_numeric_by_args(
+            self, e, "this", "expressions", promote=True
+        )
     },
     exp.Timestamp: {
         "annotator": lambda self, e: self._set_type(

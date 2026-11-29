@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlglot import exp
+from sqlglot.typing import annotate_numeric_by_args
 from sqlglot.typing.spark2 import EXPRESSION_METADATA
 
 
@@ -38,13 +39,18 @@ EXPRESSION_METADATA = {
         }
     },
     **{
+        exp_type: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")}
+        for exp_type in {
+            exp.BitwiseAndAgg,
+            exp.BitwiseOrAgg,
+            exp.BitwiseXorAgg,
+        }
+    },
+    **{
         exp_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this")}
         for exp_type in {
             exp.ArrayCompact,
             exp.ArrayInsert,
-            exp.BitwiseAndAgg,
-            exp.BitwiseOrAgg,
-            exp.BitwiseXorAgg,
             exp.Left,
             exp.Overlay,
         }

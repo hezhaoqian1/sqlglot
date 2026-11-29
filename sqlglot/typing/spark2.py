@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp
 from sqlglot.helper import ensure_list
+from sqlglot.typing import annotate_numeric_by_args
 from sqlglot.typing.hive import EXPRESSION_METADATA as HIVE_EXPRESSION_METADATA
 
 if t.TYPE_CHECKING:
@@ -75,8 +76,8 @@ EXPRESSION_METADATA: ExprMetadataType = {
     },
     exp.AddMonths: {"returns": exp.DType.DATE},
     exp.ApproxQuantile: {
-        "annotator": lambda self, e: self._annotate_by_args(
-            e, "this", array=e.args["quantile"].is_type(exp.DType.ARRAY)
+        "annotator": lambda self, e: annotate_numeric_by_args(
+            self, e, "this", array=e.args["quantile"].is_type(exp.DType.ARRAY)
         )
     },
     exp.AtTimeZone: {"returns": exp.DType.TIMESTAMP},

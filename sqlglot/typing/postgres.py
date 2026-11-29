@@ -6,6 +6,7 @@ from sqlglot import exp
 from sqlglot.typing import (
     EXPRESSION_METADATA,
     annotate_int_as_double,
+    annotate_numeric_by_args,
     annotate_signed_integer_literal,
 )
 
@@ -102,7 +103,7 @@ EXPRESSION_METADATA = {
         }
     },
     **{
-        expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this")}
+        expr_type: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")}
         for expr_type in {
             exp.BitwiseAndAgg,
             exp.BitwiseOrAgg,

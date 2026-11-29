@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA
+from sqlglot.typing import EXPRESSION_METADATA, annotate_numeric_by_args
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -82,19 +82,21 @@ EXPRESSION_METADATA = {
             exp.ArrayExcept,
             exp.First,
             exp.Last,
-            exp.Negative,
             exp.Reverse,
         }
     },
+    exp.Negative: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")},
     exp.ArrayIntersect: {"annotator": lambda self, e: self._annotate_by_args(e, "expressions")},
-    exp.ApproxQuantile: {"annotator": lambda self, e: self._annotate_by_args(e, "quantile")},
+    exp.ApproxQuantile: {
+        "annotator": lambda self, e: annotate_numeric_by_args(self, e, "quantile")
+    },
     exp.Coalesce: {
         "annotator": lambda self, e: self._annotate_by_args(e, "this", "expressions", promote=True)
     },
     exp.Grouping: {"returns": exp.DType.BIGINT},
     exp.If: {"annotator": lambda self, e: self._annotate_by_args(e, "true", "false", promote=True)},
     exp.PercentileDisc: {"returns": exp.DType.DOUBLE},
-    exp.Quantile: {"annotator": lambda self, e: self._annotate_by_args(e, "quantile")},
+    exp.Quantile: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "quantile")},
     exp.RegexpSplit: {"returns": exp.DataType.from_str("ARRAY<STRING>")},
     exp.StrToMap: {"returns": exp.DataType.from_str("MAP<STRING, STRING>")},
     exp.WithinGroup: {"annotator": lambda self, e: self._annotate_by_args(e, "this")},

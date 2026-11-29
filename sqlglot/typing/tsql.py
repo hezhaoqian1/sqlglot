@@ -3,7 +3,11 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.typing import EXPRESSION_METADATA, annotate_by_numeric_arg
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    annotate_by_numeric_arg,
+    annotate_numeric_by_args,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -45,7 +49,7 @@ EXPRESSION_METADATA = {
         }
     },
     **{
-        expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this")}
+        expr_type: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")}
         for expr_type in {
             exp.Degrees,
             exp.Radians,

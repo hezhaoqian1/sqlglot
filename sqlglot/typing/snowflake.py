@@ -4,7 +4,11 @@ import typing as t
 
 from sqlglot import exp
 from sqlglot.helper import seq_get
-from sqlglot.typing import EXPRESSION_METADATA, annotate_by_numeric_arg
+from sqlglot.typing import (
+    EXPRESSION_METADATA,
+    annotate_by_numeric_arg,
+    annotate_numeric_by_args,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot.optimizer.annotate_types import TypeAnnotator
@@ -275,13 +279,13 @@ EXPRESSION_METADATA = {
             exp.Mode,
             exp.Pad,
             exp.Right,
-            exp.Round,
             exp.Stuff,
             exp.Substring,
             exp.TimeSlice,
             exp.TimestampTrunc,
         }
     },
+    exp.Round: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")},
     **{
         expr_type: {"returns": exp.DType.ARRAY}
         for expr_type in (
