@@ -32,7 +32,7 @@ from sqlglot.dialects.dialect import (
 )
 from sqlglot.errors import ErrorLevel
 from sqlglot.generator import unsupported_args
-from sqlglot.helper import seq_get
+from sqlglot.helper import flatten, seq_get
 from sqlglot.typing import TIMESTAMP_EXPRESSIONS
 
 if t.TYPE_CHECKING:
@@ -40,9 +40,16 @@ if t.TYPE_CHECKING:
 
 logger = logging.getLogger("sqlglot")
 
-JSON_EXTRACT_TYPE = t.Union[exp.JSONExtract, exp.JSONExtractScalar, exp.JSONExtractArray]
+JSON_EXTRACT_TYPE = t.Union[
+    exp.JSONExtract, exp.JSONExtractScalar, exp.JSONExtractArray, exp.JSONValueArray
+]
 
-DQUOTES_ESCAPING_JSON_FUNCTIONS = ("JSON_QUERY", "JSON_VALUE", "JSON_QUERY_ARRAY")
+DQUOTES_ESCAPING_JSON_FUNCTIONS = (
+    "JSON_QUERY",
+    "JSON_VALUE",
+    "JSON_QUERY_ARRAY",
+    "JSON_VALUE_ARRAY",
+)
 
 # BigQuery's DATE_ADD, DATE_SUB, TIMESTAMP_TRUNC, TIMESTAMP_ADD and TIMESTAMP_SUB return their first
 # argument's type, as parentheses do
@@ -401,19 +408,21 @@ def _levenshtein_sql(self: BigQueryGenerator, expression: exp.Levenshtein) -> st
 
 
 def _json_extract_sql(self: BigQueryGenerator, expression: JSON_EXTRACT_TYPE) -> str:
-    upper = self.function_name(expression).upper()
-
+    upper = (
+        "JSON_VALUE_ARRAY"
+        if isinstance(expression, exp.JSONValueArray)
+        else self.function_name(expression).upper()
+    )
+    prev = self._quote_json_path_key_using_brackets
     dquote_escaping = upper in DQUOTES_ESCAPING_JSON_FUNCTIONS
-
-    if dquote_escaping:
-        self._quote_json_path_key_using_brackets = False
-
-    sql = rename_func(upper)(self, expression)
-
-    if dquote_escaping:
+    try:
         self._quote_json_path_key_using_brackets = True
-
-    return sql
+        this_sql = self.sql(expression, "this") if expression.this is not None else None
+        rest = [v for k, v in expression.args.items() if k != "this"]
+        self._quote_json_path_key_using_brackets = not dquote_escaping
+        return self.func(upper, this_sql, *flatten(rest))
+    finally:
+        self._quote_json_path_key_using_brackets = prev
 
 
 class BigQueryGenerator(generator.Generator):
@@ -553,7 +562,7 @@ class BigQueryGenerator(generator.Generator):
             e.args.get("options"),
         ),
         exp.JSONKeysAtDepth: rename_func("JSON_KEYS"),
-        exp.JSONValueArray: rename_func("JSON_VALUE_ARRAY"),
+        exp.JSONValueArray: _json_extract_sql,
         exp.Levenshtein: _levenshtein_sql,
         exp.Max: max_or_greatest,
         exp.MD5: lambda self, e: self.func("TO_HEX", self.func("MD5", e.this)),
