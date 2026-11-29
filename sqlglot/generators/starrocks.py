@@ -31,16 +31,36 @@ def _eliminate_between_in_delete(expression: exp.Expr) -> exp.Expr:
         DELETE FROM t WHERE x >= 1 AND x <= 10
     """
     if where := expression.args.get("where"):
-        for between in where.find_all(exp.Between):
+        for between in reversed(list(where.find_all(exp.Between))):
             if between.this is None:
                 continue
-            between.replace(
-                exp.and_(
-                    exp.GTE(this=between.this.copy(), expression=between.args.get("low")),
-                    exp.LTE(this=between.this.copy(), expression=between.args.get("high")),
+            low = between.args.get("low")
+            high = between.args.get("high")
+            symmetric = between.args.get("symmetric")
+            replacement: exp.Expr = exp.and_(
+                exp.GTE(this=between.this.copy(), expression=low),
+                exp.LTE(this=between.this.copy(), expression=high),
+                copy=False,
+            )
+            if symmetric:
+                replacement = exp.or_(
+                    replacement,
+                    exp.and_(
+                        exp.GTE(this=between.this.copy(), expression=high.copy() if high else None),
+                        exp.LTE(this=between.this.copy(), expression=low.copy() if low else None),
+                        copy=False,
+                    ),
                     copy=False,
                 )
+            parent = between.parent
+            safe_parents: tuple[type[exp.Expr], ...] = (
+                (exp.Paren, exp.Or) if symmetric else (exp.Paren, exp.And, exp.Or)
             )
+            if isinstance(parent, (exp.Unary, exp.Predicate, exp.Binary)) and not isinstance(
+                parent, safe_parents
+            ):
+                replacement = exp.paren(replacement, copy=False)
+            between.replace(replacement)
     return expression
 
 
