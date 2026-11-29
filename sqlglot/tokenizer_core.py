@@ -1637,7 +1637,27 @@ class TokenizerCore:
 
                 if token_type is not None:
                     if size > 1:
-                        self._advance(size - 1)
+                        if collapsed:
+                            end_pos = self._current + size - 1
+                            lf_idx = sql.rfind("\n", start, end_pos - 1)
+                            cr_idx = sql.rfind("\r", start, end_pos - 1)
+                            last_break = lf_idx if lf_idx > cr_idx else cr_idx
+                            if last_break != -1:
+                                newlines = sql.count("\n", start, end_pos - 1)
+                                if cr_idx != -1:
+                                    newlines += sql.count("\r", start, end_pos - 1) - sql.count(
+                                        "\r\n", start, end_pos - 1
+                                    )
+                                self._line += newlines
+                                self._col = end_pos - 1 - last_break
+                                self._current = end_pos
+                                self._end = end_pos >= sql_size
+                                self._char = sql[end_pos - 1]
+                                self._peek = "" if self._end else sql[end_pos]
+                            else:
+                                self._advance(size - 1)
+                        else:
+                            self._advance(size - 1)
                     if token_type in (TokenType.STAGE_PATH, TokenType.URI_START):
                         self._scan_unquoted_path(token_type)
                     else:
