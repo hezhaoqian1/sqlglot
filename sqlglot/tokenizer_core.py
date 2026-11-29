@@ -1798,7 +1798,11 @@ class TokenizerCore:
             and self.tokens
             and self.tokens[-1].token_type in self.tokens_preceding_hint
         ):
+            if len(self._comments) > 1:
+                self.tokens[-1].comments.extend(self._comments[:-1])
+                self._comments = [self._comments[-1]]
             self._add(TokenType.HINT)
+            return True
 
         # Leading comment is attached to the succeeding token, whilst trailing comment to the preceding.
         # Multiple consecutive comments are preserved by appending them to the current comments list.

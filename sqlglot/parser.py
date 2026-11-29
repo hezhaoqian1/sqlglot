@@ -4871,7 +4871,12 @@ class Parser:
 
     def _parse_hint(self) -> exp.Hint | None:
         if self._match(TokenType.HINT) and self._prev_comments:
-            return exp.maybe_parse(self._prev_comments[0], into=exp.Hint, dialect=self.dialect)
+            hint_comment, *trailing_comments = self._prev_comments
+            self._prev_comments = []
+            hint = exp.maybe_parse(hint_comment, into=exp.Hint, dialect=self.dialect)
+            if hint and trailing_comments:
+                hint.add_comments(trailing_comments)
+            return hint
 
         return None
 
