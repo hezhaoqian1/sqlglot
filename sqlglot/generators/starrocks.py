@@ -32,10 +32,12 @@ def _eliminate_between_in_delete(expression: exp.Expr) -> exp.Expr:
     """
     if where := expression.args.get("where"):
         for between in where.find_all(exp.Between):
+            if between.this is None:
+                continue
             between.replace(
                 exp.and_(
-                    exp.GTE(this=between.this.copy(), expression=between.args["low"]),
-                    exp.LTE(this=between.this.copy(), expression=between.args["high"]),
+                    exp.GTE(this=between.this.copy(), expression=between.args.get("low")),
+                    exp.LTE(this=between.this.copy(), expression=between.args.get("high")),
                     copy=False,
                 )
             )

@@ -97,7 +97,7 @@ class StarRocksParser(MySQLParser):
 
     def _parse_pivot(self) -> exp.Pivot | None:
         pivot = super()._parse_pivot()
-        if pivot is None or pivot.unpivot:
+        if pivot is None or pivot.unpivot or not pivot.fields or not pivot.fields[0]:
             return pivot
 
         names = [agg.alias for agg in pivot.expressions] if len(pivot.expressions) > 1 else [""]

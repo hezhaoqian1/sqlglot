@@ -599,7 +599,11 @@ class DorisGenerator(MySQLGenerator):
         self, expression: exp.UniqueKeyProperty, prefix: str = "UNIQUE KEY"
     ) -> str:
         create_stmt = expression.find_ancestor(exp.Create)
-        if create_stmt and create_stmt.args["properties"].find(exp.MaterializedProperty):
+        if (
+            create_stmt
+            and (props := create_stmt.args.get("properties"))
+            and props.find(exp.MaterializedProperty)
+        ):
             return super().uniquekeyproperty_sql(expression, prefix="KEY")
 
         return super().uniquekeyproperty_sql(expression)

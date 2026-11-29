@@ -48,8 +48,18 @@ def _str_to_date(args: list) -> exp.StrToDate | exp.StrToTime:
 def _build_timestampadd(args: list) -> exp.TimestampAdd:
     expression = build_date_delta(exp.TimestampAdd)(args)
     unit = expression.unit
-    expression.set("unit", exp.var((unit.name if unit else "DAY").upper().removeprefix("SQL_TSI_")))
+    unit_name = (unit.name if unit else "DAY").upper().removeprefix("SQL_TSI_")
+    if unit_name:
+        expression.set("unit", exp.var(unit_name))
     return expression
+
+
+def _build_ts_or_ds_to_date(klass: type[exp.Expr]) -> t.Callable[[list], exp.Expr]:
+    def _builder(args: list) -> exp.Expr:
+        arg = seq_get(args, 0)
+        return klass(this=exp.TsOrDsToDate(this=arg) if arg else None)
+
+    return _builder
 
 
 def _show_parser(*args: t.Any, **kwargs: t.Any) -> t.Callable[[MySQLParser], exp.Show]:
@@ -130,14 +140,14 @@ class MySQLParser(parser.Parser):
         ),
         "DATE_ADD": build_date_delta_with_interval(exp.DateAdd),
         "DATE_FORMAT": lambda args: exp.TimeToStr(
-            this=exp.TsOrDsToTimestamp(this=seq_get(args, 0)),
+            this=exp.TsOrDsToTimestamp(this=arg) if (arg := seq_get(args, 0)) else None,
             format=Dialect["mysql"].format_time(seq_get(args, 1)),
         ),
         "DATE_SUB": build_date_delta_with_interval(exp.DateSub),
-        "DAY": lambda args: exp.Day(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
-        "DAYOFMONTH": lambda args: exp.DayOfMonth(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
-        "DAYOFWEEK": lambda args: exp.DayOfWeek(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
-        "DAYOFYEAR": lambda args: exp.DayOfYear(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
+        "DAY": _build_ts_or_ds_to_date(exp.Day),
+        "DAYOFMONTH": _build_ts_or_ds_to_date(exp.DayOfMonth),
+        "DAYOFWEEK": _build_ts_or_ds_to_date(exp.DayOfWeek),
+        "DAYOFYEAR": _build_ts_or_ds_to_date(exp.DayOfYear),
         "FORMAT": exp.NumberToStr.from_arg_list,
         "FROM_UNIXTIME": build_formatted_time(exp.UnixToTime),
         "ISNULL": isnull_to_is_null,
@@ -146,9 +156,9 @@ class MySQLParser(parser.Parser):
         ),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), binary=True),
         "MAKETIME": exp.TimeFromParts.from_arg_list,
-        "MONTH": lambda args: exp.Month(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
+        "MONTH": _build_ts_or_ds_to_date(exp.Month),
         "MONTHNAME": lambda args: exp.TimeToStr(
-            this=exp.TsOrDsToDate(this=seq_get(args, 0)),
+            this=exp.TsOrDsToDate(this=arg) if (arg := seq_get(args, 0)) else None,
             format=exp.Literal.string("%B"),
         ),
         "RIGHT": lambda args: exp.Right(
@@ -161,21 +171,26 @@ class MySQLParser(parser.Parser):
         "STR_TO_DATE": _str_to_date,
         "TIMESTAMPADD": _build_timestampadd,
         "TIMESTAMPDIFF": build_date_delta(exp.TimestampDiff),
-        "TO_DAYS": lambda args: exp.paren(
-            exp.DateDiff(
-                this=exp.TsOrDsToDate(this=seq_get(args, 0)),
-                expression=exp.TsOrDsToDate(this=exp.Literal.string("0000-01-01")),
-                unit=exp.var("DAY"),
+        "TO_DAYS": lambda args: (
+            exp.paren(
+                exp.DateDiff(
+                    this=exp.TsOrDsToDate(this=args[0]),
+                    expression=exp.TsOrDsToDate(this=exp.Literal.string("0000-01-01")),
+                    unit=exp.var("DAY"),
+                )
+                + 1
             )
-            + 1
+            if args
+            else exp.ToDays()
         ),
         "VARIANCE": exp.VariancePop.from_arg_list,
         "VERSION": exp.CurrentVersion.from_arg_list,
         "WEEK": lambda args: exp.Week(
-            this=exp.TsOrDsToDate(this=seq_get(args, 0)), mode=seq_get(args, 1)
+            this=exp.TsOrDsToDate(this=arg) if (arg := seq_get(args, 0)) else None,
+            mode=seq_get(args, 1),
         ),
-        "WEEKOFYEAR": lambda args: exp.WeekOfYear(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
-        "YEAR": lambda args: exp.Year(this=exp.TsOrDsToDate(this=seq_get(args, 0))),
+        "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),
+        "YEAR": _build_ts_or_ds_to_date(exp.Year),
     }
 
     FUNCTION_PARSERS = {

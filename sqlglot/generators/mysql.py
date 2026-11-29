@@ -623,12 +623,14 @@ class MySQLGenerator(generator.Generator):
                 continue
 
             if isinstance(value, exp.Kwarg):
-                unit_name = _MAKE_INTERVAL_UNIT_ALIASES.get(
-                    value.this.name.lower(), value.this.name.lower()
-                )
+                raw_unit = value.this.name.lower() if value.this else ""
+                unit_name = _MAKE_INTERVAL_UNIT_ALIASES.get(raw_unit, raw_unit)
                 value = value.expression
             else:
                 unit_name = arg_key
+
+            if value is None or not unit_name:
+                continue
 
             intervals.append(exp.Interval(this=value.copy(), unit=exp.var(unit_name.upper())))
 
@@ -656,7 +658,8 @@ class MySQLGenerator(generator.Generator):
 
     def computedcolumnconstraint_sql(self, expression: exp.ComputedColumnConstraint) -> str:
         persisted = "STORED" if expression.args.get("persisted") else "VIRTUAL"
-        return f"GENERATED ALWAYS AS ({self.sql(expression.this.unnest())}) {persisted}"
+        this = expression.this.unnest() if expression.this else None
+        return f"GENERATED ALWAYS AS ({self.sql(this)}) {persisted}"
 
     def array_sql(self, expression: exp.Array) -> str:
         self.unsupported("Arrays are not supported by MySQL")
@@ -714,13 +717,14 @@ class MySQLGenerator(generator.Generator):
         return f"{self.sql(expression, 'this')} MEMBER OF({self.sql(expression, 'expression')})"
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
-        if expression.to.this in self.TIMESTAMP_FUNC_TYPES:
-            return self.func("TIMESTAMP", expression.this)
-
-        to = self.CAST_MAPPING.get(expression.to.this)
-
+        to = expression.args.get("to")
         if to:
-            expression.to.set("this", to)
+            if to.this in self.TIMESTAMP_FUNC_TYPES:
+                return self.func("TIMESTAMP", expression.this)
+
+            mapped = self.CAST_MAPPING.get(to.this)
+            if mapped:
+                to.set("this", mapped)
         return super().cast_sql(expression)
 
     def show_sql(self, expression: exp.Show) -> str:
