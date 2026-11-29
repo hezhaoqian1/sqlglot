@@ -19,6 +19,33 @@ if t.TYPE_CHECKING:
 
     FromOrJoin = t.Union[exp.From, exp.Join]
 
+ORDER_SENSITIVE_AGG_FUNCS = (
+    exp.AIAgg,
+    exp.AISummarizeAgg,
+    exp.AnonymousAggFunc,
+    exp.AnyValue,
+    exp.ArgMax,
+    exp.ArgMin,
+    exp.ArrayAgg,
+    exp.ArrayConcatAgg,
+    exp.ArrayUnionAgg,
+    exp.ArrayUniqueAgg,
+    exp.CombinedAggFunc,
+    exp.CombinedParameterizedAgg,
+    exp.First,
+    exp.FirstValue,
+    exp.GroupConcat,
+    exp.JSONArrayAgg,
+    exp.JSONBObjectAgg,
+    exp.JSONObjectAgg,
+    exp.Last,
+    exp.LastValue,
+    exp.Mode,
+    exp.NthValue,
+    exp.ObjectAgg,
+    exp.ParameterizedAgg,
+)
+
 
 class CopyBudget:
     """
@@ -661,13 +688,14 @@ def _mergeable(
         if find_in_scope(inner_order, exp.AggFunc, *exp.SET_RETURNING_FUNCTIONS):
             return True
 
-        # Outer DISTINCT ON without its own ORDER BY depends on the inner ORDER BY to pick rows.
+        # Outer DISTINCT ON depends on inner ORDER BY to pick rows (even with outer ORDER BY ties).
         outer_distinct = outer_args.get("distinct")
-        if (
-            isinstance(outer_distinct, exp.Distinct)
-            and outer_distinct.args.get("on")
-            and not outer_args.get("order")
-        ):
+        if isinstance(outer_distinct, exp.Distinct) and outer_distinct.args.get("on"):
+            return True
+
+        # Outer window functions, order-sensitive aggregates, and Anonymous functions (which may be
+        # dialect-specific aggregates) can depend on the row order produced by the inner ORDER BY.
+        if find_in_scope(outer, exp.Window, exp.Anonymous, *ORDER_SENSITIVE_AGG_FUNCS):
             return True
 
         if not _should_merge_order(outer_scope):
@@ -1086,10 +1114,13 @@ def _merge_where(outer_scope: Scope, inner_scope: Scope, from_or_join: FromOrJoi
 
 def _should_merge_order(outer_scope: Scope) -> bool:
     outer = outer_scope.expression
+    windows = outer.args.get("windows")
+    qualify = outer.args.get("qualify")
     return not (
         any(outer.args.get(arg) for arg in ("group", "distinct", "having", "order"))
         or len(outer_scope.selected_sources) != 1
-        or any(find_in_scope(expression, exp.AggFunc) for expression in outer.expressions)
+        or any(projection_has_aggregate(expression, windows) for expression in outer.expressions)
+        or (qualify is not None and projection_has_aggregate(qualify, windows))
     )
 
 
