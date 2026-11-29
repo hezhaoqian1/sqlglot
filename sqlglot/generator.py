@@ -2907,16 +2907,6 @@ class Generator:
         if self.UPDATE_STATEMENT_SUPPORTS_FROM or not (from_expr := expression.args.get("from_")):
             return ("", self.sql(expression, "from_"))
 
-        # Qualify unqualified columns in SET clause with the target table
-        # MySQL requires qualified column names in multi-table UPDATE to avoid ambiguity
-        target_table = expression.this
-        if isinstance(target_table, exp.Table):
-            target_name = exp.to_identifier(target_table.alias_or_name)
-            for eq in expression.expressions:
-                col = eq.this
-                if isinstance(col, exp.Column) and not col.table:
-                    col.set("table", target_name)
-
         table = from_expr.this.copy()
         nested_joins = list(table.args.get("joins") or [])
         if nested_joins:
@@ -2964,7 +2954,38 @@ class Generator:
                 alternative = ""
         this = self.sql(expression, "this")
         join_sql, from_sql = self._update_from_joins_sql(expression)
-        set_sql = self.expressions(expression, flat=True)
+        saved_tables: list[tuple[exp.Column, bool, exp.Expr | None]] = []
+        if (
+            not self.UPDATE_STATEMENT_SUPPORTS_FROM
+            and expression.args.get("from_")
+            and isinstance(target_table := expression.this, exp.Table)
+            and target_table.alias_or_name
+        ):
+            # Qualify unqualified columns in SET clause with the target table
+            # MySQL requires qualified column names in multi-table UPDATE to avoid ambiguity
+            target_alias = target_table.args.get("alias")
+            target_ident = (
+                target_alias.this
+                if isinstance(target_alias, exp.TableAlias) and target_alias.this
+                else target_table.this
+            )
+            quoted = (
+                True if isinstance(target_ident, exp.Identifier) and target_ident.quoted else None
+            )
+            target_name = exp.to_identifier(target_table.alias_or_name, quoted=quoted)
+            for eq in expression.expressions:
+                col = eq.this
+                if isinstance(col, exp.Column) and not col.table:
+                    saved_tables.append((col, "table" in col.args, col.args.get("table")))
+                    col.set("table", target_name.copy())
+        try:
+            set_sql = self.expressions(expression, flat=True)
+        finally:
+            for col, had_table, prev_table in reversed(saved_tables):
+                if had_table:
+                    col.set("table", prev_table)
+                else:
+                    col.args.pop("table", None)
         where_sql = self.sql(expression, "where")
         returning = self.sql(expression, "returning")
         order = self.sql(expression, "order")
