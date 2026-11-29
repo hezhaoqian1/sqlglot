@@ -10,10 +10,17 @@ from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.helpers import (
     is_comma_join,
     is_implicit_group_by_all,
+    is_lambda_param,
     projection_has_aggregate,
     unqualified_tvf_columns,
 )
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope, traverse_scope
+from sqlglot.optimizer.scope import (
+    Scope,
+    find_all_in_scope,
+    find_in_scope,
+    traverse_scope,
+    walk_in_scope,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -811,7 +818,7 @@ def _mergeable(
 
         return False
 
-    def _unqualified_tvf_blocks_merge(projections: dict[str, exp.Expr]) -> bool:
+    def _unqualified_ref_blocks_merge(projections: dict[str, exp.Expr]) -> bool:
         has_star = any(s.is_star for s in inner_select.selects)
         inner_names = (
             set(projections) | set(inner_scope.outer_columns) | set(source.alias_column_names)
@@ -823,6 +830,32 @@ def _mergeable(
                 continue
             if any(has_star or col.name in inner_names for col in unqualified_tvf_columns(cur)):
                 return True
+            if cur is not outer_scope:
+                col_index = cur.column_index
+                if any(
+                    not col.table and id(col) in col_index and (has_star or col.name in inner_names)
+                    for col in cur.columns
+                ):
+                    return True
+                if isinstance(cur.expression, exp.Select):
+                    for clause in (
+                        cur.expression.args.get("having"),
+                        cur.expression.args.get("qualify"),
+                    ):
+                        if not clause:
+                            continue
+                        for node in walk_in_scope(clause):
+                            if (
+                                isinstance(node, exp.Column)
+                                and not node.table
+                                and not (
+                                    isinstance(node.parent, exp.Alias)
+                                    and node.parent.arg_key == "rename"
+                                )
+                                and not is_lambda_param(node, clause)
+                                and (has_star or node.name in inner_names)
+                            ):
+                                return True
             for child in chain(
                 cur.cte_scopes,
                 cur.derived_table_scopes,
@@ -848,7 +881,7 @@ def _mergeable(
         and not _order_blocks_merge(
             projections, window_aliases, number_literal_aliases, volatile_aliases
         )
-        and not _unqualified_tvf_blocks_merge(projections)
+        and not _unqualified_ref_blocks_merge(projections)
         and not (inner_scope.is_cte and _is_recursive())
     )
 
