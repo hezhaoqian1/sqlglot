@@ -4,7 +4,12 @@ import typing as t
 
 from sqlglot import exp
 from sqlglot.helper import name_sequence, seq_get
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
+from sqlglot.optimizer.scope import (
+    Scope,
+    _walk_subquery_wrappers,
+    find_all_in_scope,
+    traverse_scope,
+)
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -287,9 +292,13 @@ def canonicalize_internal_names(expression: E) -> E:
         scope_outputs[id(scope_expr)] = output_map
 
         # Unqualified alias references (ORDER BY a, HAVING a > 5, ...)
-        for col in find_all_in_scope(scope_expr, exp.Column):
-            if not col.table and col.name in output_map:
-                _canon(col.this, output_map[col.name])
+        for expr_node in scope.walk():
+            if (
+                isinstance(expr_node, exp.Column)
+                and not expr_node.table
+                and expr_node.name in output_map
+            ):
+                _canon(expr_node.this, output_map[expr_node.name])
 
         # UBN matches branches by original alias. When both branches are internal
         # and aliased to distinct _cN, matching originals land on different slots
@@ -326,6 +335,13 @@ def canonicalize_internal_names(expression: E) -> E:
                     for col in find_all_in_scope(node, exp.Column):
                         if not col.table and col.name in rename:
                             _canon(col.this, rename[col.name])
+                    for wrapped in _walk_subquery_wrappers(node, stop=scope_expr):
+                        if (
+                            isinstance(wrapped, exp.Column)
+                            and not wrapped.table
+                            and wrapped.name in rename
+                        ):
+                            _canon(wrapped.this, rename[wrapped.name])
 
                 scope_outputs[id(right_scope.expression)] = {
                     k: rename.get(v, v) for k, v in right_out.items()

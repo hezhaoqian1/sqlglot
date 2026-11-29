@@ -46,6 +46,30 @@ class ScopeType(Enum):
     UDTF = auto()
 
 
+_SUBQUERY_OUTER_ARGS = frozenset(("this", "alias", "joins", "laterals", "pivots", "with_"))
+
+
+def _walk_subquery_wrappers(
+    expression: exp.Expr,
+    stop: exp.Expr | None = None,
+    prune: t.Callable[[exp.Expr], bool] | None = None,
+) -> Iterator[exp.Expr]:
+    if not isinstance(expression, exp.Query) or isinstance(expression, exp.Subquery):
+        return
+    wrapper = expression.parent
+    while isinstance(wrapper, exp.Subquery) and wrapper is not stop:
+        for key, vs in wrapper.args.items():
+            if key in _SUBQUERY_OUTER_ARGS:
+                continue
+            if isinstance(vs, list):
+                for v in vs:
+                    if isinstance(v, exp.Expr):
+                        yield from walk_in_scope(v, prune=prune)
+            elif isinstance(vs, exp.Expr):
+                yield from walk_in_scope(vs, prune=prune)
+        wrapper = wrapper.parent
+
+
 @mypyc_attr(native_class=True)
 class Scope:
     """
@@ -270,7 +294,12 @@ class Scope:
             self._collect()
 
     def walk(self, prune: t.Callable[[exp.Expr], bool] | None = None) -> Iterator[exp.Expr]:
-        return walk_in_scope(self.expression, prune=prune)
+        yield from walk_in_scope(self.expression, prune=prune)
+        yield from _walk_subquery_wrappers(
+            self.expression,
+            stop=self.parent.expression if self.parent else None,
+            prune=prune,
+        )
 
     def find(self, *expression_types: Type[E]) -> E | None:
         return find_in_scope(self.expression, *expression_types)
@@ -437,7 +466,14 @@ class Scope:
                         isinstance(ancestor, (exp.Order, exp.Cluster, exp.Distinct))
                         and (
                             isinstance(ancestor.parent, (exp.Window, exp.WithinGroup))
-                            or not isinstance(ancestor.parent, exp.Select)
+                            or not (
+                                isinstance(ancestor.parent, (exp.Select, exp.SetOperation))
+                                or (
+                                    isinstance(ancestor.parent, exp.Subquery)
+                                    and isinstance(expr, exp.Query)
+                                    and ancestor.parent.unnest() is expr
+                                )
+                            )
                             or column.name not in named_selects
                         )
                     )
@@ -519,7 +555,9 @@ class Scope:
         if self._external_columns is None:
             if isinstance(self.expression, exp.SetOperation):
                 left, right = self.set_operation_scopes
-                self._external_columns = left.external_columns + right.external_columns
+                self._external_columns = (
+                    left.external_columns + right.external_columns + self.columns
+                )
             else:
                 local_source_names = {name for name, _ in self.references}
                 self._external_columns = [
@@ -964,13 +1002,6 @@ def _is_from_or_join(expression: exp.Expr) -> bool:
     return type(parent) in (exp.From, exp.Join)
 
 
-def _is_set_operation_operand(expression: exp.Expr) -> bool:
-    parent = expression.parent
-    while type(parent) is exp.Subquery:
-        parent = parent.parent
-    return isinstance(parent, exp.SetOperation)
-
-
 def _is_semi_or_anti_join_rhs(node: exp.Expr) -> bool:
     """
     Determine if `node` is the right-hand side source of a SEMI/ANTI join, whose columns
@@ -1184,12 +1215,7 @@ def walk_in_scope(
         if prune and prune(node):
             continue
 
-        if (
-            node is not expression
-            and isinstance(node, exp.Subquery)
-            and not _is_from_or_join(node)
-            and not _is_set_operation_operand(node)
-        ):
+        if node is not expression and isinstance(node, exp.Subquery) and not _is_from_or_join(node):
             if isinstance(node.this, exp.Expr):
                 stack.append(node.this)
             continue

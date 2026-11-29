@@ -77,6 +77,7 @@ def qualify_columns(
 
     # Qualified scopes that still lack types, in traversal order (sources precede dependents)
     unannotated_scopes: list[Scope] = []
+    scope_renamed_outputs: dict[int, dict[str, str]] = {}
 
     for scope in traverse_scope(expression):
         if dialect.PREFER_CTE_ALIAS_COLUMN:
@@ -137,14 +138,35 @@ def qualify_columns(
         if expand_alias_refs:
             _expand_alias_refs(scope, resolver, dialect)
 
-        if is_select:
+        renamed_outputs: dict[str, str] = {}
+        if isinstance(scope_expression, exp.Select):
+            if scope.outer_columns:
+                pre_selects = scope_expression.named_selects
+                counts = Counter(pre_selects)
+                renamed_outputs = {
+                    old: new
+                    for old, new in zip(pre_selects, scope.outer_columns)
+                    if old and new and old != new and counts[old] == 1
+                }
+                scope_renamed_outputs[id(scope)] = renamed_outputs
             qualify_outputs(scope, dialect=dialect)
+        elif isinstance(scope_expression, exp.SetOperation) and scope.set_operation_scopes:
+            left_renames = scope_renamed_outputs.get(id(scope.set_operation_scopes[0]), {})
+            if scope_expression.args.get("by_name"):
+                right_renames = scope_renamed_outputs.get(id(scope.set_operation_scopes[1]), {})
+                renamed_outputs = {**right_renames, **left_renames}
+            else:
+                renamed_outputs = left_renames
+            if renamed_outputs:
+                scope_renamed_outputs[id(scope)] = renamed_outputs
 
         _expand_group_by(scope, dialect)
 
         # DISTINCT ON and ORDER BY follow the same rules (tested in DuckDB, Postgres, ClickHouse)
         # https://www.postgresql.org/docs/current/sql-select.html#SQL-DISTINCT
-        _expand_order_by_and_distinct_on(scope, resolver, using_column_tables)
+        _expand_order_by_and_distinct_on(
+            scope, resolver, using_column_tables, renamed_outputs=renamed_outputs
+        )
 
         if dialect.ANNOTATE_ALL_SCOPES:
             annotator.annotate_scope(scope)
@@ -697,7 +719,10 @@ def _expand_group_by(scope: Scope, dialect: Dialect) -> None:
 
 
 def _expand_order_by_and_distinct_on(
-    scope: Scope, resolver: Resolver, using_column_tables: dict[str, list[dict[str, t.Any]]]
+    scope: Scope,
+    resolver: Resolver,
+    using_column_tables: dict[str, list[dict[str, t.Any]]],
+    renamed_outputs: dict[str, str] | None = None,
 ) -> None:
     expression = scope.expression
 
@@ -709,11 +734,20 @@ def _expand_order_by_and_distinct_on(
     # TODO (mypyc): rebind to exp.Expr to avoid Selectable trait vtable dispatch for .args
     expr: exp.Expr = expression
 
+    clauses: list[tuple[str, exp.Expr]] = []
     for modifier_key in ("order", "distinct"):
         clause = expr.args.get(modifier_key)
-        if not isinstance(clause, exp.Expr):
-            continue
+        if isinstance(clause, exp.Expr):
+            clauses.append((modifier_key, clause))
 
+    parent_expr = scope.parent.expression if scope.parent else None
+    wrapper = expr.parent
+    while isinstance(wrapper, exp.Subquery) and wrapper is not parent_expr:
+        if isinstance(wrapper_order := wrapper.args.get("order"), exp.Expr):
+            clauses.append(("order", wrapper_order))
+        wrapper = wrapper.parent
+
+    for modifier_key, clause in clauses:
         modifier = clause.args.get("on") if isinstance(clause, exp.Distinct) else clause
 
         if not isinstance(modifier, exp.Expr):
@@ -755,6 +789,20 @@ def _expand_order_by_and_distinct_on(
                             col.meta.pop("dot_parts", None)
                         elif prefer_column and col.name in resolver.all_columns:
                             raise OptimizeError(f"Ambiguous column: {col.name}")
+
+            if renamed_outputs and original is expanded:
+                for col in find_all_in_scope(original, exp.Column):
+                    if col.table or not (new_name := renamed_outputs.get(col.name)):
+                        continue
+                    cur = col.parent
+                    in_non_alias_expr = False
+                    while cur is not None and cur is not clause:
+                        if isinstance(cur, (exp.AggFunc, exp.Window, exp.WithinGroup)):
+                            in_non_alias_expr = True
+                            break
+                        cur = cur.parent
+                    if not in_non_alias_expr:
+                        col.set("this", exp.to_identifier(new_name))
 
             if original is not expanded:
                 original.replace(expanded)
