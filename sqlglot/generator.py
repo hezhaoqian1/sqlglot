@@ -6858,7 +6858,7 @@ class Generator:
         import sqlglot.dialects.dialect
 
         # WEEK(<day>) is BigQuery-only syntax, so it degrades to the plain WEEK unit
-        this = expression.this.name.upper()
+        this = expression.name.upper()
 
         dow_from_week_start_day = sqlglot.dialects.dialect.WEEK_START_DAY_TO_DOW.get(this)
         dow_from_week_offset = sqlglot.dialects.dialect.week_offset_to_dow(self.dialect.WEEK_OFFSET)
@@ -6881,8 +6881,8 @@ class Generator:
 
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "century_from_zero")
-        unit = expression.unit
-        if unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
+        unit = expression.args.get("unit")
+        if unit and unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
             self.unsupported(f"Unexpected interval unit: {unit.name}")
 
         return self.function_fallback_sql(expression)

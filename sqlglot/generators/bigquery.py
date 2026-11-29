@@ -227,12 +227,21 @@ def _widen_decimal(expression: exp.Expr) -> exp.Expr:
     # NUMERIC holds at most 29 integer and 9 fractional digits, e.g. DECIMAL(38, 0) needs BIGNUMERIC
     for node in expression.find_all(exp.DataType):
         if node.is_type(exp.DType.DECIMAL) and node.expressions:
-            precision, *rest = (param.this for param in node.expressions)
+            precision, *rest = (
+                param.this if isinstance(param, exp.DataTypeParam) else param
+                for param in node.expressions
+            )
             scale = rest[0] if rest else exp.Literal.number(0)
-            if precision.is_int and scale.is_int:
-                scale_digits = int(scale.name)
-                if int(precision.name) - scale_digits > 29 or scale_digits > 9:
-                    node.set("this", exp.DType.BIGDECIMAL)
+            if (
+                precision
+                and precision.is_int
+                and scale
+                and scale.is_int
+                and isinstance(precision_digits := precision.to_py(), int)
+                and isinstance(scale_digits := scale.to_py(), int)
+                and (precision_digits - scale_digits > 29 or scale_digits > 9)
+            ):
+                node.set("this", exp.DType.BIGDECIMAL)
     return expression
 
 
@@ -813,7 +822,9 @@ class BigQueryGenerator(generator.Generator):
 
     def frombase_sql(self, expression: exp.FromBase) -> str:
         # Hex is the only base BigQuery can cast from, and the sign goes before the prefix, e.g. -0xff
-        if expression.expression.name != "16":
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        if not expression.expression or expression.expression.name != "16":
             self.unsupported("FROM_BASE is only supported for base 16")
             return self.function_fallback_sql(expression)
 
@@ -836,9 +847,9 @@ class BigQueryGenerator(generator.Generator):
 
         # The k/n quantile is APPROX_QUANTILES(x, n)[k], e.g. 0.95 -> n = 20, k = 19. n is at most
         # 100,000, so the quantile has at most 5 decimal places, and Decimal comparisons are exact
-        quantile = expression.args["quantile"]
+        quantile = expression.args.get("quantile")
         weight = expression.args.get("weight")
-        value = Decimal(quantile.to_py()) if quantile.is_number else None
+        value = Decimal(quantile.to_py()) if quantile and quantile.is_number else None
         if (
             value is None
             or not 0 <= value <= 1
@@ -853,7 +864,7 @@ class BigQueryGenerator(generator.Generator):
         return self.sql(quantiles[fraction.numerator])
 
     def weekstart_sql(self, expression: exp.WeekStart) -> str:
-        if expression.this.name.upper() == "SUNDAY":
+        if expression.name.upper() == "SUNDAY":
             # BigQuery specific optimization since WEEK(SUNDAY) == WEEK
             return "WEEK"
 
@@ -867,7 +878,7 @@ class BigQueryGenerator(generator.Generator):
             while isinstance(node, FIRST_ARG_TYPED):
                 node = node.this
             # TIME_STR_TO_TIME is written as CAST(x AS DATETIME) without a zone, whatever its type
-            if (
+            if node and (
                 node.args.get("zone")
                 if isinstance(node, exp.TimeStrToTime)
                 else isinstance(node, TIMESTAMP_TYPED) or node.is_type(exp.DType.TIMESTAMPTZ)
@@ -887,10 +898,10 @@ class BigQueryGenerator(generator.Generator):
 
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "century_from_zero")
-        unit = expression.unit
-        if unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
+        unit = expression.args.get("unit")
+        if unit and unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
             self.unsupported(f"Unexpected interval unit: {unit.name}")
-        unit_sql = unit.name if unit.is_string else self.sql(unit)
+        unit_sql = unit.name if unit and unit.is_string else self.sql(unit)
         return self.func("DATE_TRUNC", expression.this, unit_sql, expression.args.get("zone"))
 
     def mod_sql(self, expression: exp.Mod) -> str:
@@ -956,6 +967,9 @@ class BigQueryGenerator(generator.Generator):
         # BigQuery's LIKE has no ESCAPE clause and always escapes with a backslash, so a literal
         # pattern is rewritten to backslash escapes. UPPER/LOWER around it can't change a
         # caseless escape character, e.g. ^, so those patterns are rewritten too.
+        if not expression.this or not expression.expression:
+            return super().escape_sql(expression)
+
         like, char = expression.this.copy(), expression.expression.name
         pattern = like.expression
         if isinstance(pattern, (exp.Upper, exp.Lower)) and char.upper() == char.lower():
@@ -965,6 +979,7 @@ class BigQueryGenerator(generator.Generator):
             isinstance(like, exp.Like)
             and expression.expression.is_string
             and len(char) == 1
+            and pattern
             and pattern.is_string
             and re.fullmatch(f"(?:[^{e}]|{e}[%_{e}])*", pattern.name)
         ):
@@ -989,9 +1004,9 @@ class BigQueryGenerator(generator.Generator):
 
         # BigQuery allows CAST(.. AS {STRING|TIMESTAMP} [FORMAT <fmt> [AT TIME ZONE <tz>]]).
         # Only the TIMESTAMP one should use the below conversion, when AT TIME ZONE is included.
-        if not isinstance(parent, exp.Cast) or not parent.to.is_type("text"):
+        if not isinstance(parent, exp.Cast) or not parent.is_type("text"):
             this = expression.this
-            if expression.args.get("session_zone"):
+            if this and expression.args.get("session_zone"):
                 # DATETIME(<ts>, <zone>) only accepts a TIMESTAMP and BigQuery reads a DATETIME
                 # cast to TIMESTAMP as UTC, so this assumes the source session time zone is UTC
                 this = exp.cast(this, exp.DType.TIMESTAMPTZ)
@@ -1098,7 +1113,7 @@ class BigQueryGenerator(generator.Generator):
         expression = expression.copy()
         expression.set("nulls_first", not desc)
         sql = super().ordered_sql(expression)
-        if not needs_null_key:
+        if not needs_null_key or not key:
             return sql
 
         if isinstance(key, (exp.Not, exp.Predicate)):

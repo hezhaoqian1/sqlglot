@@ -19,9 +19,13 @@ if t.TYPE_CHECKING:
 
 
 def _build_contains_substring(args: list) -> exp.Contains:
-    this = exp.Lower(this=seq_get(args, 0))
-    expr = exp.Lower(this=seq_get(args, 1))
-    return exp.Contains(this=this, expression=expr, json_scope=seq_get(args, 2))
+    arg0 = seq_get(args, 0)
+    arg1 = seq_get(args, 1)
+    return exp.Contains(
+        this=exp.Lower(this=arg0) if arg0 else None,
+        expression=exp.Lower(this=arg1) if arg1 else None,
+        json_scope=seq_get(args, 2),
+    )
 
 
 def _build_date(args: list) -> exp.Date | exp.DateFromParts:
@@ -75,8 +79,9 @@ def _build_extract_json_with_default_path(
 
 def _build_format_time(expr_type: type[exp.Expr]) -> t.Callable[[list, Dialect], exp.TimeToStr]:
     def _builder(args: list, dialect: Dialect) -> exp.TimeToStr:
+        arg = seq_get(args, 1)
         formatted_time = build_formatted_time(exp.TimeToStr)(
-            [expr_type(this=seq_get(args, 1)), seq_get(args, 0)], dialect
+            [expr_type(this=arg) if arg else None, seq_get(args, 0)], dialect
         )
         formatted_time.set("zone", seq_get(args, 2))
         return formatted_time
@@ -87,7 +92,7 @@ def _build_format_time(expr_type: type[exp.Expr]) -> t.Callable[[list, Dialect],
 def _build_json_strip_nulls(args: list) -> exp.JSONStripNulls:
     expression = exp.JSONStripNulls(this=seq_get(args, 0))
     for arg in args[1:]:
-        if isinstance(arg, exp.Kwarg):
+        if isinstance(arg, exp.Kwarg) and arg.this:
             expression.set(arg.this.name.lower(), arg)
         else:
             expression.set("expression", arg)
@@ -332,7 +337,9 @@ class BigQueryParser(parser.Parser):
         "FORMAT_TIMESTAMP": _build_format_time(exp.TsOrDsToTimestamp),
         "FORMAT_TIME": _build_format_time(exp.TsOrDsToTime),
         "FROM_HEX": exp.Unhex.from_arg_list,
-        "WEEK": lambda args: exp.WeekStart(this=exp.var(seq_get(args, 0))),
+        "WEEK": lambda args: exp.WeekStart(
+            this=exp.var(day) if (day := seq_get(args, 0)) else None
+        ),
     }
 
     FUNCTION_PARSERS = {
@@ -405,7 +412,12 @@ class BigQueryParser(parser.Parser):
 
     def _pivot_column_value_name(self, field: exp.Expr, has_prefix: bool) -> str:
         value = field.unnest()
-        if type(value) is exp.Cast and value.is_type(exp.DType.DATE) and value.this.is_string:
+        if (
+            type(value) is exp.Cast
+            and value.is_type(exp.DType.DATE)
+            and value.this
+            and value.this.is_string
+        ):
             # Add leading 0s to month and day in YYYY-M-D date strings
             if match := re.fullmatch(r"([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})", value.name):
                 year, month, day = (int(part) for part in match.groups())
@@ -654,7 +666,7 @@ class BigQueryParser(parser.Parser):
 
             # Non-named arguments are filled sequentially, (optionally) followed by named arguments
             # that can appear in any order e.g MAKE_INTERVAL(1, minute => 5, day => 2)
-            if isinstance(value, exp.Kwarg):
+            if isinstance(value, exp.Kwarg) and value.this:
                 arg_key = value.this.name
 
             expr.set(arg_key, value)
@@ -737,7 +749,7 @@ class BigQueryParser(parser.Parser):
         expr = self.expression(exp.AIForecast(this=this))
         while self._match(TokenType.COMMA):
             arg = self._parse_lambda()
-            if isinstance(arg, exp.Kwarg):
+            if isinstance(arg, exp.Kwarg) and arg.this:
                 expr.set(arg.this.name, arg)
             else:
                 self.raise_error(f"Expected key => value syntax for AI.FORECAST, got {arg}")
@@ -755,8 +767,10 @@ class BigQueryParser(parser.Parser):
 
             # Get the LHS of the Kwarg and set the arg to that value, e.g
             # "num_rows => 1" sets the expr's `num_rows` arg
-            if arg:
+            if isinstance(arg, exp.Kwarg) and arg.this:
                 expr.set(arg.this.name, arg)
+            elif arg:
+                self.raise_error(f"Expected key => value syntax for FEATURES_AT_TIME, got {arg}")
 
         return expr
 
@@ -783,8 +797,10 @@ class BigQueryParser(parser.Parser):
                 expr.set("query_column_to_search", query_column)
             else:
                 arg = self._parse_lambda()
-                if arg:
+                if isinstance(arg, exp.Kwarg) and arg.this:
                     expr.set(arg.this.name, arg)
+                elif arg:
+                    self.raise_error(f"Expected key => value syntax for VECTOR_SEARCH, got {arg}")
 
         return expr
 
