@@ -177,9 +177,6 @@ class MySQLGenerator(generator.Generator):
         exp.DayOfMonth: remove_ts_or_ds_to_date(rename_func("DAYOFMONTH")),
         exp.DayOfWeek: remove_ts_or_ds_to_date(generator.Generator.dayofweek_sql),
         exp.DayOfYear: remove_ts_or_ds_to_date(rename_func("DAYOFYEAR")),
-        exp.GroupConcat: lambda self, e: (
-            f"""GROUP_CONCAT({self.sql(e, "this")} SEPARATOR {self.sql(e, "separator") or "','"})"""
-        ),
         exp.ILike: no_ilike_sql,
         # https://dev.mysql.com/doc/refman/9.7/en/flow-control-functions.html#function_if
         exp.If: if_sql(false_value="NULL"),
@@ -881,3 +878,10 @@ class MySQLGenerator(generator.Generator):
         name = self.sql(expression, "this")
         values = self.expressions(expression, flat=True)
         return f"PARTITION {name} VALUES LESS THAN ({values})"
+
+    def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
+        this = expression.this
+        if isinstance(this, exp.Limit):
+            self.unsupported("GROUP_CONCAT does not support LIMIT.")
+            this = this.this
+        return f"""GROUP_CONCAT({self.sql(this)} SEPARATOR {self.sql(expression, "separator") or "','"})"""

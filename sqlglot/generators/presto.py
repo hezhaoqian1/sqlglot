@@ -778,8 +778,12 @@ class PrestoGenerator(generator.Generator):
         return f"{this}{expr}"
 
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
+        this = expression.this
+        if isinstance(this, exp.Limit):
+            self.unsupported("ARRAY_AGG does not support LIMIT.")
+            this = this.this
         return self.func(
             "ARRAY_JOIN",
-            self.func("ARRAY_AGG", expression.this),
+            self.func("ARRAY_AGG", this),
             expression.args.get("separator"),
         )

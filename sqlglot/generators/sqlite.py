@@ -551,23 +551,31 @@ class SQLiteGenerator(generator.Generator):
         node = expression.parent if isinstance(expression.parent, exp.Filter) else expression
         window = node.parent
 
-        if (
-            isinstance(expression.this, exp.Order)
-            and isinstance(window, exp.Window)
-            and window.this is node
-        ):
+        this = expression.this
+        limit: exp.Limit | None = None
+        if isinstance(this, exp.Limit):
+            limit = this
+            this = limit.this
+
+        if isinstance(this, exp.Order) and isinstance(window, exp.Window) and window.this is node:
             self.unsupported(
                 "SQLite GROUP_CONCAT window functions do not support argument ORDER BY"
             )
-            expression.set("this", expression.this.this)
-
-        this = expression.this
-        if isinstance(this, exp.Order):
             this = this.this
-        if isinstance(this, exp.Distinct) and expression.args.get(
+            expression = expression.copy()
+            if limit:
+                new_limit = limit.copy()
+                new_limit.set("this", this.copy() if this else None)
+                expression.set("this", new_limit)
+            else:
+                expression.set("this", this.copy() if this else None)
+
+        inner = this.this if isinstance(this, exp.Order) else this
+        if isinstance(inner, exp.Distinct) and expression.args.get(
             "separator"
         ) == exp.Literal.string(","):
             # DISTINCT aggregates accept one argument; SQLite already defaults to a comma separator.
+            expression = expression.copy()
             expression.set("separator", None)
 
         return groupconcat_sql(

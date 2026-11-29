@@ -3794,8 +3794,10 @@ class DuckDBGenerator(generator.Generator):
             and separator is not None
             and not separator.is_string
         ):
+            expression = expression.copy()
             expression.set(
-                "separator", exp.Coalesce(this=separator, expressions=[exp.Literal.string("")])
+                "separator",
+                exp.Coalesce(this=separator.copy(), expressions=[exp.Literal.string("")]),
             )
         return groupconcat_sql(self, expression, within_group=False)
 

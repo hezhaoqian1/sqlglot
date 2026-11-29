@@ -495,12 +495,15 @@ class ClickHouseGenerator(generator.Generator):
 
         if isinstance(this, exp.Limit) and this.this:
             limit = this
-            this = limit.this.pop()
+            this = limit.this
             return self.sql(
                 exp.ParameterizedAgg(
                     this="groupConcat",
-                    params=[this],
-                    expressions=[separator, limit.expression],
+                    params=[this.copy()],
+                    expressions=[
+                        separator.copy() if separator else exp.Literal.string(""),
+                        limit.expression.copy() if limit.expression else None,
+                    ],
                 )
             )
 
@@ -508,8 +511,8 @@ class ClickHouseGenerator(generator.Generator):
             return self.sql(
                 exp.ParameterizedAgg(
                     this="groupConcat",
-                    params=[this],
-                    expressions=[separator],
+                    params=[this.copy() if this else None],
+                    expressions=[separator.copy()],
                 )
             )
 

@@ -62,10 +62,15 @@ def _sha2_sql(self: TSQLGenerator, expression: exp.SHA2 | exp.SHA2Digest) -> str
 
 def _string_agg_sql(self: TSQLGenerator, expression: exp.GroupConcat) -> str:
     this = expression.this
+    if isinstance(this, exp.Limit):
+        self.unsupported("T-SQL STRING_AGG doesn't support LIMIT.")
+        this = this.this
+
     order = ""
     if isinstance(this, exp.Order):
-        order_expr = this
-        this = order_expr.this.pop() if order_expr.this else None
+        order_expr = this.copy()
+        this = order_expr.this
+        order_expr.set("this", None)
         # Order has a leading space
         order = f" WITHIN GROUP ({self.sql(order_expr)[1:]})"
 

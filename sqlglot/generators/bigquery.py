@@ -534,7 +534,7 @@ class BigQueryGenerator(generator.Generator):
         ),
         exp.GenerateSeries: generate_series_sql("GENERATE_ARRAY"),
         exp.GroupConcat: lambda self, e: groupconcat_sql(
-            self, e, func_name="STRING_AGG", within_group=False, sep=None
+            self, e, func_name="STRING_AGG", within_group=False, sep=None, supports_limit=True
         ),
         exp.Hex: lambda self, e: self.func("UPPER", self.func("TO_HEX", self.sql(e, "this"))),
         exp.HexString: lambda self, e: self.hexstring_sql(e, binary_function_repr="FROM_HEX"),

@@ -72,9 +72,6 @@ class DorisGenerator(MySQLGenerator):
             "DATE_TRUNC", e.this, weekstart_unit_to_str(self, e)
         ),
         exp.EuclideanDistance: rename_func("L2_DISTANCE"),
-        exp.GroupConcat: lambda self, e: self.func(
-            "GROUP_CONCAT", e.this, e.args.get("separator") or exp.Literal.string(",")
-        ),
         exp.JSONExtractScalar: lambda self, e: self.func("JSON_EXTRACT", e.this, e.expression),
         exp.Lag: _lag_lead_sql,
         exp.Lead: _lag_lead_sql,
@@ -653,3 +650,12 @@ class DorisGenerator(MySQLGenerator):
         if not isinstance(ancestor, exp.Select):
             sep = " "
         return super().table_sql(expression, sep=sep)
+
+    def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
+        this = expression.this
+        if isinstance(this, exp.Limit):
+            self.unsupported("GROUP_CONCAT does not support LIMIT.")
+            this = this.this
+        return self.func(
+            "GROUP_CONCAT", this, expression.args.get("separator") or exp.Literal.string(",")
+        )

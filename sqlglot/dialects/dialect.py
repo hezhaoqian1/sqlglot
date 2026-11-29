@@ -3074,6 +3074,7 @@ def groupconcat_sql(
     sep: str | None = ",",
     within_group: bool = True,
     on_overflow: bool = False,
+    supports_limit: bool = False,
 ) -> str:
     this = expression.this
     separator = self.sql(
@@ -3083,17 +3084,18 @@ def groupconcat_sql(
     on_overflow_sql = self.sql(expression, "on_overflow")
     on_overflow_sql = f" ON OVERFLOW {on_overflow_sql}" if (on_overflow and on_overflow_sql) else ""
 
-    if isinstance(this, exp.Limit) and this.this:
+    limit: exp.Limit | None = None
+    if isinstance(this, exp.Limit):
         limit = this
-        this = limit.this.pop()
-    else:
-        limit = None
+        this = limit.this
+        if not supports_limit:
+            self.unsupported(f"{func_name} does not support LIMIT.")
+            limit = None
 
+    order: exp.Order | None = None
     if isinstance(this, exp.Order):
         order = this
-        this = order.this.pop() if order.this else None
-    else:
-        order = None
+        this = order.this
 
     args = self.format_args(
         this, f"{separator}{on_overflow_sql}" if separator or on_overflow_sql else None
@@ -3101,16 +3103,22 @@ def groupconcat_sql(
 
     listagg: exp.Expr = exp.Anonymous(this=func_name, expressions=[args])
 
+    if limit:
+        limit = limit.copy()
+        limit.set("this", None)
     modifiers = self.sql(limit)
 
     if order:
+        order = order.copy()
+        order.set("this", None)
         if within_group:
             listagg = exp.WithinGroup(this=listagg, expression=order)
         else:
             modifiers = f"{self.sql(order)}{modifiers}"
 
     if modifiers:
-        listagg.set("expressions", [f"{args}{modifiers}"])
+        target = listagg.this if isinstance(listagg, exp.WithinGroup) else listagg
+        target.set("expressions", [f"{args}{modifiers}"])
 
     return self.sql(listagg)
 
