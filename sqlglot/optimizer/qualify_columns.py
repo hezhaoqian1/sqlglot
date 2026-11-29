@@ -29,6 +29,15 @@ if t.TYPE_CHECKING:
 
 
 GROUPING_CONTAINERS = (exp.Group, exp.GroupingSets, exp.Cube, exp.Rollup, exp.Tuple, exp.Paren)
+_DOT_TARGET_TYPES = (
+    *exp.DataType.NESTED_TYPES,
+    exp.DType.JSON,
+    exp.DType.JSONB,
+    exp.DType.VARIANT,
+    exp.DType.SUPER,
+    exp.DType.NULL,
+    exp.DType.UNKNOWN,
+)
 
 
 def qualify_columns(
@@ -940,8 +949,332 @@ def _qualify_comprehensions(scope: Scope, resolver: Resolver) -> None:
         scope.clear_cache()
 
 
+def _enclosing_join_on(node: exp.Expr, scope: Scope) -> exp.Join | None:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope.expression:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.Join)
+            and cur.arg_key == "on"
+            and parent.find_ancestor(exp.Select) is scope.expression
+        ):
+            return parent
+        cur = parent
+    return None
+
+
+def _get_source_alias_columns(scope: Scope, table_name: str) -> list[str]:
+    node: exp.Expr | Scope | None = (scope.selected_sources.get(table_name) or (None, None))[0]
+    if node is None:
+        node = scope.sources.get(table_name)
+    if isinstance(node, Scope):
+        return node.expression.alias_column_names
+    if isinstance(node, exp.Expr):
+        return node.alias_column_names
+    return []
+
+
+def _lookup_source_in_scope(
+    scope: Scope, table_name: str
+) -> tuple[Scope | exp.Table | None, list[str]]:
+    cur: Scope | None = scope
+    while cur is not None:
+        if table_name in cur.sources:
+            return cur.sources[table_name], _get_source_alias_columns(cur, table_name)
+        if table_name in cur.lateral_sources:
+            alias_cols = _get_source_alias_columns(cur.parent, table_name) if cur.parent else []
+            return cur.lateral_sources[table_name], alias_cols
+        cur = cur.parent if (cur.can_be_correlated or cur.is_udtf) else None
+    return None, []
+
+
+def _map_aliased_column(
+    base_cols: t.Sequence[str], alias_cols: t.Sequence[str], col_name: str
+) -> str | None:
+    if not alias_cols:
+        return col_name
+    if not base_cols or "*" in base_cols:
+        return None
+    effective = [alias or name for name, alias in itertools.zip_longest(base_cols, alias_cols)]
+    if col_name not in effective:
+        return None
+    idx = effective.index(col_name)
+    return base_cols[idx] if idx < len(base_cols) else None
+
+
+def _reconcile_column_types(types: list[exp.DataType | None]) -> exp.DataType | None:
+    if not types:
+        return None
+    non_null = [
+        dtype for dtype in types if not (dtype is not None and dtype.is_type(exp.DType.NULL))
+    ]
+    if not non_null:
+        return exp.DataType.build(exp.DType.NULL)
+    if any(dtype is None or dtype.is_type(*_DOT_TARGET_TYPES) for dtype in non_null):
+        return None
+    return non_null[0]
+
+
+def _resolve_subquery_type(
+    schema: Schema,
+    scope: Scope,
+    query: exp.Expr,
+    seen: set[tuple[int, str, tuple[str, ...]]],
+    memo: dict[tuple[int, str, tuple[str, ...]], exp.DataType | None],
+) -> exp.DataType | None:
+    if isinstance(query, exp.Query) and isinstance(query, exp.Selectable):
+        selects = query.named_selects
+        if len(selects) == 1:
+            for subq_scope in scope.subquery_scopes:
+                if subq_scope.expression is query:
+                    return _resolve_column_type(schema, subq_scope, selects[0], seen, memo=memo)
+    return None
+
+
+def _annotate_expr_in_scope(
+    schema: Schema,
+    scope: Scope,
+    expression: exp.Expr,
+    seen: set[tuple[int, str, tuple[str, ...]]],
+    memo: dict[tuple[int, str, tuple[str, ...]], exp.DataType | None],
+) -> exp.DataType | None:
+    if expression.type and not expression.type.is_type(exp.DType.UNKNOWN):
+        return expression.type
+    if isinstance(expression, exp.Null):
+        return exp.DataType.build(exp.DType.NULL)
+    if isinstance(expression, exp.Column) and expression.table:
+        ref_source, ref_alias_cols = _lookup_source_in_scope(scope, expression.table)
+        return _resolve_column_type(schema, ref_source, expression.name, seen, ref_alias_cols, memo)
+    if isinstance(expression, exp.Query):
+        return _resolve_subquery_type(schema, scope, expression, seen, memo)
+
+    expr_copy = expression.copy()
+    for col in find_all_in_scope(expr_copy, exp.Column):
+        if col.table and (not col.type or col.type.is_type(exp.DType.UNKNOWN)):
+            ref_source, ref_alias_cols = _lookup_source_in_scope(scope, col.table)
+            col_t = _resolve_column_type(schema, ref_source, col.name, seen, ref_alias_cols, memo)
+            if col_t:
+                col.type = col_t.copy()
+    if scope.subquery_scopes:
+        for orig_subq, copy_subq in zip(
+            find_all_in_scope(expression, exp.Subquery),
+            find_all_in_scope(expr_copy, exp.Subquery),
+        ):
+            if isinstance(orig_subq.parent, exp.Exists):
+                continue
+            if not copy_subq.type or copy_subq.type.is_type(exp.DType.UNKNOWN):
+                subq_t = _resolve_subquery_type(schema, scope, orig_subq.unnest(), seen, memo)
+                if subq_t:
+                    copy_subq.type = subq_t.copy()
+
+    annotated = TypeAnnotator(schema, overwrite_types=False).annotate(expr_copy)
+    if annotated.type and not annotated.type.is_type(exp.DType.UNKNOWN):
+        return annotated.type
+    return None
+
+
+def _resolve_unnest_type(
+    schema: Schema,
+    scope: Scope,
+    unnest: exp.Unnest,
+    col_name: str,
+    seen: set[tuple[int, str, tuple[str, ...]]],
+    alias_cols: t.Sequence[str],
+    memo: dict[tuple[int, str, tuple[str, ...]], exp.DataType | None],
+) -> exp.DataType | None:
+    offset = unnest.args.get("offset") or scope.expression.args.get("offset")
+    if isinstance(offset, exp.Identifier) and col_name == offset.name:
+        return exp.DataType.build(exp.DType.BIGINT)
+    base_cols = unnest.alias_column_names or scope.outer_columns or unnest.named_selects
+    names = (
+        [alias or name for name, alias in itertools.zip_longest(base_cols, alias_cols)]
+        if alias_cols
+        else list(base_cols)
+    )
+    if col_name not in names:
+        return None
+    idx = names.index(col_name)
+    if idx >= len(unnest.expressions):
+        return None
+    arr_type = _annotate_expr_in_scope(schema, scope, unnest.expressions[idx], seen, memo)
+    if arr_type and arr_type.is_type(exp.DType.ARRAY) and arr_type.expressions:
+        elem = arr_type.expressions[0]
+        if isinstance(elem, exp.DataType) and not elem.is_type(exp.DType.UNKNOWN):
+            return elem
+    return None
+
+
+def _resolve_scope_column_type(
+    schema: Schema,
+    source: Scope,
+    col_name: str,
+    seen: set[tuple[int, str, tuple[str, ...]]],
+    alias_cols: t.Sequence[str],
+    memo: dict[tuple[int, str, tuple[str, ...]], exp.DataType | None],
+) -> exp.DataType | None:
+    expr = source.expression
+    if isinstance(expr, exp.Lateral):
+        effective_aliases = alias_cols or source.outer_columns or expr.alias_column_names
+        if source.subquery_scopes:
+            return _resolve_column_type(
+                schema, source.subquery_scopes[0], col_name, seen, effective_aliases, memo
+            )
+        if isinstance(expr.this, exp.Unnest):
+            return _resolve_unnest_type(
+                schema, source, expr.this, col_name, seen, effective_aliases, memo
+            )
+        return None
+
+    if isinstance(expr, exp.Unnest):
+        return _resolve_unnest_type(schema, source, expr, col_name, seen, alias_cols, memo)
+
+    if isinstance(expr, exp.SetOperation):
+        if not source.set_operation_scopes:
+            return None
+        if expr.args.get("by_name"):
+            names = list(
+                dict.fromkeys(
+                    name
+                    for arm in source.set_operation_scopes
+                    if isinstance(arm.expression, exp.Selectable)
+                    for name in arm.expression.named_selects
+                )
+            )
+            mapped = _map_aliased_column(names, alias_cols, col_name)
+            if mapped is None:
+                return None
+            arm_types = [
+                _resolve_column_type(schema, arm, mapped, seen, memo=memo)
+                for arm in source.set_operation_scopes
+                if isinstance(arm.expression, exp.Selectable)
+                and mapped in arm.expression.named_selects
+            ]
+        else:
+            names = expr.named_selects
+            if alias_cols:
+                if not names or "*" in names:
+                    return None
+                effective = [
+                    alias or name for name, alias in itertools.zip_longest(names, alias_cols)
+                ]
+                if col_name not in effective:
+                    return None
+                idx = effective.index(col_name)
+            else:
+                if col_name not in names:
+                    return None
+                idx = names.index(col_name)
+            arm_types = []
+            for arm in source.set_operation_scopes:
+                arm_names = (
+                    arm.expression.named_selects
+                    if isinstance(arm.expression, exp.Selectable)
+                    else []
+                )
+                arm_types.append(
+                    _resolve_column_type(schema, arm, arm_names[idx], seen, memo=memo)
+                    if idx < len(arm_names)
+                    else None
+                )
+        return _reconcile_column_types(arm_types)
+
+    if isinstance(expr, exp.Values):
+        base_cols = source.outer_columns or expr.alias_column_names
+        names = (
+            [alias or name for name, alias in itertools.zip_longest(base_cols, alias_cols)]
+            if alias_cols
+            else list(base_cols)
+        )
+        if col_name not in names:
+            return None
+        idx = names.index(col_name)
+        val_types: list[exp.DataType | None] = []
+        for row in expr.expressions:
+            if not isinstance(row, exp.Tuple) or idx >= len(row.expressions):
+                return None
+            val_types.append(
+                _annotate_expr_in_scope(schema, source, row.expressions[idx], seen, memo)
+            )
+        return _reconcile_column_types(val_types)
+
+    if isinstance(expr, exp.Select):
+        projection: exp.Expr | None
+        if alias_cols:
+            base_cols = expr.named_selects
+            if not base_cols or "*" in base_cols:
+                return None
+            effective = [
+                alias or name for name, alias in itertools.zip_longest(base_cols, alias_cols)
+            ]
+            if col_name not in effective:
+                return None
+            idx = effective.index(col_name)
+            if idx >= len(expr.selects):
+                return None
+            projection = expr.selects[idx]
+        else:
+            projection = next(
+                (p for p in expr.selects if p.alias_or_name == col_name),
+                None,
+            )
+            if projection is None:
+                return None
+
+        if projection.type and not projection.type.is_type(exp.DType.UNKNOWN):
+            return projection.type
+        return _annotate_expr_in_scope(schema, source, projection.unalias().unnest(), seen, memo)
+
+    return None
+
+
+def _resolve_column_type(
+    schema: Schema,
+    source: Scope | exp.Table | None,
+    col_name: str,
+    seen: set[tuple[int, str, tuple[str, ...]]] | None = None,
+    alias_cols: t.Sequence[str] = (),
+    memo: dict[tuple[int, str, tuple[str, ...]], exp.DataType | None] | None = None,
+) -> exp.DataType | None:
+    if source is None:
+        return None
+    if isinstance(source, exp.Table):
+        effective_aliases = alias_cols or source.alias_column_names
+        lookup_col = _map_aliased_column(schema.column_names(source), effective_aliases, col_name)
+        if lookup_col is None:
+            return None
+        col_type = schema.get_column_type(source, exp.column(lookup_col))
+        return col_type if col_type and not col_type.is_type(exp.DType.UNKNOWN) else None
+
+    key = (id(source), col_name, tuple(alias_cols))
+    if memo is None:
+        memo = {}
+    if key in memo:
+        return memo[key]
+    if seen is None:
+        seen = set()
+    if key in seen:
+        return None
+    seen.add(key)
+    try:
+        result = _resolve_scope_column_type(schema, source, col_name, seen, alias_cols, memo)
+    finally:
+        seen.discard(key)
+    memo[key] = result
+    return result
+
+
+def _is_known_scalar_column(resolver: Resolver, table_name: str, col_name: str) -> bool:
+    col_type = _resolve_column_type(
+        resolver.schema,
+        resolver.scope.sources.get(table_name),
+        col_name,
+        alias_cols=_get_source_alias_columns(resolver.scope, table_name),
+    )
+    return col_type is not None and not col_type.is_type(*_DOT_TARGET_TYPES)
+
+
 def _iter_outer_visible_sources(
-    scope: Scope, resolver: Resolver
+    scope: Scope, resolver: Resolver, join_group: bool = True
 ) -> t.Iterator[tuple[Scope, set[str]]]:
     cur: Scope | None = scope
     if scope.is_udtf and scope.parent:
@@ -958,10 +1291,13 @@ def _iter_outer_visible_sources(
             cur = host if parent.can_be_correlated else None
             continue
 
-        join = cur.expression.find_ancestor(exp.Join, exp.Select) if cur.is_subquery else None
-        if isinstance(join, exp.Join) and join.find_ancestor(exp.Select) is parent.expression:
+        join = _enclosing_join_on(cur.expression, parent) if cur.is_subquery else None
+        if join is not None:
             parent_resolver = Resolver(parent, resolver.schema)
-            yield parent, set(parent_resolver._get_available_source_columns(join, join_group=False))
+            yield (
+                parent,
+                set(parent_resolver._get_available_source_columns(join, join_group=join_group)),
+            )
         else:
             yield (
                 parent,
@@ -996,14 +1332,22 @@ def _convert_columns_to_dots(
             alias_roots.difference_update(outer.scope.selected_sources)
 
     join_columns: dict[str, set[str]] = {}
+    join_group_sources_cache: dict[int, dict[str, t.Sequence[str]]] = {}
     outer_visible: list[tuple[Scope, set[str]]] | None = None
+    outer_visible_all: list[tuple[Scope, set[str]]] | None = None
     outer_resolvers: dict[int, Resolver] = {}
 
     def _get_outer_visible() -> list[tuple[Scope, set[str]]]:
         nonlocal outer_visible
         if outer_visible is None:
-            outer_visible = list(_iter_outer_visible_sources(scope, resolver))
+            outer_visible = list(_iter_outer_visible_sources(scope, resolver, join_group=True))
         return outer_visible
+
+    def _get_outer_visible_all() -> list[tuple[Scope, set[str]]]:
+        nonlocal outer_visible_all
+        if outer_visible_all is None:
+            outer_visible_all = list(_iter_outer_visible_sources(scope, resolver, join_group=False))
+        return outer_visible_all
 
     def _get_outer_resolver(outer_scope: Scope) -> Resolver:
         scope_id = id(outer_scope)
@@ -1012,12 +1356,24 @@ def _convert_columns_to_dots(
             outer_resolver = outer_resolvers[scope_id] = Resolver(outer_scope, resolver.schema)
         return outer_resolver
 
-    def _is_outer_source_column(root_name: str, field_name: str) -> bool:
-        for outer_scope, visible_names in _get_outer_visible():
+    def _is_outer_source_column(
+        root_name: str, field_name: str, visible: list[tuple[Scope, set[str]]] | None = None
+    ) -> bool:
+        for outer_scope, visible_names in visible if visible is not None else _get_outer_visible():
             if root_name not in visible_names:
                 continue
             cols = _get_outer_resolver(outer_scope).get_source_columns(root_name)
             return not cols or "*" in cols or field_name in cols
+        return False
+
+    def _has_outer_dot_target(root_name: str) -> bool:
+        for outer_scope, visible_names in _get_outer_visible():
+            outer_resolver = _get_outer_resolver(outer_scope)
+            for src_name in visible_names:
+                if root_name in outer_resolver.get_source_columns(
+                    src_name
+                ) and not _is_known_scalar_column(outer_resolver, src_name, root_name):
+                    return True
         return False
 
     for column in itertools.chain(scope.columns, scope.stars):
@@ -1077,6 +1433,41 @@ def _convert_columns_to_dots(
                         continue
                     root_resolver = resolver
 
+        if (
+            column_table
+            and not is_star
+            and not root_resolver
+            and (join := _enclosing_join_on(column, scope)) is not None
+        ):
+            join_id = id(join)
+            join_sources = join_group_sources_cache.get(join_id)
+            if join_sources is None:
+                join_sources = join_group_sources_cache[join_id] = (
+                    resolver._get_available_source_columns(join, join_group=True)
+                )
+            root_ident = column.parts[0]
+            if root_ident.name in scope_sources and root_ident.name not in join_sources:
+                try:
+                    group_table = resolver.get_table(
+                        root_ident.assert_is(exp.Identifier), source_columns=join_sources
+                    )
+                except OptimizeError:
+                    group_table = None
+                if group_table and not _is_known_scalar_column(
+                    resolver, group_table.name, root_ident.name
+                ):
+                    converted = True
+                    placeholder = exp.Null()
+                    column.replace(exp.Dot.build([placeholder, *column.parts[1:]]))
+                    column.set("catalog", None)
+                    column.set("db", None)
+                    column.set("this", root_ident)
+                    column.set("table", exp.to_identifier(group_table))
+                    if dot_parts:
+                        column.meta["dot_parts"] = dot_parts[1:]
+                    placeholder.replace(column)
+                    continue
+
         if not root_resolver and not is_star and column.db and column_table in scope_sources:
             root, field = column.parts[:2]
             if root.name in scope_sources:
@@ -1090,6 +1481,7 @@ def _convert_columns_to_dots(
                     if field.name in candidate_resolver.get_source_columns(root.name):
                         root_resolver = candidate_resolver
                     break
+
         if (
             column_table
             and (column_table not in scope_sources or (is_star and column.db) or root_resolver)
@@ -1137,6 +1529,18 @@ def _convert_columns_to_dots(
 
                 column_table = source_resolver.get_table(root.assert_is(exp.Identifier))
                 if column_table:
+                    if (
+                        not is_star
+                        and scope.can_be_correlated
+                        and _is_known_scalar_column(source_resolver, column_table.name, root.name)
+                        and (
+                            _is_outer_source_column(
+                                root.name, parts[0].name, _get_outer_visible_all()
+                            )
+                            or _has_outer_dot_target(root.name)
+                        )
+                    ):
+                        column_table = None
                     break
 
             if column_table:
