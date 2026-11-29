@@ -234,6 +234,13 @@ def projection_reachability(
             or isinstance(query, (exp.Intersect, exp.Except))
             or _is_self_referencing_cte(scope)
             or not isinstance(query, (exp.Select, exp.SetOperation))
+            or (
+                order
+                and any(
+                    isinstance(ordered.this, exp.Var) and ordered.this.name.upper() == "ALL"
+                    for ordered in order.expressions
+                )
+            )
         )
 
         # The containing expression requires the subquery's scope node and all its outputs.

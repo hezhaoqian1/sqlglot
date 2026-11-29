@@ -54,10 +54,32 @@ class CopyBudget:
             self.remaining = max(self.max_copy_factor * size, self.min_copy_budget)
 
         references = Counter(c.name for c in outer_scope.columns if c.table == alias)
+        inner_select = inner_scope.expression
+        inner_order = inner_select.args.get("order")
+        order_copies: Counter[int] = Counter()
+        if inner_order and _should_merge_order(outer_scope):
+            preserved = _outer_preserved_aliases(t.cast(exp.Select, outer_scope.expression), alias)
+            inner_by_name = {
+                s.alias_or_name: idx
+                for idx, s in enumerate(inner_select.expressions)
+                if s.alias_or_name
+            }
+            for ordered in inner_order.expressions:
+                if isinstance(ordered.this, exp.Literal) and ordered.this.is_int:
+                    pos = int(ordered.this.to_py())
+                    if 1 <= pos <= len(inner_select.expressions):
+                        order_copies[pos - 1] += 1
+            for col in find_all_in_scope(inner_order, exp.Column):
+                if not col.table and col.name not in preserved and col.name in inner_by_name:
+                    order_copies[inner_by_name[col.name]] += 1
+
         copies = 0
-        for projection in inner_scope.expression.expressions:
-            # The last reference receives the projection itself rather than a copy
-            count = references.get(projection.alias_or_name, 0) - 1
+        for idx, projection in enumerate(inner_select.expressions):
+            # The last outer reference receives the projection itself rather than a copy,
+            # while every _prepare_order substitution copies the projection.
+            count = max(references.get(projection.alias_or_name, 0) - 1, 0) + order_copies.get(
+                idx, 0
+            )
             if count > 0:
                 for _ in projection.unalias().walk():
                     copies += count
@@ -195,9 +217,11 @@ def merge_ctes(
             outer_scope, inner_scope, leave_tables_isolated, from_or_join, table, scope_lookup
         ) and copy_budget.consume(outer_scope, inner_scope, alias):
             _rename_inner_sources(outer_scope, inner_scope, alias, scope_lookup)
+            merged_order = _prepare_order(outer_scope, inner_scope, alias)
             _merge_from(outer_scope, inner_scope, table, alias)
             _merge_expressions(outer_scope, inner_scope, alias)
-            _merge_order(outer_scope, inner_scope)
+            if merged_order is not None:
+                outer_scope.expression.set("order", merged_order)
             _merge_joins(outer_scope, inner_scope, from_or_join)
             _merge_where(outer_scope, inner_scope, from_or_join)
             _merge_hints(outer_scope, inner_scope)
@@ -235,9 +259,11 @@ def merge_derived_tables(
                 scope_lookup,
             ) and copy_budget.consume(outer_scope, inner_scope, alias):
                 _rename_inner_sources(outer_scope, inner_scope, alias, scope_lookup)
+                merged_order = _prepare_order(outer_scope, inner_scope, alias)
                 _merge_from(outer_scope, inner_scope, subquery, alias)
                 _merge_expressions(outer_scope, inner_scope, alias)
-                _merge_order(outer_scope, inner_scope)
+                if merged_order is not None:
+                    outer_scope.expression.set("order", merged_order)
                 _merge_joins(outer_scope, inner_scope, from_or_join)
                 _merge_where(outer_scope, inner_scope, from_or_join)
                 _merge_hints(outer_scope, inner_scope)
@@ -602,6 +628,105 @@ def _mergeable(
             ):
                 return False
 
+    def _order_blocks_merge(
+        projections: dict[str, exp.Expr],
+        window_aliases: set[str],
+        number_literal_aliases: set[str],
+        volatile_aliases: set[str],
+    ) -> bool:
+        inner_order = inner_select.args.get("order")
+        if not inner_order:
+            return False
+
+        # Aggregates or SRFs in ORDER BY affect row count (e.g. ORDER BY COUNT(*) on empty input).
+        if find_in_scope(inner_order, exp.AggFunc, *exp.SET_RETURNING_FUNCTIONS):
+            return True
+
+        # Outer DISTINCT ON without its own ORDER BY depends on the inner ORDER BY to pick rows.
+        outer_distinct = outer_args.get("distinct")
+        if (
+            isinstance(outer_distinct, exp.Distinct)
+            and outer_distinct.args.get("on")
+            and not outer_args.get("order")
+        ):
+            return True
+
+        if not _should_merge_order(outer_scope):
+            return False
+
+        # Window functions directly in ORDER BY depend on the inner row set before outer filtering.
+        outer_select = t.cast(exp.Select, outer)
+        if find_in_scope(inner_order, exp.Window) and (
+            any(
+                outer_args.get(arg)
+                for arg in ("where", "qualify", "sample", "prewhere", "laterals", "joins")
+            )
+            or any(find_in_scope(s, *exp.SET_RETURNING_FUNCTIONS) for s in outer_select.selects)
+        ):
+            return True
+
+        # ORDER BY ALL sorts by all inner projections in order; outer may project different columns.
+        if any(
+            isinstance(ordered.this, exp.Var) and ordered.this.name.upper() == "ALL"
+            for ordered in inner_order.expressions
+        ):
+            return True
+
+        preserved = _outer_preserved_aliases(outer_select, inner_name)
+        outer_alias_names = {s.alias_or_name for s in outer_select.selects if s.alias_or_name}
+        inner_alias_counts = Counter(
+            s.alias_or_name for s in inner_select.selects if s.alias_or_name
+        )
+        outer_ref_names = {c.name for c in outer_scope.source_columns(inner_name)}
+
+        # Subqueries inside ORDER BY can correlate to inner aliases; block if any bare column
+        # inside a nested query matches an unpreserved inner alias or outer alias.
+        for query in inner_order.find_all(*exp.UNWRAPPED_QUERIES):
+            for col in query.find_all(exp.Column):
+                if not col.table and (
+                    (col.name in projections and col.name not in preserved)
+                    or col.name in outer_alias_names
+                ):
+                    return True
+
+        seen_volatile_order: set[str] = set()
+
+        def _target_uninlineable(name: str, target: exp.Expr) -> bool:
+            if name in window_aliases or name in number_literal_aliases:
+                return True
+            if name in volatile_aliases and (
+                name in outer_ref_names or name in seen_volatile_order
+            ):
+                return True
+            if name in volatile_aliases:
+                seen_volatile_order.add(name)
+            return any(not c.table for c in find_all_in_scope(target, exp.Column))
+
+        for ordered in inner_order.expressions:
+            if isinstance(ordered.this, exp.Literal) and ordered.this.is_int:
+                pos = int(ordered.this.to_py())
+                if pos < 1 or pos > len(inner_select.selects):
+                    return True
+                proj = inner_select.selects[pos - 1]
+                if _target_uninlineable(proj.alias_or_name, proj.unalias()):
+                    return True
+
+        for col in find_all_in_scope(inner_order, exp.Column):
+            if col.table:
+                continue
+            name = col.name
+            if name in projections:
+                if inner_alias_counts[name] > 1:
+                    return True
+                if name in preserved:
+                    continue
+                if _target_uninlineable(name, projections[name].unalias()):
+                    return True
+            elif name in outer_alias_names:
+                return True
+
+        return False
+
     return (
         not _constant_projection_empties_group_by_all(column_free_aliases)
         and not _outer_select_joins_on_inner_select_join(projections)
@@ -609,6 +734,9 @@ def _mergeable(
         and not _literal_group_unmergeable(number_literal_aliases)
         and not _literal_in_order_by(number_literal_aliases)
         and not _outer_join_blocks_merge(projections)
+        and not _order_blocks_merge(
+            projections, window_aliases, number_literal_aliases, volatile_aliases
+        )
         and not (inner_scope.is_cte and _is_recursive())
     )
 
@@ -943,28 +1071,66 @@ def _merge_where(outer_scope: Scope, inner_scope: Scope, from_or_join: FromOrJoi
     t.cast(exp.Select, expression).where(where.this, copy=False)
 
 
-def _merge_order(outer_scope: Scope, inner_scope: Scope) -> None:
-    """
-    Merge ORDER clause of inner query into outer query.
+def _should_merge_order(outer_scope: Scope) -> bool:
+    outer = outer_scope.expression
+    return not (
+        any(outer.args.get(arg) for arg in ("group", "distinct", "having", "order"))
+        or len(outer_scope.selected_sources) != 1
+        or any(find_in_scope(expression, exp.AggFunc) for expression in outer.expressions)
+    )
 
-    Args:
-        outer_scope (sqlglot.optimizer.scope.Scope)
-        inner_scope (sqlglot.optimizer.scope.Scope)
+
+def _outer_preserved_aliases(outer: exp.Select, inner_name: str) -> set[str]:
+    counts = Counter(s.alias_or_name for s in outer.selects if s.alias_or_name)
+    preserved: set[str] = set()
+    for s in outer.selects:
+        name = s.alias_or_name
+        if not name or counts[name] != 1:
+            continue
+        unaliased = s.unalias()
+        if (
+            isinstance(unaliased, exp.Column)
+            and unaliased.table == inner_name
+            and unaliased.name == name
+        ):
+            preserved.add(name)
+    return preserved
+
+
+def _prepare_order(outer_scope: Scope, inner_scope: Scope, alias: str) -> exp.Order | None:
+    """
+    Resolve inner ORDER BY aliases and ordinals before inner projections are merged into outer.
     """
     inner_order = inner_scope.expression.args.get("order")
-    if not inner_order:
-        return
+    if not inner_order or not _should_merge_order(outer_scope):
+        return None
 
-    if (
-        any(
-            outer_scope.expression.args.get(arg) for arg in ["group", "distinct", "having", "order"]
-        )
-        or len(outer_scope.selected_sources) != 1
-        or any(expression.find(exp.AggFunc) for expression in outer_scope.expression.expressions)
-    ):
-        return
+    inner_select = t.cast(exp.Select, inner_scope.expression)
+    outer_select = t.cast(exp.Select, outer_scope.expression)
+    preserved = _outer_preserved_aliases(outer_select, alias)
+    inner_projections = {
+        s.alias_or_name: s.unalias() for s in inner_select.selects if s.alias_or_name
+    }
 
-    outer_scope.expression.set("order", inner_order)
+    for ordered in inner_order.expressions:
+        if isinstance(ordered.this, exp.Literal) and ordered.this.is_int:
+            pos = int(ordered.this.to_py())
+            if 1 <= pos <= len(inner_select.selects):
+                ordered.set("this", inner_select.selects[pos - 1].unalias().copy())
+
+    for col in list(find_all_in_scope(inner_order, exp.Column)):
+        if col.table:
+            continue
+        name = col.name
+        if name in preserved or name not in inner_projections:
+            continue
+        target = inner_projections[name]
+        replacement = target.copy()
+        if _must_wrap(target, col):
+            replacement = exp.paren(replacement, copy=False)
+        col.replace(replacement)
+
+    return inner_order
 
 
 def _merge_hints(outer_scope: Scope, inner_scope: Scope) -> None:
