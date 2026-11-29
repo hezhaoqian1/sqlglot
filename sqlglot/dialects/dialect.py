@@ -15,7 +15,7 @@ from builtins import type as Type
 from sqlglot import exp
 from sqlglot.dialects import DIALECT_MODULE_NAMES
 from sqlglot.errors import ParseError, TokenError
-from sqlglot.generator import Generator, unsupported_args
+from sqlglot.generator import _DISPATCH_CACHE, Generator, unsupported_args
 from sqlglot.expressions import apply_index_offset
 from sqlglot.helper import (
     AutoName,
@@ -362,6 +362,8 @@ class _Dialect(type):
                     gen_cls.TRANSFORMS = gen_cls.TRANSFORMS.copy()
                 for part in unsupported:
                     gen_cls.TRANSFORMS.pop(part, None)
+                for cached_cls in [c for c in _DISPATCH_CACHE if issubclass(c, gen_cls)]:
+                    _DISPATCH_CACHE.pop(cached_cls, None)
 
         klass.QUOTE_START, klass.QUOTE_END = list(klass.tokenizer_class._QUOTES.items())[0]
         klass.IDENTIFIER_START, klass.IDENTIFIER_END = list(
