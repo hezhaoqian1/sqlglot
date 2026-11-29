@@ -26,9 +26,12 @@ def optimize_joins(expression: E) -> E:
 
         references: dict[str, list[exp.Join]] = {}
         cross_joins: list[tuple[str, exp.Join]] = []
+        dag: dict[str, set[str]] = {}
 
         for join in joins:
+            join_name = join.alias_or_name
             tables = other_table_names(join)
+            dag[join_name] = tables
 
             if tables:
                 for table in tables:
@@ -39,7 +42,7 @@ def optimize_joins(expression: E) -> E:
                 or join.args.get("using")
                 or _is_correlated_join_source(join)
             ):
-                cross_joins.append((join.alias_or_name, join))
+                cross_joins.append((join_name, join))
 
         for name, join in cross_joins:
             for dep in references.get(name, []):
@@ -55,13 +58,38 @@ def optimize_joins(expression: E) -> E:
                     if len(other_table_names(dep)) < 2:
                         continue
 
+                    matching: list[exp.Expr] = []
+                    remaining: list[exp.Expr] = []
                     for predicate in on.flatten():
                         if name in _in_scope_table_names(predicate):
-                            predicate.replace(exp.true())
-                            predicate = exp._combine(
-                                [join.args.get("on"), predicate], exp.And, copy=False
-                            )
-                            join.on(predicate, append=False, copy=False)
+                            matching.append(predicate)
+                        else:
+                            remaining.append(predicate)
+
+                    if not matching:
+                        continue
+
+                    dep_name = dep.alias_or_name
+                    new_name_deps = set(dag[name])
+                    for predicate in matching:
+                        new_name_deps |= _in_scope_table_names(predicate, name)
+
+                    new_dep_deps: set[str] = set()
+                    for predicate in remaining:
+                        new_dep_deps |= _in_scope_table_names(predicate, dep_name)
+
+                    if _creates_cycle(dag, name, new_name_deps, dep_name, new_dep_deps):
+                        continue
+
+                    for predicate in matching:
+                        predicate.replace(exp.true())
+                        predicate = exp._combine(
+                            [join.args.get("on"), predicate], exp.And, copy=False
+                        )
+                        join.on(predicate, append=False, copy=False)
+
+                    dag[name] = new_name_deps
+                    dag[dep_name] = new_dep_deps
 
     expression = reorder_joins(expression)
     expression = normalize(expression)
@@ -143,6 +171,28 @@ def _in_scope_table_names(expression: exp.Expr, exclude: str = "") -> set[str]:
 def other_table_names(join: exp.Join) -> set[str]:
     on = join.args.get("on")
     return _in_scope_table_names(on, join.alias_or_name) if on else set()
+
+
+def _creates_cycle(
+    dag: dict[str, set[str]],
+    source: str,
+    source_deps: set[str],
+    dep: str,
+    dep_deps: set[str],
+) -> bool:
+    stack = list(source_deps)
+    visited: set[str] = set()
+    while stack:
+        curr = stack.pop()
+        if curr == source:
+            return True
+        if curr in visited:
+            continue
+        visited.add(curr)
+        next_deps = dep_deps if curr == dep else dag.get(curr)
+        if next_deps:
+            stack.extend(next_deps)
+    return False
 
 
 def _is_comma_join(join: exp.Join) -> bool:
