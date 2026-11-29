@@ -353,8 +353,15 @@ class _Dialect(type):
         gen_cls = klass.generator_class
         supported = getattr(gen_cls, "SUPPORTED_JSON_PATH_PARTS", None)
         if isinstance(supported, set):
-            for part in ALL_JSON_PATH_PARTS - supported:
-                gen_cls.TRANSFORMS.pop(part, None)
+            unsupported = ALL_JSON_PATH_PARTS - supported
+            if unsupported and any(part in gen_cls.TRANSFORMS for part in unsupported):
+                if "TRANSFORMS" not in gen_cls.__dict__ or any(
+                    gen_cls.TRANSFORMS is getattr(base, "TRANSFORMS", None)
+                    for base in gen_cls.__mro__[1:]
+                ):
+                    gen_cls.TRANSFORMS = gen_cls.TRANSFORMS.copy()
+                for part in unsupported:
+                    gen_cls.TRANSFORMS.pop(part, None)
 
         klass.QUOTE_START, klass.QUOTE_END = list(klass.tokenizer_class._QUOTES.items())[0]
         klass.IDENTIFIER_START, klass.IDENTIFIER_END = list(
