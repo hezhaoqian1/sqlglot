@@ -19,7 +19,6 @@ from sqlglot.dialects.dialect import (
     unit_to_var,
 )
 from sqlglot.helper import seq_get
-from sqlglot.optimizer.scope import find_in_scope
 from sqlglot.parsers.tsql import OPTIONS_THAT_REQUIRE_EQUAL
 from sqlglot.time import format_time
 from collections import defaultdict
@@ -63,18 +62,16 @@ def _sha2_sql(self: TSQLGenerator, expression: exp.SHA2 | exp.SHA2Digest) -> str
 
 def _string_agg_sql(self: TSQLGenerator, expression: exp.GroupConcat) -> str:
     this = expression.this
-    distinct = find_in_scope(expression, exp.Distinct)
-    if distinct:
-        # exp.Distinct can appear below an exp.Order or an exp.GroupConcat expression
-        self.unsupported("T-SQL STRING_AGG doesn't support DISTINCT.")
-        this = distinct.pop().expressions[0]
-
     order = ""
-    if isinstance(expression.this, exp.Order):
-        if expression.this.this:
-            this = expression.this.this.pop()
+    if isinstance(this, exp.Order):
+        order_expr = this
+        this = order_expr.this.pop() if order_expr.this else None
         # Order has a leading space
-        order = f" WITHIN GROUP ({self.sql(expression.this)[1:]})"
+        order = f" WITHIN GROUP ({self.sql(order_expr)[1:]})"
+
+    if isinstance(this, exp.Distinct):
+        self.unsupported("T-SQL STRING_AGG doesn't support DISTINCT.")
+        this = seq_get(this.expressions, 0)
 
     separator = expression.args.get("separator") or exp.Literal.string(",")
     return f"STRING_AGG({self.format_args(this, separator)}){order}"
