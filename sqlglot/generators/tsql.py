@@ -37,10 +37,10 @@ SET_OP_MODIFIERS = ("limit", "offset", "order", "for_", "options")
 
 
 def _format_sql(self: TSQLGenerator, expression: exp.NumberToStr | exp.TimeToStr) -> str:
-    fmt = expression.args["format"]
+    fmt = expression.args.get("format")
 
     if not isinstance(expression, exp.NumberToStr):
-        if fmt.is_string:
+        if fmt and fmt.is_string:
             from sqlglot.dialects.tsql import TSQL
 
             mapped_fmt = format_time(fmt.name, TSQL.INVERSE_TIME_MAPPING)
@@ -414,38 +414,46 @@ class TSQLGenerator(generator.Generator):
 
     def splitpart_sql(self, expression: exp.SplitPart) -> str:
         this = expression.this
-        split_count = len(this.name.split("."))
         delimiter = expression.args.get("delimiter")
         part_index = expression.args.get("part_index")
 
         if (
-            not all(isinstance(arg, exp.Literal) for arg in (this, delimiter, part_index))
-            or (delimiter and delimiter.name != ".")
-            or not part_index
-            or split_count > 4
+            not (
+                this
+                and this.is_string
+                and delimiter
+                and delimiter.is_string
+                and delimiter.name == "."
+                and isinstance(part_index, exp.Literal)
+                and part_index.is_int
+            )
+            or (split_count := len(this.name.split("."))) > 4
+            or not isinstance(part_index_val := part_index.to_py(), int)
+            or not (1 <= part_index_val <= split_count + 1)
         ):
             self.unsupported(
                 "SPLIT_PART can be transpiled to PARSENAME only for '.' delimiter and literal values"
             )
             return ""
 
-        return self.func(
-            "PARSENAME", this, exp.Literal.number(split_count + 1 - part_index.to_py())
-        )
+        return self.func("PARSENAME", this, exp.Literal.number(split_count + 1 - part_index_val))
 
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return self.func("DATEPART", "WEEKDAY", expression.this)
 
     def extract_sql(self, expression: exp.Extract) -> str:
-        if expression.args.get("uses_session_timezone") and expression.expression.is_type(
-            exp.DType.TIMESTAMPTZ
+        if (
+            expression.args.get("uses_session_timezone")
+            and expression.this
+            and expression.expression
+            and expression.expression.is_type(exp.DType.TIMESTAMPTZ)
         ):
             self.unsupported(
                 f"Extracting {expression.this.name.upper()} from TIMESTAMPTZ depends on the source session time zone. "
                 "Use AT TIME ZONE on the input to make the time zone explicit."
             )
 
-        if expression.args.get("zero_based_dow"):
+        if expression.args.get("zero_based_dow") and expression.expression:
             # The earliest SQL Server date was a Monday, so the dividend is always positive.
             days = exp.DateDiff(
                 this=exp.cast(expression.expression, exp.DType.DATE, dialect=self.dialect),
@@ -456,13 +464,17 @@ class TSQLGenerator(generator.Generator):
         else:
             part = expression.this
             name = ""
-            if not expression.args.get("date_part") or isinstance(part, (exp.Var, exp.Literal)):
+            if part and (
+                not expression.args.get("date_part") or isinstance(part, (exp.Var, exp.Literal))
+            ):
                 name = part.name.upper()
             if name != "DOY":
                 return self.func(
                     "DATEPART", DATE_PART_UNMAPPING.get(name) or part, expression.expression
                 )
-            result = exp.DayOfYear(this=expression.expression.copy())
+            result = exp.DayOfYear(
+                this=expression.expression.copy() if expression.expression else None
+            )
 
         if expression.type and not expression.is_type(exp.DType.INT, exp.DType.UNKNOWN):
             result = exp.cast(result, expression.type, copy=False)

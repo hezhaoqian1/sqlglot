@@ -175,7 +175,10 @@ def _build_format(args: list) -> exp.NumberToStr | exp.TimeToStr:
 
 
 def _build_eomonth(args: list) -> exp.LastDay:
-    date = exp.TsOrDsToDate(this=seq_get(args, 0))
+    if not args:
+        return exp.LastDay()
+
+    date = exp.TsOrDsToDate(this=args[0])
     month_lag = seq_get(args, 1)
 
     if month_lag is None:
@@ -188,6 +191,9 @@ def _build_eomonth(args: list) -> exp.LastDay:
 
 
 def _build_hashbytes(args: list) -> exp.Expr:
+    if len(args) != 2:
+        return exp.func("HASHBYTES", *args)
+
     kind, data = args
     kind = kind.name.upper() if kind.is_string else ""
 
@@ -210,25 +216,34 @@ def _build_date_delta(
 ) -> t.Callable[[list], E]:
     def _builder(args: list) -> E:
         unit = seq_get(args, 0)
-        if unit and unit_mapping:
-            unit = exp.var(unit_mapping.get(unit.name.lower(), unit.name))
+        if unit and unit_mapping and (unit_name := unit_mapping.get(unit.name.lower(), unit.name)):
+            unit = exp.var(unit_name)
 
         start_date = seq_get(args, 1)
+        end_date = seq_get(args, 2)
         if start_date and start_date.is_number:
             # Numeric types are valid DATETIME values
             if start_date.is_int:
-                adds = DEFAULT_START_DATE + datetime.timedelta(days=start_date.to_py())
-                start_date = exp.Literal.string(adds.strftime("%F"))
-            else:
-                # We currently don't handle float values, i.e. they're not converted to equivalent DATETIMEs.
-                # This is not a problem when generating T-SQL code, it is when transpiling to other dialects.
-                return exp_class(
-                    this=seq_get(args, 2), expression=start_date, unit=unit, big_int=big_int
-                )
+                try:
+                    adds = DEFAULT_START_DATE + datetime.timedelta(days=start_date.to_py())
+                except OverflowError:
+                    pass
+                else:
+                    start_date = exp.Literal.string(adds.strftime("%F"))
+                    return exp_class(
+                        this=exp.TimeStrToTime(this=end_date) if end_date else None,
+                        expression=exp.TimeStrToTime(this=start_date),
+                        unit=unit,
+                        big_int=big_int,
+                    )
+
+            # We currently don't handle float or out-of-range integer values, i.e. they're not converted to equivalent DATETIMEs.
+            # This is not a problem when generating T-SQL code, it is when transpiling to other dialects.
+            return exp_class(this=end_date, expression=start_date, unit=unit, big_int=big_int)
 
         return exp_class(
-            this=exp.TimeStrToTime(this=seq_get(args, 2)),
-            expression=exp.TimeStrToTime(this=start_date),
+            this=exp.TimeStrToTime(this=end_date) if end_date else None,
+            expression=exp.TimeStrToTime(this=start_date) if start_date else None,
             unit=unit,
             big_int=big_int,
         )
@@ -283,17 +298,23 @@ def _build_with_arg_as_text(
 # https://learn.microsoft.com/en-us/sql/t-sql/functions/parsename-transact-sql?view=sql-server-ver16
 def _build_parsename(args: list) -> exp.SplitPart | exp.Anonymous:
     # PARSENAME(...) will be stored into exp.SplitPart if:
-    # - All args are literals
-    # - The part index (2nd arg) is <= 4 (max valid value, otherwise TSQL returns NULL)
-    if len(args) == 2 and all(isinstance(arg, exp.Literal) for arg in args):
+    # - All args are literals (string object_name and int object_piece)
+    # - Both split_count and part_index are <= 4 and 0 <= part_index <= split_count
+    #   (so the converted 1-based SPLIT_PART index is strictly positive)
+    if len(args) == 2 and args[0].is_string and isinstance(args[1], exp.Literal) and args[1].is_int:
         this = args[0]
         part_index = args[1]
         split_count = len(this.name.split("."))
-        if split_count <= 4:
+        part_index_val = part_index.to_py()
+        if (
+            split_count <= 4
+            and isinstance(part_index_val, int)
+            and 0 <= part_index_val <= split_count
+        ):
             return exp.SplitPart(
                 this=this,
                 delimiter=exp.Literal.string("."),
-                part_index=exp.Literal.number(split_count + 1 - part_index.to_py()),
+                part_index=exp.Literal.number(split_count + 1 - part_index_val),
             )
 
     return exp.Anonymous(this="PARSENAME", expressions=args)
@@ -510,7 +531,7 @@ class TSQLParser(parser.Parser):
 
     def _parse_datepart(self) -> exp.Extract:
         this = self._parse_var(tokens=[TokenType.IDENTIFIER])
-        expression = self._match(TokenType.COMMA) and self._parse_bitwise()
+        expression = self._parse_bitwise() if self._match(TokenType.COMMA) else None
         name = map_date_part(this, self.dialect)
 
         return self.expression(exp.Extract(this=name, expression=expression))
@@ -718,7 +739,7 @@ class TSQLParser(parser.Parser):
         table = isinstance(into, exp.Into) and into.find(exp.Table)
         if isinstance(table, exp.Table):
             table_identifier = table.this
-            if table_identifier.args.get("temporary"):
+            if table_identifier and table_identifier.args.get("temporary"):
                 # Promote the temporary property from the Identifier to the Into expression
                 t.cast(exp.Into, into).set("temporary", True)
 
