@@ -4,7 +4,11 @@ from collections import Counter
 import typing as t
 
 from sqlglot import expressions as exp
-from sqlglot.optimizer.helpers import is_auto_grouping_element
+from sqlglot.optimizer.helpers import (
+    comma_join_has_tighter_follower,
+    is_auto_grouping_element,
+    is_comma_join,
+)
 from sqlglot.optimizer.normalize import normalized
 from sqlglot.optimizer.scope import Scope, find_in_scope, traverse_scope
 
@@ -93,7 +97,7 @@ def _should_eliminate_join(scope: Scope, join: exp.Join, alias: str) -> bool:
     if isinstance(join.this, exp.Subquery) and inner_source.expression is not join.this.unnest():
         return False
 
-    if _has_source_modifiers(join, inner_source):
+    if _has_source_modifiers(join, inner_source) or _has_blocking_following_join(join):
         return False
 
     return not _join_is_used(scope, join, alias, inner_source) and (
@@ -120,6 +124,28 @@ def _should_eliminate_join(scope: Scope, join: exp.Join, alias: str) -> bool:
 def _has_with_fill(expr: exp.Expr) -> bool:
     order = expr.args.get("order")
     return bool(order and find_in_scope(order, exp.WithFill))
+
+
+def _has_blocking_following_join(join: exp.Join) -> bool:
+    if is_comma_join(join) and comma_join_has_tighter_follower(join):
+        return True
+
+    parent = join.parent
+    if parent is None:
+        return False
+
+    siblings: list[exp.Join] = parent.args.get("joins") or []
+    idx = next((i for i, sibling in enumerate(siblings) if sibling is join), None)
+    if idx is None:
+        return False
+
+    for follower in siblings[idx + 1 :]:
+        if is_comma_join(follower):
+            break
+        if follower.method == "NATURAL" or follower.args.get("using"):
+            return True
+
+    return False
 
 
 def _has_source_modifiers(join: exp.Join, inner_source: Scope) -> bool:
