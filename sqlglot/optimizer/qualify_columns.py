@@ -10,7 +10,7 @@ from sqlglot.dialects.dialect import AliasPrecedence, Dialect, DialectType, Usin
 from sqlglot.errors import OptimizeError, highlight_sql
 from sqlglot.helper import tsort
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.helpers import is_implicit_group_by_all
+from sqlglot.optimizer.helpers import is_comma_join, is_implicit_group_by_all
 from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import (
     Scope,
@@ -235,8 +235,10 @@ def _pop_table_column_aliases(derived_tables: Iterable[exp.Expr]) -> None:
             table_alias.set("columns", None)
 
 
-def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], list[str]]:
-    columns = {}
+def _expand_using(
+    scope: Scope, resolver: Resolver
+) -> tuple[dict[str, list[dict[str, t.Any]]], list[str]]:
+    columns: dict[str, str] = {}
 
     def _update_source_columns(source_name: str) -> None:
         for column_name in resolver.get_source_columns(source_name):
@@ -253,8 +255,9 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
     if names and not ordered:
         raise OptimizeError(f"Joins {names} missing source table {scope.expression}")
 
-    # Mapping of automatically joined column names to an ordered set of source names (dict).
-    column_tables: dict[str, dict[str, t.Any]] = {}
+    # Mapping of automatically joined column names to a list of per-comma-group ordered sets of
+    # source names (dict), so independent comma-separated USING/NATURAL groups never merge.
+    column_tables: dict[str, list[dict[str, t.Any]]] = {}
 
     # USING columns to list first in star expansion, each join's columns preceding those of earlier
     # joins; empty when they keep their position
@@ -269,26 +272,39 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
     column_order = resolver.dialect.USING_COLUMN_ORDER
     move_using_columns = column_order is not UsingColumnOrder.IN_PLACE
 
-    for i, join in enumerate(joins):
-        source_table = ordered[-1]
+    group_ordered = list(ordered)
+    group_column_tables: dict[str, dict[str, t.Any]] = {}
+    group_using_columns: list[str] = []
+    group_join_index = 0
+
+    for join in joins:
+        join_table = join.alias_or_name
+        if is_comma_join(join):
+            # `,` has lower precedence than JOIN, so `a, b JOIN c USING (k)` is `a, (b JOIN c USING (k))`.
+            # Reset LHS scope state at each comma-join boundary so preceding comma-group tables never
+            # leak into subsequent USING/NATURAL joins, and keep USING columns in place after a comma.
+            move_using_columns = False
+            columns.clear()
+            root_table = join_table or (join.this.unnest().alias_or_name if join.this else "")
+            group_ordered = [root_table] if root_table else []
+            group_column_tables = {}
+            group_using_columns = []
+            group_join_index = 0
+            continue
+
+        source_table = group_ordered[-1] if group_ordered else ""
         if source_table:
             _update_source_columns(source_table)
 
-        join_table = join.alias_or_name
-        ordered.append(join_table)
-
+        group_ordered.append(join_table)
         join_columns = resolver.get_source_columns(join_table)
+        current_join_index = group_join_index
+        group_join_index += 1
+
+        # The order in which the current comma group's left side outputs its columns
+        left_columns = group_using_columns + [c for c in columns if c not in group_using_columns]
 
         using = join.args.get("using")
-        if not (using or join.args.get("on") or join.method or join.side or join.kind):
-            # `,` has lower precedence than JOIN, so `a, b JOIN c USING (k)` is `a, (b JOIN c USING (k))`
-            # and k should only move ahead of b's columns, not a's. That isn't modeled, so after a comma
-            # join the USING columns stay in place
-            move_using_columns = False
-
-        # The order in which the left side outputs its columns
-        left_columns = using_columns + [c for c in columns if c not in using_columns]
-
         if using is None and join.method == "NATURAL":
             # A NATURAL JOIN is a USING join over the columns common to both sides, in the
             # order the left side outputs them; when those can't be determined (unknown schema,
@@ -308,11 +324,14 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
         using_identifier_count = len(using)
         is_semi_or_anti_join = join.is_semi_or_anti_join
 
+        join_keys = [identifier.name for identifier in using]
+        if column_order is UsingColumnOrder.LEFT_TABLE:
+            join_keys = [name for name in left_columns if name in join_keys]
+        group_using_columns = join_keys + [
+            name for name in group_using_columns if name not in join_keys
+        ]
         if move_using_columns:
-            join_keys = [identifier.name for identifier in using]
-            if column_order is UsingColumnOrder.LEFT_TABLE:
-                join_keys = [name for name in left_columns if name in join_keys]
-            using_columns = join_keys + [name for name in using_columns if name not in join_keys]
+            using_columns = list(group_using_columns)
 
         for identifier in using:
             identifier = identifier.name
@@ -324,17 +343,17 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
 
             table = table or source_table
 
-            if tables := column_tables.get(identifier):
+            if tables := group_column_tables.get(identifier):
                 lhs: exp.Expr = exp.func(
                     "coalesce",
                     *[exp.column(identifier, table=t) for t in tables],
                 )
-            elif i == 0 or using_identifier_count == 1:
+            elif current_join_index == 0 or using_identifier_count == 1:
                 lhs = exp.column(identifier, table=table)
             else:
                 coalesce_columns = [
                     exp.column(identifier, table=t)
-                    for t in ordered[:-1]
+                    for t in group_ordered[:-1]
                     if identifier in resolver.get_source_columns(t)
                 ]
                 if len(coalesce_columns) > 1:
@@ -349,7 +368,10 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
             if not is_semi_or_anti_join:
                 # Set all values in the dict to None, because we only
                 # care about the key ordering
-                tables = column_tables.setdefault(identifier, {})
+                tables = group_column_tables.get(identifier)
+                if tables is None:
+                    tables = group_column_tables[identifier] = {}
+                    column_tables.setdefault(identifier, []).append(tables)
                 if table not in tables:
                     tables[table] = None
                 if join_table not in tables:
@@ -360,9 +382,39 @@ def _expand_using(scope: Scope, resolver: Resolver) -> tuple[dict[str, t.Any], l
 
     if column_tables:
         for column in scope.columns:
-            if not column.table and column.name in column_tables:
-                tables = column_tables[column.name]
-                coalesce_args = [exp.column(column.name, table=table) for table in tables]
+            if not column.table and (groups := column_tables.get(column.name)):
+                coalesce_tables: Iterable[str] | None = None
+                if (join_context := resolver._get_column_join_context(column)) is not None:
+                    group_sources = resolver._get_available_source_columns(
+                        join_context, join_group=True
+                    )
+                    matching = [
+                        visible
+                        for group in groups
+                        if len(visible := [src for src in group if src in group_sources]) >= 2
+                    ]
+                    if len(matching) == 1:
+                        coalesce_tables = matching[0]
+                    elif not matching and not any(
+                        column.name in cols for cols in group_sources.values()
+                    ):
+                        all_avail = resolver._get_available_source_columns(
+                            join_context, join_group=False
+                        )
+                        all_matching = [
+                            visible
+                            for group in groups
+                            if len(visible := [src for src in group if src in all_avail]) >= 2
+                        ]
+                        if len(all_matching) == 1:
+                            coalesce_tables = all_matching[0]
+                elif len(groups) == 1:
+                    coalesce_tables = groups[0]
+
+                if not coalesce_tables:
+                    continue
+
+                coalesce_args = [exp.column(column.name, table=table) for table in coalesce_tables]
                 replacement: exp.Expr = exp.func("coalesce", *coalesce_args)
 
                 if isinstance(column.parent, exp.Select):
@@ -645,7 +697,7 @@ def _expand_group_by(scope: Scope, dialect: Dialect) -> None:
 
 
 def _expand_order_by_and_distinct_on(
-    scope: Scope, resolver: Resolver, using_column_tables: dict[str, dict[str, t.Any]]
+    scope: Scope, resolver: Resolver, using_column_tables: dict[str, list[dict[str, t.Any]]]
 ) -> None:
     expression = scope.expression
 
@@ -682,16 +734,20 @@ def _expand_order_by_and_distinct_on(
             for node in (original,) if prefer_column else find_all_in_scope(original, exp.AggFunc):
                 for col in find_all_in_scope(node, exp.Column):
                     if not col.table:
-                        if prefer_column and (tables := using_column_tables.get(col.name)):
-                            if precedence == AliasPrecedence.SOURCE and any(
-                                col.name in resolver.get_source_columns(source)
-                                for source in scope.selected_sources
-                                if source not in tables
+                        if prefer_column and (groups := using_column_tables.get(col.name)):
+                            if len(groups) > 1 or (
+                                precedence == AliasPrecedence.SOURCE
+                                and any(
+                                    col.name in resolver.get_source_columns(source)
+                                    for source in scope.selected_sources
+                                    if source not in groups[0]
+                                )
                             ):
                                 raise OptimizeError(f"Ambiguous column: {col.name}")
                             col.replace(
                                 exp.func(
-                                    "coalesce", *[exp.column(col.name, table) for table in tables]
+                                    "coalesce",
+                                    *[exp.column(col.name, table) for table in groups[0]],
                                 )
                             )
                         elif table := resolver.get_table(col):
@@ -1276,7 +1332,7 @@ def _expand_struct_stars(expression: exp.Dot, dialect: Dialect) -> list[exp.Alia
 def _expand_stars(
     scope: Scope,
     resolver: Resolver,
-    using_column_tables: dict[str, t.Any],
+    using_column_tables: dict[str, list[dict[str, t.Any]]],
     using_columns: list[str],
     pseudocolumns: set[str],
     annotator: TypeAnnotator,
@@ -1315,7 +1371,7 @@ def _expand_stars(
         rename_columns: dict[int, dict[str, exp.Identifier]] = {}
         ilike_pattern: str | None = None
         is_unqualified_star = isinstance(expression, exp.Star)
-        coalesced_columns = set()
+        coalesced_columns: set[tuple[str, int]] = set()
 
         if is_unqualified_star:
             # Only a string literal ILIKE pattern can filter the expansion at optimization time
@@ -1462,19 +1518,24 @@ def _expand_stars(
                     continue
 
             for name in columns:
-                if name in columns_to_exclude or name in coalesced_columns:
+                if name in columns_to_exclude:
                     continue
                 if ilike_pattern and not re.fullmatch(ilike_pattern, name, re.IGNORECASE):
                     continue
-                if (
-                    is_unqualified_star
-                    and name in using_column_tables
-                    and table in using_column_tables[name]
-                ):
-                    coalesced_columns.add(name)
-                    # TODO (mypyc): use a separate variable to avoid reusing `tables` (list) with dict type
-                    using_tables = using_column_tables[name]
-                    coalesce_args = [exp.column(name, table=table) for table in using_tables]
+                using_tables = (
+                    next(
+                        (tables for tables in using_column_tables.get(name, ()) if table in tables),
+                        None,
+                    )
+                    if is_unqualified_star
+                    else None
+                )
+                if using_tables is not None:
+                    group_key = (name, id(using_tables))
+                    if group_key in coalesced_columns:
+                        continue
+                    coalesced_columns.add(group_key)
+                    coalesce_args = [exp.column(name, table=src) for src in using_tables]
 
                     selection = alias(exp.func("coalesce", *coalesce_args), alias=name, copy=False)
                 else:

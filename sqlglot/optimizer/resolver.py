@@ -7,6 +7,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import OptimizeError
 from sqlglot.helper import seq_get, SingleValuedMapping
+from sqlglot.optimizer.helpers import is_comma_join
 from sqlglot.optimizer.scope import Scope
 
 if t.TYPE_CHECKING:
@@ -65,12 +66,17 @@ class Resolver:
             # Fall-back case: If we couldn't find the `table_name` from ALL of the sources,
             # attempt to disambiguate the column based on other characteristics e.g if this column is in a join condition,
             # we may be able to disambiguate based on the source order.
-            try:
-                table_name = self._get_table_name_from_sources(
-                    column_name, self._get_available_source_columns(join_context)
-                )
-            except OptimizeError:
-                pass
+            # Try the current comma-join group first (ANSI precedence), then all preceding sources.
+            for join_group in (True, False):
+                try:
+                    table_name = self._get_table_name_from_sources(
+                        column_name,
+                        self._get_available_source_columns(join_context, join_group=join_group),
+                    )
+                except OptimizeError:
+                    pass
+                if table_name:
+                    break
 
         if (
             not table_name
@@ -398,13 +404,7 @@ class Resolver:
 
         pending_joins: list[exp.Join] = []
         for join in args["joins"][:stop_index]:
-            if join_group and not (
-                join.args.get("on")
-                or join.args.get("using")
-                or join.method
-                or join.side
-                or join.kind
-            ):
+            if join_group and is_comma_join(join):
                 sources.clear()
                 pending_joins.clear()
 
