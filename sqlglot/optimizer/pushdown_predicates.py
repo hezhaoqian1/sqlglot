@@ -4,7 +4,8 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 import typing as t
 
-from sqlglot import exp
+from sqlglot import Dialect, Schema, exp
+from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
     is_comma_join,
@@ -13,7 +14,6 @@ from sqlglot.optimizer.helpers import (
 from sqlglot.optimizer.normalize import normalized
 from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, Scope
 from sqlglot.optimizer.simplify import simplify
-from sqlglot import Dialect
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -102,7 +102,29 @@ WRAPPER_MODIFIER_KEYS = (
 )
 
 
-def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
+TEMPORAL_PREDICATE_NODES = (
+    exp.Interval,
+    exp.IntervalOp,
+    exp.DateTrunc,
+    exp.TimestampTrunc,
+    exp.TsOrDsToDate,
+    exp.AtTimeZone,
+)
+
+
+def _has_temporal_expression(condition: exp.Expr) -> bool:
+    return any(
+        isinstance(node, TEMPORAL_PREDICATE_NODES)
+        or (isinstance(node, exp.Cast) and node.to.is_type(*exp.DataType.TEMPORAL_TYPES))
+        for node in condition.walk()
+    )
+
+
+def pushdown_predicates(
+    expression: E,
+    dialect: DialectType = None,
+    schema: dict[str, object] | Schema | None = None,
+) -> E:
     """
     Rewrite sqlglot AST to pushdown predicates in FROMS and JOINS
 
@@ -115,6 +137,8 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
 
     Args:
         expression (sqlglot.Expr): expression to optimize
+        dialect: target dialect
+        schema: database schema for type-aware predicate simplification
     Returns:
         sqlglot.Expr: optimized expression
     """
@@ -125,6 +149,13 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
 
     dialect = Dialect.get_or_raise(dialect)
     unnest_requires_cross_join = isinstance(dialect, (Athena, Presto))
+    annotated = False
+
+    def maybe_annotate(condition: exp.Expr | None) -> None:
+        nonlocal annotated
+        if not annotated and condition and _has_temporal_expression(condition):
+            annotate_types(expression, schema=schema, dialect=dialect, overwrite_types=False)
+            annotated = True
 
     if root:
         scope_ref_count = root.ref_count()
@@ -194,6 +225,7 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
 
                 if pushdown_allowed:
                     join_groups = _build_join_groups(joins)
+                    maybe_annotate(where.this)
                     pushdown(
                         where.this,
                         selected_sources,
@@ -220,8 +252,10 @@ def pushdown_predicates(expression: E, dialect: DialectType = None) -> E:
                     continue
 
                 if name in scope.selected_sources:
+                    on = join.args.get("on")
+                    maybe_annotate(on)
                     pushdown(
-                        join.args.get("on"),
+                        on,
                         {name: scope.selected_sources[name]},
                         scope_ref_count,
                         dialect,

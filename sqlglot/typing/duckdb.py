@@ -56,6 +56,16 @@ def _annotate_floor_ceil(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
     return annotate_int_as_double(self, expression)
 
 
+def _annotate_unix_to_time(self: TypeAnnotator, expression: exp.UnixToTime) -> exp.Expr:
+    scale = expression.args.get("scale")
+    target_type = expression.args.get("target_type")
+    if scale in (exp.UnixToTime.MILLIS, exp.UnixToTime.MICROS) or (
+        target_type and target_type.this in (exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ)
+    ):
+        return self._set_type(expression, exp.DType.TIMESTAMP)
+    return self._set_type(expression, exp.DType.TIMESTAMPTZ)
+
+
 def _annotate_add_sub(self: TypeAnnotator, expression: exp.Add | exp.Sub) -> exp.Expr:
     self._annotate_binary(expression)
     left, right = expression.left, expression.right
@@ -150,6 +160,8 @@ EXPRESSION_METADATA = {
     exp.DateBin: {"annotator": lambda self, e: self._annotate_by_args(e, "expression")},
     exp.DateTrunc: {"annotator": _annotate_date_trunc},
     exp.TimestampTrunc: {"annotator": _annotate_date_trunc},
+    exp.CurrentTimestamp: {"returns": exp.DType.TIMESTAMPTZ},
+    exp.UnixToTime: {"annotator": _annotate_unix_to_time},
     exp.Localtimestamp: {"returns": exp.DType.TIMESTAMP},
     exp.ToDays: {"returns": exp.DType.INTERVAL},
     exp.TimeFromParts: {"returns": exp.DType.TIME},

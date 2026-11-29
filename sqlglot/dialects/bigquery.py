@@ -44,6 +44,7 @@ class BigQuery(Dialect):
     DEFAULT_NULL_TYPE = exp.DType.BIGINT
     PRIORITIZE_NON_LITERAL_TYPES = True
     ALIAS_POST_VERSION = False
+    TIMESTAMPTZ_IS_UTC = True
 
     # https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/string_functions#initcap
     INITCAP_DEFAULT_DELIMITER_CHARS = ' \t\n\r\f\v\\[\\](){}/|<>!?@"^#$&~_,.:;*%+\\-'

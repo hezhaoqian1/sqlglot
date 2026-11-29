@@ -818,6 +818,9 @@ class Dialect(metaclass=_Dialect):
     FOLD_MIXED_TEMPORAL_COMPARISONS = True
     """Whether to compare literals of different temporal types as datetimes during simplification."""
 
+    TIMESTAMPTZ_IS_UTC = False
+    """Whether TIMESTAMPTZ values are fixed-UTC without session timezone or DST (e.g. BigQuery TIMESTAMP)."""
+
     HAS_DISTINCT_ARRAY_CONSTRUCTORS = False
     """
     Whether the ARRAY constructor is context-sensitive, i.e in Redshift ARRAY[1, 2, 3] != ARRAY(1, 2, 3)

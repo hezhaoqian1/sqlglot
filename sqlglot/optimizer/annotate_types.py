@@ -141,6 +141,7 @@ def _build_coerces_to() -> dict[exp.DType, set[exp.DType]]:
         exp.DType.TIMESTAMPLTZ,
         exp.DType.TIMESTAMPTZ,
         exp.DType.TIMESTAMP,
+        exp.DType.TIMESTAMPNTZ,
         exp.DType.DATETIME,
         exp.DType.DATE,
     )
@@ -456,7 +457,9 @@ class TypeAnnotator:
             expr, children_annotated = stack.pop()
 
             if id(expr) in self._visited or (
-                not self._overwrite_types and expr.type and not expr.is_type(exp.DType.UNKNOWN)
+                not self._overwrite_types
+                and expr._type
+                and not expr._type.is_type(exp.DType.UNKNOWN)
             ):
                 continue  # We've already inferred the expression's type
 
@@ -1008,8 +1011,8 @@ class TypeAnnotator:
         return expression
 
     def _annotate_timeunit(
-        self, expression: exp.TimeUnit | exp.DateTrunc
-    ) -> exp.TimeUnit | exp.DateTrunc:
+        self, expression: exp.TimeUnit | exp.DateTrunc | exp.TimestampTrunc
+    ) -> exp.TimeUnit | exp.DateTrunc | exp.TimestampTrunc:
         datatype: exp.DataType | exp.DType
         if expression.this.type.this in exp.DataType.TEXT_TYPES:
             datatype = _coerce_date_literal(expression.this, expression.unit)
@@ -1112,10 +1115,16 @@ class TypeAnnotator:
             if query.args.get("kind") == "STRUCT":
                 self._set_type(expression, query.meta_get("query_type"))
                 return expression
-            selects = query.selects
-            if len(selects) == 1:
-                self._set_type(expression, selects[0].type)
-                return expression
+            if isinstance(query, exp.SetOperation):
+                columns = self._get_setop_column_types(query)
+                if len(columns) == 1:
+                    self._set_type(expression, columns[0][1])
+                    return expression
+            else:
+                selects = query.selects
+                if len(selects) == 1:
+                    self._set_type(expression, selects[0].type)
+                    return expression
 
         self._set_type(expression, exp.DType.UNKNOWN)
         return expression

@@ -404,6 +404,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.DateAdd,
             exp.DateSub,
             exp.DateTrunc,
+            exp.TimestampTrunc,
         }
     },
     **{

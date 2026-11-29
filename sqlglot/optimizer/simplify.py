@@ -462,9 +462,99 @@ def _is_date_literal(expression: exp.Expr) -> bool:
     return extract_date(expression) is not None
 
 
+def _is_zoned_type(dtype: exp.DataType | None, dialect: Dialect) -> bool:
+    if not dtype:
+        return False
+    if dtype.is_type(exp.DType.TIMESTAMPLTZ, exp.DType.TIMETZ):
+        return True
+    if not dialect.TIMESTAMPTZ_IS_UTC and dtype.is_type(exp.DType.TIMESTAMPTZ):
+        return True
+    return dtype.is_type(*exp.DataType.TEMPORAL_TYPES) and any(
+        p.is_string or (isinstance(p, exp.DataTypeParam) and p.this.is_string)
+        for p in dtype.expressions
+    )
+
+
+_ZONED_WRAPPERS = (
+    exp.IntervalOp,
+    exp.Min,
+    exp.Max,
+    exp.FirstValue,
+    exp.LastValue,
+    exp.Window,
+)
+_ZONED_MULTI_ARG_FUNCS = (exp.Coalesce, exp.Greatest, exp.Least)
+
+
+def _is_zoned_temporal(expression: exp.Expr | None, dialect: Dialect) -> bool:
+    if expression is None:
+        return False
+    if _is_zoned_type(expression.type, dialect):
+        return True
+    if isinstance(expression, (exp.Paren, exp.Alias)):
+        return _is_zoned_temporal(expression.this, dialect)
+    if isinstance(expression, exp.Cast):
+        return _is_zoned_type(expression.to, dialect) or _is_zoned_temporal(
+            expression.this, dialect
+        )
+    if isinstance(expression, exp.TsOrDsToDate):
+        return _is_zoned_temporal(expression.this, dialect)
+    if isinstance(expression, exp.AtTimeZone):
+        return not expression.type or expression.is_type(exp.DType.UNKNOWN)
+    if isinstance(expression, exp.Literal) and expression.is_string:
+        parsed = cast_as_datetime(expression.name)
+        return parsed is not None and parsed.tzinfo is not None
+
+    if expression.type and not expression.is_type(exp.DType.UNKNOWN):
+        return False
+
+    if isinstance(expression, exp.Subquery):
+        return _is_zoned_temporal(expression.this, dialect)
+    if isinstance(expression, exp.Select):
+        return len(expression.selects) == 1 and _is_zoned_temporal(expression.selects[0], dialect)
+    if isinstance(expression, exp.SetOperation):
+        return _is_zoned_temporal(expression.this, dialect) or _is_zoned_temporal(
+            expression.expression, dialect
+        )
+    if isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)):
+        return bool(expression.args.get("zone")) or _is_zoned_temporal(expression.this, dialect)
+    if isinstance(expression, _ZONED_WRAPPERS):
+        return _is_zoned_temporal(expression.this, dialect)
+    if isinstance(expression, (exp.Lead, exp.Lag)):
+        return _is_zoned_temporal(expression.this, dialect) or _is_zoned_temporal(
+            expression.args.get("default"), dialect
+        )
+    if isinstance(expression, (exp.Add, exp.Sub)):
+        return any(
+            _is_zoned_temporal(op, dialect)
+            for op in (expression.this, expression.expression)
+            if not isinstance(op, exp.Interval)
+        )
+    if isinstance(expression, _ZONED_MULTI_ARG_FUNCS):
+        return _is_zoned_temporal(expression.this, dialect) or any(
+            _is_zoned_temporal(arg, dialect) for arg in expression.expressions
+        )
+    if isinstance(expression, exp.Nullif):
+        return _is_zoned_temporal(expression.this, dialect) or _is_zoned_temporal(
+            expression.expression, dialect
+        )
+    if isinstance(expression, exp.If):
+        return _is_zoned_temporal(expression.args.get("true"), dialect) or _is_zoned_temporal(
+            expression.args.get("false"), dialect
+        )
+    if isinstance(expression, exp.Case):
+        return _is_zoned_temporal(expression.args.get("default"), dialect) or any(
+            _is_zoned_temporal(if_expr.args.get("true"), dialect)
+            for if_expr in expression.args.get("ifs") or ()
+        )
+    return False
+
+
 def _comparable_datetimes(
     a: exp.Expr, b: exp.Expr, dialect: Dialect
 ) -> tuple[datetime, datetime] | None:
+    if _is_zoned_temporal(a, dialect) or _is_zoned_temporal(b, dialect):
+        return None
     left = cast_as_datetime(extract_date(a, for_comparison=True))
     if left is None or left.tzinfo is not None:
         return None
@@ -1055,7 +1145,9 @@ class Simplifier:
                     return None
                 l = lr.name
                 r = rr.name
-            elif datetimes := _comparable_datetimes(lr, rr, self.dialect):
+            elif not _is_zoned_temporal(ll, self.dialect) and (
+                datetimes := _comparable_datetimes(lr, rr, self.dialect)
+            ):
                 l, r = datetimes
             else:
                 return None
@@ -1291,13 +1383,19 @@ class Simplifier:
             ):
                 return expression
 
+            if isinstance(const, exp.Interval) and (
+                invert_sub
+                or _is_zoned_temporal(var, self.dialect)
+                or _is_zoned_temporal(l, self.dialect)
+                or _is_zoned_temporal(r, self.dialect)
+                or not _is_exact_interval_move(l, r, const)
+            ):
+                return expression
+
             if invert_sub:
                 return self.INVERSE_COMPARISONS.get(expression.__class__, expression.__class__)(
                     this=var, expression=exp.Sub(this=const, expression=r)
                 )
-
-            if isinstance(const, exp.Interval) and not _is_exact_interval_move(l, r, const):
-                return expression
 
             return expression.__class__(
                 this=var, expression=self.INVERSE_OPS[l.__class__](this=r, expression=const)
@@ -1411,7 +1509,12 @@ class Simplifier:
 
             if boolean:
                 return boolean
-        elif isinstance(b, exp.Interval) and _is_date_literal(a):
+        elif (
+            isinstance(b, exp.Interval)
+            and _is_date_literal(a)
+            and not _is_zoned_temporal(a, self.dialect)
+            and not _is_zoned_temporal(expression, self.dialect)
+        ):
             date, b = extract_date(a), extract_interval(b)
             if date and b:
                 target_type = (
@@ -1423,10 +1526,15 @@ class Simplifier:
                     return date_literal(date + b, target_type)
                 if isinstance(expression, (exp.Sub, exp.DateSub, exp.DatetimeSub)):
                     return date_literal(date - b, target_type)
-        elif isinstance(a, exp.Interval) and _is_date_literal(b):
+        elif (
+            isinstance(a, exp.Interval)
+            and _is_date_literal(b)
+            and not _is_zoned_temporal(b, self.dialect)
+            and not _is_zoned_temporal(expression, self.dialect)
+        ):
             a, date = extract_interval(a), extract_date(b)
             # you cannot subtract a date from an interval
-            if a and b and isinstance(expression, exp.Add):
+            if a and date and isinstance(expression, exp.Add):
                 target_type = (
                     expression.type
                     if expression.is_type(*exp.DataType.TEMPORAL_TYPES)
@@ -1622,6 +1730,9 @@ class Simplifier:
             isinstance(left, self.DATETRUNCS)
             and not left.args.get("zone")
             and _is_date_literal(right)
+            and not _is_zoned_temporal(left, self.dialect)
+            and not _is_zoned_temporal(left.this, self.dialect)
+            and not _is_zoned_temporal(right, self.dialect)
         )
 
     @annotate_types_on_change
@@ -1638,7 +1749,13 @@ class Simplifier:
                 else extract_type(this)
             )
             date = extract_date(this)
-            if date and expression.unit and not expression.args.get("zone"):
+            if (
+                date
+                and expression.unit
+                and not expression.args.get("zone")
+                and not _is_zoned_temporal(this, self.dialect)
+                and not _is_zoned_temporal(expression, self.dialect)
+            ):
                 return date_literal(
                     datetime_floor(date, _trunc_unit(expression.unit, self.dialect), self.dialect),
                     trunc_type,
