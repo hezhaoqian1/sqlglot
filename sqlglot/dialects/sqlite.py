@@ -21,6 +21,7 @@ class SQLite(Dialect):
     SAFE_DIVISION = True
     COLUMN_ALIAS_PRECEDENCE = {
         exp.Having: AliasPrecedence.SOURCE,
+        exp.Order: AliasPrecedence.SOURCE,
         exp.Qualify: AliasPrecedence.SOURCE,
     }
     SAFE_TO_ELIMINATE_DOUBLE_NEGATION = False
@@ -39,6 +40,15 @@ class SQLite(Dialect):
         "%%": "%%",
         "%f": "%S.%f_three",
     }
+
+    def column_alias_precedence(
+        self, clause: exp.Expr, expression: exp.Expr | None = None
+    ) -> AliasPrecedence:
+        if isinstance(clause, exp.Order) and expression is not None:
+            expression = expression.unnest()
+            while isinstance(expression, exp.Collate):
+                expression = expression.this.unnest()
+        return super().column_alias_precedence(clause, expression)
 
     class Tokenizer(tokens.Tokenizer):
         IDENTIFIERS = ['"', ("[", "]"), "`"]
