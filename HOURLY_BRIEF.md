@@ -1,6 +1,6 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-11-29 13:38 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `33e4f78` — **69 commits**, `001a0eb..33e4f78` pending one-time GCM GitHub re-auth push) | **Commits Merged**: **69** (`33e4f78`)
+**Updated**: 2026-11-29 18:45 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `986f7c4` — **81 commits**, `001a0eb..986f7c4` = 61 commits pending one-time GCM GitHub re-auth push) | **Commits Merged**: **81** (`986f7c4`)
 
 ---
 
@@ -73,6 +73,17 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
 42. **`65cca20` (`F2` — `optimizer/eliminate_joins.py`)**: Preserved comma-join anchors before `RIGHT`/`FULL`/`POSITIONAL`/`PASTE`/`ASOF`/`ANY`/`ARRAY`/`NATURAL`/`USING`/`nearest` (incl. chained inner elimination) and non-comma joins before unexpanded `NATURAL`/`USING` — fixed phantom rows, NULL corruption, and Binder Errors in live DuckDB 2.0.1 (`2,054/2,054` PASS, `8d939364` **`APPROVE`**).
 43. **`6c8fd47` (`F4` — `optimizer/simplify.py`)**: Restricted `_simplify_binary` `exp.If` NULL folding to scalar `COMPARISONS` in `arg_key == "this"` excluding `SubqueryPredicate` — fixed `NULL <op> ALL/ANY (empty)` 3VL wrong results, `ARRAY_POSITION`, and Oracle `'a' || NULL` (`2,057/2,057` PASS, 36/36 live DuckDB matrix, `8d939364` **`APPROVE`**).
 44. **`33e4f78` (`F5` — `optimizer/simplify.py`)**: Enforced explicit LHS alignment and `SubqueryPredicate` guards in `_simplify_comparison` — fixed inverted `ANY`/`ALL`/`SOME` range merges in live DuckDB 2.0.1 (`2,060/2,060` PASS, 31/31 live DuckDB matrix, `8d939364` **`APPROVE`**).
+45. **`3b1f519` (`B-8` — `optimizer/pushdown_projections.py`)**: Preserved `QUALIFY` window projections via bitmask fixpoint and unified clause alias refs across `ORDER`/`GROUP`/`HAVING`/`QUALIFY`/`WINDOW` (`2,064/2,064` PASS, `8d939364` **`APPROVE`**).
+46. **`74fbab2` (`B-9` — `optimizer/{qualify_columns,scope,resolver,pushdown_projections}.py`)**: Isolated correlated `UDTF`/`LATERAL` & `RANGE`/`GENERATE_SERIES` TVF scoping including parenthesized `FROM (... JOIN ...)` (`2,068/2,068` PASS, `8d939364` **`APPROVE`**).
+47. **`0d12de0` (`AUD2-7` — `generator.py`)**: Preserved comma-join precedence in MySQL/SingleStore `_update_from_joins_sql` and `CROSS APPLY`/`OUTER APPLY` (`2,071/2,071` PASS, `8d939364` **`APPROVE`**).
+48. **`1c2617f` (`W3-1` — `optimizer/unnest_subqueries.py`)**: Guarded windows, SRFs, `ROLLUP`, `QUALIFY`, `DISTINCT ON`, `ORDER BY`, and `GROUP BY ALL` in `unnest_subqueries` (`2,074/2,074` PASS, `8d939364` **`APPROVE`**).
+49. **`92aaca9` (`W3-2` — `optimizer/{merge_subqueries,pushdown_projections}.py`)**: Added `_order_blocks_merge` / `_prepare_order` (`CopyBudget.consume`) & `ORDER BY ALL` `keep_all` (`2,077/2,077` PASS, `8d939364` **`APPROVE`**).
+50. **`7640187` (`W3-3` — `optimizer/merge_subqueries.py`)**: Blocked comma-join splicing before non-comma outer joins, parenthesized `FROM (q RIGHT JOIN d)`, and unexpanded outer `NATURAL`/`USING` (`2,080/2,080` PASS, `8d939364` **`APPROVE`**).
+51. **`0568fc4` (`W3-4` — `optimizer/eliminate_subqueries.py`)**: Guarded correlated/recursive/`TABLESAMPLE` hoisting, column alias lists, `materialized` flags, and `SEMI`/`ANTI JOIN` CTE refs (`2,083/2,083` PASS, `8d939364` **`APPROVE`**).
+52. **`c597832` (`W3-5` — `optimizer/canonicalize.py`)**: Restricted `EXTRACT` datetime cast to text operands (`EXTRACT(... FROM INTERVAL/AGE/TO_DAYS ...)` DuckDB crash fix, `2,085/2,085` PASS, `8d939364` **`APPROVE`**).
+53. **`067f693` (`W3-6` — `dialects/{dialect,tsql,redshift,tableau}.py`, `optimizer/{annotate_types,canonicalize}.py`)**: Scoped `+` string concat to supporting dialects (`PLUS_IS_STRING_CONCAT`) and reset `TEXT_TYPES -> UNKNOWN` on numeric/bitwise ops (`2,087/2,087` PASS, `8d939364` **`APPROVE`**).
+54. **`647ffd0` (`W3-7` — `dialects/{dialect,bigquery}.py`, `optimizer/{simplify,pushdown_predicates,annotate_types}.py`, `typing/{__init__,duckdb}.py`)**: Guarded all 5 zoned-temporal folding sites (`TIMESTAMPTZ_IS_UTC`), lazy temporal annotation in `pushdown_predicates`, `overwrite_types=False` `CAST` descent, `TIMESTAMPNTZ` coercion, scalar `SetOperation` subqueries, `TimestampTrunc`, and DuckDB `TO_TIMESTAMP`/`CURRENT_TIMESTAMP` (`2,091/2,091` PASS, `8d939364` **`APPROVE`**).
+55. **`986f7c4` (`W4-1` / `AUD3-4` — `dialects/sqlite.py`)**: Added `exp.Order: AliasPrecedence.SOURCE` and chained `exp.Collate` unwrapping to `SQLite.column_alias_precedence()` — fixed compound `ORDER BY` reversals and `USING` crashes in live SQLite 3.53.1 (`2,092/2,092` PASS, `8d939364` first-try **`APPROVE`**).
 
 ### Category V — Lab Fuzzing, Shrinking & Benchmark Infrastructure
 19–20. **`a6879e7`** (27-dialect round-trip fuzzer, live SQLite/DuckDB oracle, `analytical_10k` baseline) & **`87470b3`** (Zeller `ddmin` shrinker + Hour-2 3VL fuzzer).
@@ -100,8 +111,9 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
   - **Batch 2 (`d02ab1f` — `sqlglot/parser.py`)**: `analytical_10k` parser-only **`441.84 ms -> 380.95 ms` (`1.16x`, `-13.8%`)**; combined `pg.parse` median **`681.83 ms` (`534.20 ms` best)**.
   - *(vs Round-1 cold baseline `baseline_round1.json` `1,834.45 ms -> 772.22 ms` `2.38x`; apples-to-apples same-day pre-P3 baseline `1,114.00 ms -> 772.22 ms` **`1.44x` / `-30.7%`**).*
 
-### Next Single Active Step (Wave 2 — Parallel Research In Flight, 1 Bug = 1 Commit)
-1. **Commit #71 (NEXT) — Tier 1 Live-DB Optimizer / Transpilation**: **`B-8`** (`pushdown_projections.py` alias/window under `QUALIFY`/`HAVING`/`GROUP BY`) -> **`B-9`** (`scope.py`/`qualify_columns.py` self-referenced `UNNEST`/`LATERAL` + `RANGE(k)` TVF) -> **`AUD2-7`** (`generator.py` MySQL `UPDATE ... FROM` join associativity).
-2. **Queued Tier-2 Crashes & Perf**: **`PAR-18`** (Dremio `DATETYPE()` unpack crash + full audit) -> DuckDB `INSERT INTO t BY POSITION VALUES (...) RETURNING *` -> **`F6`** (`tokenizer_core.py` refined bare-`e` identifier boundary) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
+### Next Active Queue (Wave 4 & Audit Round 3 — Strictly 1 Bug = 1 Small Commit, Archived in `MEMORY.md`)
+1. **Audit Round 3 Critical/High Live-DB Fixes (`22fd6465`)**: **`AUD3-1`** (`merge_subqueries.py` outer windows dropping/moving inner `ORDER BY`) -> **`AUD3-2`** (`eliminate_subqueries.py` parenthesized `ORDER BY`/`LIMIT`/`OFFSET` derived tables) -> **`AUD3-3`** (`ABS`/`SUM` `TEXT` type reset) -> **`AUD3-5`** (`qualify_columns.py` 2-level correlated `_convert_columns_to_dots`) -> **`AUD3-6`** (`eliminate_subqueries.py` unqualified correlated `LATERAL` hoisting) -> **`AUD3-7a/b`**.
+2. **Wave 4 Live-DB Optimizer & Cross-Dialect Wrong Results (`fb3a5224`, `e9f92b8e`, `8d939364`)**: **`W4-2`** (`eliminate_joins.py` `COLLATE` & implicit cross-type 50% row loss) -> **`W4-10`** (`simplify.py` `ORDER BY 2 + 0 -> ORDER BY 2` ordinal fold) -> **`W4-3`..`W4-9`** (T-SQL `DATEPART(WEEKDAY)` / `DATETRUNC(WEEK)`, DuckDB `STRFTIME(fmt, date)`, Oracle `CONCAT_COALESCE`, SQLite `DAYOFWEEK`, Bonus Bug 4 `DECIMAL_LITERALS_ARE_EXACT`, Presto `DATE_DIFF`).
+3. **Queued Tier-2 Crashes & Perf**: **`PAR-18`** (Dremio 3 crashes) -> DuckDB `INSERT BY POSITION` -> **`F6`** (bare-`e` `isidentifier()`) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
 
-- **Full `unittest` (pure Python)**: **2,060 / 2,060 PASS** (`1,812` native untouched + `248` lab tests; `ruff` 312 files / `mypy` 303 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps).
+- **Full `unittest` (pure Python)**: **2,092 / 2,092 PASS** (`ruff` 323 files / `mypy` 314 files 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps; working tree 100% clean).
