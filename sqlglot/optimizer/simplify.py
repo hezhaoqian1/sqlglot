@@ -1372,7 +1372,14 @@ class Simplifier:
                     return exp.false() if not_ else exp.true()
         elif isinstance(expression, self.NULL_OK):
             return None
-        elif (is_null(a) or is_null(b)) and isinstance(expression.parent, exp.If):
+        elif (
+            isinstance(expression, self.COMPARISONS)
+            and (is_null(a) or is_null(b))
+            and not _starts_with_subquery_predicate(a)
+            and not _starts_with_subquery_predicate(b)
+            and isinstance(expression.parent, exp.If)
+            and expression.arg_key == "this"
+        ):
             return exp.null()
 
         if a.is_number and b.is_number:
