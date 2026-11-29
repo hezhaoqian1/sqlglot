@@ -149,7 +149,7 @@ class SparkGenerator(Spark2Generator):
             return self.func(
                 "TIMESTAMPADD",
                 unit_to_var(expression),
-                -amount if isinstance(expression, exp.DateSub) else amount,
+                -amount if isinstance(expression, exp.DateSub) and amount else amount,
                 expression.this,
             )
 
@@ -170,7 +170,12 @@ class SparkGenerator(Spark2Generator):
             return groupconcat_sql(self, expression)
 
         if isinstance(this, exp.Order):
-            if len(this.expressions) != 1 or isinstance(this.this, exp.Distinct):
+            if (
+                len(this.expressions) != 1
+                or not this.this
+                or isinstance(this.this, exp.Distinct)
+                or not (this.expressions[0] and this.expressions[0].this)
+            ):
                 self.unsupported(
                     "Cannot emulate ordered LISTAGG with multiple sort keys or DISTINCT"
                 )
@@ -254,6 +259,7 @@ class SparkGenerator(Spark2Generator):
             if (
                 (object_type is None or object_type.name.upper() == "U")
                 and isinstance(true_block, exp.Block)
+                and true_block.expressions
                 and isinstance(drop := true_block.expressions[0], exp.Drop)
             ):
                 drop.set("exists", True)

@@ -45,7 +45,7 @@ def _json_format_sql(self: Spark2Generator, expression: exp.JSONFormat) -> str:
     this = expression.this
 
     if is_parse_json(this):
-        if this.this.is_string:
+        if this.this and this.this.is_string:
             # Since FROM_JSON requires a nested type, we always wrap the json string with
             # an array to ensure that "naked" strings like "'a'" will be handled correctly
             wrapped_json = exp.Literal.string(f"[{this.this.name}]")
@@ -252,13 +252,14 @@ class Spark2Generator(HiveGenerator):
         return self.func("FORMAT_STRING", expression.this, *expression.expressions)
 
     def dateadd_sql(self, expression: exp.DateAdd | exp.DateSub) -> str:
+        amount = expression.expression
         if expression.text("unit").upper() in (
             "HOUR",
             "MINUTE",
             "SECOND",
             "MILLISECOND",
             "MICROSECOND",
-        ) and not (expression.expression.is_number or expression.expression.is_string):
+        ) and not (amount and (amount.is_number or amount.is_string)):
             self.unsupported("Spark 2 does not support non-literal sub-day date arithmetic")
 
         return super().dateadd_sql(expression)
@@ -270,12 +271,14 @@ class Spark2Generator(HiveGenerator):
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         arg = expression.this
+        to = expression.args.get("to")
         if (
-            isinstance(arg, exp.Literal)
+            to
+            and isinstance(arg, exp.Literal)
             and arg.is_number
-            and expression.to.is_type(exp.DType.DECIMAL)
-            and len(expression.to.expressions) == 2
-            and isinstance(expression.to.expressions[1].this, exp.Neg)
+            and to.is_type(exp.DType.DECIMAL)
+            and len(to.expressions) == 2
+            and isinstance(to.expressions[1].this, exp.Neg)
         ):
             # Spark 2 supports negative scales in literals, but not in DECIMAL type syntax.
             return f"{self.sql(arg)}BD"
@@ -285,7 +288,7 @@ class Spark2Generator(HiveGenerator):
         ) and not arg.args.get("variant_extract")
 
         # We can't use a non-nested type (eg. STRING) as a schema
-        if expression.to.args.get("nested") and (is_parse_json(arg) or is_json_extract):
+        if to and to.args.get("nested") and (is_parse_json(arg) or is_json_extract):
             schema = f"'{self.sql(expression, 'to')}'"
             return self.func("FROM_JSON", arg if is_json_extract else arg.this, schema)
 

@@ -7,6 +7,7 @@ from sqlglot.dialects.dialect import (
     timestamptrunc_sql,
 )
 from sqlglot.generators.spark import SparkGenerator
+from sqlglot.helper import seq_get
 
 
 TIMESTAMP_TYPES = {
@@ -104,7 +105,7 @@ class DatabricksGenerator(SparkGenerator):
         this = (
             exp.ArraysZip(expressions=expression.expressions)
             if multiple
-            else expression.expressions[0]
+            else seq_get(expression.expressions, 0)
         )
         if isinstance(this, exp.ExplodingGenerateSeries):
             this = exp.GenerateSeries(**this.args)
@@ -155,7 +156,12 @@ class DatabricksGenerator(SparkGenerator):
         if expression.this in TIMESTAMP_TYPES and expression.expressions:
             param = expression.expressions[0]
             param = param.this if isinstance(param, exp.DataTypeParam) else param
-            if param.is_int and not 6 <= param.to_py() <= 9:
+            if (
+                param
+                and param.is_int
+                and isinstance(param_val := param.to_py(), int)
+                and not 6 <= param_val <= 9
+            ):
                 expression.set("expressions", None)
 
         return super().datatype_sql(expression)

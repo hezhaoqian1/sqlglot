@@ -3076,10 +3076,13 @@ def groupconcat_sql(
     else:
         limit = None
 
-    order = this.find(exp.Order)
+    order = this.find(exp.Order) if this else None
 
-    if order and order.this:
-        this = order.this.pop()
+    if order:
+        if order.this:
+            this = order.this.pop()
+        elif order is this:
+            this = None
 
     args = self.format_args(
         this, f"{separator}{on_overflow_sql}" if separator or on_overflow_sql else None

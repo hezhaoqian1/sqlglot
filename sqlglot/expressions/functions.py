@@ -66,7 +66,8 @@ class Cast(Expression, Func):
         Returns:
             True, if and only if there is a type in `dtypes` which is equal to this Cast's DataType.
         """
-        return self.to.is_type(*dtypes)
+        to = self.args.get("to")
+        return bool(to and to.is_type(*dtypes))
 
 
 class TryCast(Cast):

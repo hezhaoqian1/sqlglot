@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import typing as t
-
 from sqlglot import exp
 from sqlglot.trie import new_trie
 from sqlglot.dialects.dialect import build_date_delta, build_like
@@ -29,11 +27,13 @@ def _build_datediff(args: list) -> exp.Expr:
     expression = seq_get(args, 1)
 
     if len(args) == 3:
-        unit = exp.var(t.cast(exp.Expr, this).name)
+        unit = exp.var(this.name) if this and this.name else this
         this = args[2]
 
     return exp.DateDiff(
-        this=exp.TsOrDsToDate(this=this), expression=exp.TsOrDsToDate(this=expression), unit=unit
+        this=exp.TsOrDsToDate(this=this) if this else None,
+        expression=exp.TsOrDsToDate(this=expression) if expression else None,
+        unit=unit,
     )
 
 
