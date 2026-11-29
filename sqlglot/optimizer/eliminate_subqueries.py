@@ -13,6 +13,28 @@ if t.TYPE_CHECKING:
     ExistingCTEsMapping = dict[exp.Expr, str]
     TakenNameMapping = dict[str, t.Union[Scope, exp.Expr]]
 
+_DERIVED_TABLE_PRESERVED_ARGS = frozenset(("this", "alias", "joins"))
+
+
+def _find_cte(expression: exp.Expr) -> exp.CTE | None:
+    parent = expression.parent
+    while isinstance(parent, exp.Subquery):
+        parent = parent.parent
+    return parent if isinstance(parent, exp.CTE) else None
+
+
+def _has_unpreserved_subquery_args(subquery: exp.Subquery) -> bool:
+    return any(
+        v is not None and k not in _DERIVED_TABLE_PRESERVED_ARGS for k, v in subquery.args.items()
+    )
+
+
+def _parent_subquery_blocks_replace(to_replace: exp.Subquery) -> bool:
+    parent = to_replace.parent
+    return isinstance(parent, exp.Subquery) and (
+        not to_replace.args.get("joins") or not parent.is_wrapper
+    )
+
 
 def eliminate_subqueries(expression: E) -> E:
     """
@@ -51,7 +73,7 @@ def eliminate_subqueries(expression: E) -> E:
 
     # All CTE aliases in the root scope are taken
     for scope in root.cte_scopes:
-        parent = scope.expression.parent
+        parent = _find_cte(scope.expression)
         if parent:
             taken[parent.alias] = scope
 
@@ -97,7 +119,7 @@ def eliminate_subqueries(expression: E) -> E:
                 new_ctes.append(new_cte)
 
         # Append the existing CTE itself
-        cte_parent = cte_scope.expression.parent
+        cte_parent = _find_cte(cte_scope.expression)
         if cte_parent:
             new_ctes.append(cte_parent)
 
@@ -134,12 +156,8 @@ def _cannot_hoist(scope: Scope, unhoisted_ctes: dict[int, set[str]]) -> bool:
     parent = scope.parent
     while parent is not None:
         if parent.is_cte:
-            cte = parent.expression.parent
-            if (
-                isinstance(cte, exp.CTE)
-                and isinstance(cte.parent, exp.With)
-                and cte.parent.args.get("recursive")
-            ):
+            cte = _find_cte(parent.expression)
+            if cte and isinstance(cte.parent, exp.With) and cte.parent.args.get("recursive"):
                 blocked_names.add(cte.alias)
         if local_blocked := unhoisted_ctes.get(id(parent)):
             blocked_names.update(local_blocked)
@@ -166,14 +184,14 @@ def _eliminate(
         return _eliminate_derived_table(scope, existing_ctes, taken)
 
     if scope.is_cte:
-        cte = scope.expression.parent
+        cte = _find_cte(scope.expression)
         is_recursive_cte = (
-            isinstance(cte, exp.CTE)
+            cte is not None
             and isinstance(cte.parent, exp.With)
             and bool(cte.parent.args.get("recursive"))
         )
         if is_recursive_cte or _cannot_hoist(scope, unhoisted_ctes):
-            if scope.parent and isinstance(cte, exp.CTE) and cte.alias:
+            if scope.parent and cte and cte.alias:
                 unhoisted_ctes[id(scope.parent)].add(cte.alias)
             return None
         return _eliminate_cte(scope, existing_ctes, taken)
@@ -199,7 +217,7 @@ def _eliminate_derived_table(
 
     # Get rid of redundant exp.Subquery expressions, i.e. those that are just used as wrappers
     to_replace = expr_parent.unwrap()
-    if expr_parent.args.get("sample") or to_replace.args.get("sample"):
+    if _has_unpreserved_subquery_args(to_replace) or _parent_subquery_blocks_replace(to_replace):
         return None
 
     name, cte = _new_cte(scope, existing_ctes, taken)
@@ -222,7 +240,7 @@ def _eliminate_derived_table(
 def _eliminate_cte(
     scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
 ) -> exp.Expr | None:
-    parent = scope.expression.parent
+    parent = _find_cte(scope.expression)
     if not parent:
         return None
     name, cte = _new_cte(scope, existing_ctes, taken)
@@ -261,10 +279,12 @@ def _new_cte(
         where `name` is a new name for this CTE in the root scope and `cte` is a new CTE instance.
         If this CTE duplicates an existing CTE, `cte` will be None.
     """
-    parent = scope.expression.parent
-    cte_alias = parent.args.get("alias") if isinstance(parent, exp.CTE) else None
+    cte_node = _find_cte(scope.expression)
+    parent: exp.Expr | None = cte_node or scope.expression.parent
+    cte_expr = cte_node.this if cte_node else scope.expression
+    cte_alias = cte_node.args.get("alias") if cte_node else None
     has_alias_columns = isinstance(cte_alias, exp.TableAlias) and bool(cte_alias.columns)
-    duplicate_cte_alias = None if has_alias_columns else existing_ctes.get(scope.expression)
+    duplicate_cte_alias = None if has_alias_columns else existing_ctes.get(cte_expr)
     name = parent.alias if parent else ""
 
     if not name:
@@ -279,17 +299,14 @@ def _new_cte(
 
     if not duplicate_cte_alias:
         if not has_alias_columns:
-            existing_ctes[scope.expression] = name
+            existing_ctes[cte_expr] = name
         if has_alias_columns and isinstance(cte_alias, exp.TableAlias):
             new_alias = cte_alias.copy()
             new_alias.set("this", exp.to_identifier(name))
         else:
             new_alias = exp.TableAlias(this=exp.to_identifier(name))
-        cte = exp.CTE(this=scope.expression, alias=new_alias)
-        if (
-            isinstance(parent, exp.CTE)
-            and (materialized := parent.args.get("materialized")) is not None
-        ):
+        cte = exp.CTE(this=cte_expr, alias=new_alias)
+        if cte_node and (materialized := cte_node.args.get("materialized")) is not None:
             cte.set("materialized", materialized)
     else:
         cte = None

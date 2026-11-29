@@ -415,15 +415,29 @@ def _predicate_table_names(predicate: exp.Expr, exclude: str = "") -> set[str]:
     return {c.table for c in columns if c.table and c.table != exclude}
 
 
-def _has_with_fill(expr: exp.Expr) -> bool:
+def _has_blocking_order(expr: exp.Expr) -> bool:
     order = expr.args.get("order")
-    return bool(order and find_in_scope(order, exp.WithFill))
+    return bool(
+        order
+        and find_in_scope(
+            order, exp.WithFill, exp.Window, exp.AggFunc, *exp.SET_RETURNING_FUNCTIONS
+        )
+    )
 
 
 def _has_wrapper_modifiers(node: exp.Expr, target: exp.Expr) -> bool:
+    parent = target.parent
+    while isinstance(parent, exp.Subquery):
+        if any(parent.args.get(key) for key in WRAPPER_MODIFIER_KEYS) or _has_blocking_order(
+            parent
+        ):
+            return True
+        parent = parent.parent
     if isinstance(node, exp.Subquery):
         while isinstance(node, exp.Subquery):
-            if any(node.args.get(key) for key in WRAPPER_MODIFIER_KEYS) or _has_with_fill(node):
+            if any(node.args.get(key) for key in WRAPPER_MODIFIER_KEYS) or _has_blocking_order(
+                node
+            ):
                 return True
             if node is target:
                 break
@@ -588,7 +602,7 @@ def nodes_for_predicate(
                 and not node.args.get("match")
                 and not node.args.get("connect")
                 and not node.args.get("pivots")
-                and not _has_with_fill(node)
+                and not _has_blocking_order(node)
                 and not (distinct and distinct.args.get("on"))
                 # Replacing a reference in the filter would evaluate the projection again.
                 and not any(

@@ -228,18 +228,16 @@ def projection_reachability(
         query = scope.expression
         scope_node = scope_nodes[scope]
         outputs = output_nodes[scope]
-        order = query.args.get("order")
+        orders = _enclosing_orders(query)
         keep_all = bool(
             query.args.get("distinct")
             or isinstance(query, (exp.Intersect, exp.Except))
             or _is_self_referencing_cte(scope)
             or not isinstance(query, (exp.Select, exp.SetOperation))
-            or (
-                order
-                and any(
-                    isinstance(ordered.this, exp.Var) and ordered.this.name.upper() == "ALL"
-                    for ordered in order.expressions
-                )
+            or any(
+                isinstance(ordered.this, exp.Var) and ordered.this.name.upper() == "ALL"
+                for order in orders
+                for ordered in order.expressions
             )
         )
 
@@ -285,11 +283,12 @@ def projection_reachability(
 
         if keep_all:
             scope_node.dependencies.extend(outputs)
-        elif order:
+        elif orders:
             # Keeping the prefix preserves positions referenced by remaining ORDER BY ordinals.
             max_ordinal = max(
                 (
                     int(ordered.this.to_py())
+                    for order in orders
                     for ordered in order.expressions
                     if isinstance(ordered.this, exp.Literal) and ordered.this.is_int
                 ),
@@ -485,8 +484,8 @@ def prune_projections(
     for scope in reversed(reachability.scopes):
         if not reachability.live[scope] & bit:
             if remove_ctes and scope.is_cte:
-                cte_node = scope.expression.parent
-                if isinstance(cte_node, exp.CTE):
+                cte_node = _find_cte(scope.expression)
+                if cte_node is not None:
                     with_node = cte_node.parent
                     if journal is not None and with_node is not None:
                         record(journal, with_node, "expressions")
@@ -589,13 +588,45 @@ def _output_column_refs(expression: exp.Expr, scoped: bool) -> set[str]:
         columns = find_all_in_scope(window, exp.Column) if scoped else window.find_all(exp.Column)
         refs.update(c.name for c in columns if not c.table)
 
+    parent = expression.parent
+    while isinstance(parent, exp.Subquery):
+        if parent_order := parent.args.get("order"):
+            columns = (
+                find_all_in_scope(parent_order, exp.Column)
+                if scoped
+                else parent_order.find_all(exp.Column)
+            )
+            refs.update(c.name for c in columns if not c.table)
+        parent = parent.parent
+
     return refs
 
 
+def _enclosing_orders(query: exp.Expr) -> list[exp.Order]:
+    orders: list[exp.Order] = []
+    order = query.args.get("order")
+    if isinstance(order, exp.Order):
+        orders.append(order)
+    parent = query.parent
+    while isinstance(parent, exp.Subquery):
+        parent_order = parent.args.get("order")
+        if isinstance(parent_order, exp.Order):
+            orders.append(parent_order)
+        parent = parent.parent
+    return orders
+
+
+def _find_cte(expression: exp.Expr) -> exp.CTE | None:
+    parent = expression.parent
+    while isinstance(parent, exp.Subquery):
+        parent = parent.parent
+    return parent if isinstance(parent, exp.CTE) else None
+
+
 def _is_self_referencing_cte(scope: Scope) -> bool:
-    cte = scope.expression.parent
+    cte = _find_cte(scope.expression)
     return (
-        isinstance(cte, exp.CTE)
+        cte is not None
         and isinstance(cte.parent, exp.With)
         and cte.parent.recursive
         and any(

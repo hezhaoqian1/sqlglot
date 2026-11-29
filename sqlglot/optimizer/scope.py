@@ -964,6 +964,13 @@ def _is_from_or_join(expression: exp.Expr) -> bool:
     return type(parent) in (exp.From, exp.Join)
 
 
+def _is_set_operation_operand(expression: exp.Expr) -> bool:
+    parent = expression.parent
+    while type(parent) is exp.Subquery:
+        parent = parent.parent
+    return isinstance(parent, exp.SetOperation)
+
+
 def _is_semi_or_anti_join_rhs(node: exp.Expr) -> bool:
     """
     Determine if `node` is the right-hand side source of a SEMI/ANTI join, whose columns
@@ -1155,7 +1162,7 @@ def walk_in_scope(
             and isinstance(node, (exp.CTE, exp.Query))
             and (
                 isinstance(node, exp.CTE)
-                or (isinstance(node.parent, (exp.From, exp.Join)) and _is_derived_table(node))
+                or (_is_from_or_join(node) and _is_derived_table(node))
                 or isinstance(node.parent, exp.UDTF)
                 or isinstance(node, exp.UNWRAPPED_QUERIES)
             )
@@ -1175,6 +1182,16 @@ def walk_in_scope(
             continue
 
         if prune and prune(node):
+            continue
+
+        if (
+            node is not expression
+            and isinstance(node, exp.Subquery)
+            and not _is_from_or_join(node)
+            and not _is_set_operation_operand(node)
+        ):
+            if isinstance(node.this, exp.Expr):
+                stack.append(node.this)
             continue
 
         for vs in reversed(node.args.values()):

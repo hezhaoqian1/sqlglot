@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import typing as t
 
+from sqlglot import exp
 from sqlglot.optimizer.journal import Journal, record
 from sqlglot.optimizer.scope import Scope, build_scope
 
@@ -38,7 +39,9 @@ def eliminate_ctes(expression: E, journal: Journal | None = None) -> E:
                 count = ref_count[id(scope)]
                 if count <= 0:
                     cte_node = scope.expression.parent
-                    if not cte_node:
+                    while isinstance(cte_node, exp.Subquery):
+                        cte_node = cte_node.parent
+                    if not isinstance(cte_node, exp.CTE):
                         continue
                     with_node = cte_node.parent
                     if journal is not None and with_node:

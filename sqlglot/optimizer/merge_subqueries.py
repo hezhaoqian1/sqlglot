@@ -457,6 +457,8 @@ def _mergeable(
         #       SELECT * FROM cte  <-- outer scope
         #     )
         cte = inner_scope.expression.parent
+        while isinstance(cte, exp.Subquery):
+            cte = cte.parent
         node = outer.parent
 
         while node:
@@ -566,6 +568,7 @@ def _mergeable(
         or outer.is_star
         or not isinstance(inner_select, exp.Select)
         or any(v for k, v in inner_select.args.items() if k in UNMERGABLE_ARGS)
+        or _has_subquery_modifiers(inner_scope)
         or inner_select.args.get("from_") is None
         or source.args.get("sample")
         or outer_scope.pivots
@@ -1189,6 +1192,18 @@ def _merge_hints(outer_scope: Scope, inner_scope: Scope) -> None:
         outer_scope.expression.set("hint", inner_scope_hint)
 
 
+_SUBQUERY_MERGEABLE_ARGS = frozenset(("this", "alias", "joins"))
+
+
+def _has_subquery_modifiers(inner_scope: Scope) -> bool:
+    parent = inner_scope.expression.parent
+    while isinstance(parent, exp.Subquery):
+        if any(v is not None and k not in _SUBQUERY_MERGEABLE_ARGS for k, v in parent.args.items()):
+            return True
+        parent = parent.parent
+    return False
+
+
 def _pop_cte(inner_scope: Scope) -> None:
     """
     Remove CTE from the AST.
@@ -1197,7 +1212,9 @@ def _pop_cte(inner_scope: Scope) -> None:
         inner_scope (sqlglot.optimizer.scope.Scope)
     """
     cte = inner_scope.expression.parent
-    if not cte:
+    while isinstance(cte, exp.Subquery):
+        cte = cte.parent
+    if not isinstance(cte, exp.CTE):
         return
     with_ = cte.parent
     if not with_:
