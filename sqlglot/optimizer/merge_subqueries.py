@@ -8,6 +8,7 @@ from itertools import chain
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.helpers import (
+    is_comma_join,
     is_implicit_group_by_all,
     projection_has_aggregate,
 )
@@ -549,8 +550,26 @@ def _mergeable(
             for scope in (outer_scope, inner_scope)
             for join in scope.find_all(exp.Join)
         )
+        # Unexpanded NATURAL / USING joins in the outer query depend on the subquery's exact output
+        # column names; merging exposes underlying table columns or changes aliased join keys.
+        or any(
+            join.method == "NATURAL" or join.args.get("using")
+            for join in outer_scope.find_all(exp.Join)
+        )
         or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
-        or (isinstance(from_or_join, exp.Join) and inner_select.args.get("joins"))
+        or (
+            (inner_joins := inner_select.args.get("joins"))
+            and (
+                isinstance(from_or_join, exp.Join)
+                or source.args.get("joins")
+                or from_or_join.this is not source
+                or (
+                    (outer_joins := outer_args.get("joins"))
+                    and not is_comma_join(outer_joins[0])
+                    and any(is_comma_join(join) for join in inner_joins)
+                )
+            )
+        )
         or _has_nested_from_joins(inner_select)
         or inner_select.args["from_"].this.alias_or_name not in inner_scope.sources
         or (
@@ -992,16 +1011,10 @@ def _must_wrap(expression: exp.Expr, column: exp.Column) -> bool:
     return not isinstance(expression, SAFE_TO_REPLACE_UNWRAPPED)
 
 
-def _is_comma_join(join: exp.Join) -> bool:
-    return not any(join.args.get(k) for k in exp.Join.QUALIFIERS) and not (
-        isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
-    )
-
-
 def _can_merge_where_into_on(outer: exp.Expr, join: exp.Join) -> bool:
     return (
         join.parent is outer
-        and not _is_comma_join(join)
+        and not is_comma_join(join)
         and not join.side
         and not join.method
         and join.kind in ("", "INNER", "CROSS")
@@ -1029,7 +1042,7 @@ def _join_available_sources(expression: exp.Expr, target_join: exp.Join) -> set[
     sources = {from_.alias_or_name} if from_ and from_.alias_or_name else set()
 
     for join in expression.args.get("joins") or ():
-        if _is_comma_join(join):
+        if is_comma_join(join):
             sources = {join.alias_or_name} if join.alias_or_name else set()
         elif join.alias_or_name:
             sources.add(join.alias_or_name)
