@@ -389,6 +389,60 @@ def projection_reachability(
                 source = scopes_by_expression[id(source.expression)]
                 owner(table_column).dependencies.extend(output_nodes[source])
 
+        if scope.can_be_correlated:
+            unqualified_cols = [
+                col for col in scope.columns if not col.table and id(col) in scope.column_index
+            ]
+            if isinstance(query, exp.Select):
+                seen_ids = {id(col) for col in unqualified_cols}
+                for clause in (query.args.get("having"), query.args.get("qualify")):
+                    if clause:
+                        for col in find_all_in_scope(clause, exp.Column):
+                            if not col.table and id(col) not in seen_ids:
+                                unqualified_cols.append(col)
+                                seen_ids.add(id(col))
+
+            if unqualified_cols:
+                outer_sources: list[Scope] = []
+                cur: Scope | None = scope
+                while cur and cur.can_be_correlated:
+                    if cur.is_udtf:
+                        for lateral_src in cur.lateral_sources.values():
+                            if isinstance(lateral_src, Scope) and (
+                                outer_src := scopes_by_expression.get(id(lateral_src.expression))
+                            ):
+                                outer_sources.append(outer_src)
+                    parent = cur.parent
+                    if not parent:
+                        break
+                    if cur.is_subquery:
+                        if parent.is_udtf:
+                            for lateral_src in parent.lateral_sources.values():
+                                if isinstance(lateral_src, Scope) and (
+                                    outer_src := scopes_by_expression.get(
+                                        id(lateral_src.expression)
+                                    )
+                                ):
+                                    outer_sources.append(outer_src)
+                        else:
+                            for name, reference in parent.references:
+                                if name in parent.semi_or_anti_join_tables:
+                                    continue
+                                outer_ref = scopes_by_expression.get(
+                                    id(reference)
+                                ) or parent.sources.get(name)
+                                if isinstance(outer_ref, Scope) and (
+                                    outer_src := scopes_by_expression.get(id(outer_ref.expression))
+                                ):
+                                    outer_sources.append(outer_src)
+                    cur = parent
+
+                for col in unqualified_cols:
+                    col_owner = owner(col)
+                    for outer_src in outer_sources:
+                        if outer_targets := outputs_by_name[outer_src].get(col.name):
+                            col_owner.dependencies.extend(outer_targets)
+
     # DML/DDL can have several independent queries and CTEs referenced outside any query.
     roots = (
         [scopes[-1]]

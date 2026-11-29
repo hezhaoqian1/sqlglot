@@ -451,6 +451,21 @@ class Scope:
                     exp.Star,
                     exp.Distinct,
                 )
+                while (
+                    isinstance(ancestor, exp.Order)
+                    and isinstance(ancestor.parent, (exp.Window, exp.WithinGroup, exp.AggFunc))
+                ) or (isinstance(ancestor, exp.Distinct) and ancestor.parent is not expr):
+                    ancestor = ancestor.find_ancestor(
+                        exp.Select,
+                        exp.Qualify,
+                        exp.Order,
+                        exp.Cluster,
+                        exp.Having,
+                        exp.Hint,
+                        exp.Table,
+                        exp.Star,
+                        exp.Distinct,
+                    )
                 if (
                     not ancestor
                     or column.text("table")
@@ -465,9 +480,8 @@ class Scope:
                     or (
                         isinstance(ancestor, (exp.Order, exp.Cluster, exp.Distinct))
                         and (
-                            isinstance(ancestor.parent, (exp.Window, exp.WithinGroup))
-                            or not (
-                                isinstance(ancestor.parent, (exp.Select, exp.SetOperation))
+                            not (
+                                ancestor.parent is expr
                                 or (
                                     isinstance(ancestor.parent, exp.Subquery)
                                     and isinstance(expr, exp.Query)

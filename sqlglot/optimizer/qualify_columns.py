@@ -589,18 +589,61 @@ def _expand_alias_refs(
                         node.parts[0].name in projections
                         for node in alias_expr.find_all(exp.Column)
                     )
-            prefer_column = precedence in (AliasPrecedence.SOURCE, AliasPrecedence.MERGED_SOURCE)
-            if table and precedence == AliasPrecedence.GROUPED_SOURCE:
-                prefer_column = (
-                    isinstance(column.find_ancestor(exp.AggFunc, exp.Having), exp.AggFunc)
-                    or (table.name, column.name) in grouped_columns
+            in_having_agg = False
+            agg_ancestor: exp.Expr | None = None
+            if is_having:
+                agg_ancestor = column.find_ancestor(
+                    exp.AggFunc, exp.Filter, exp.WithinGroup, exp.Having
                 )
-                # An unexpanded star may group this input. Let the engine resolve the collision.
-                if group_by_all_has_star and alias_expr and not prefer_column:
-                    continue
+                in_having_agg = isinstance(agg_ancestor, (exp.AggFunc, exp.WithinGroup)) or (
+                    isinstance(agg_ancestor, exp.Filter)
+                    and isinstance(agg_ancestor.this, (exp.AggFunc, exp.WithinGroup))
+                )
+
+            prefer_column = precedence in (AliasPrecedence.SOURCE, AliasPrecedence.MERGED_SOURCE)
+            if precedence == AliasPrecedence.GROUPED_SOURCE:
+                if in_having_agg:
+                    skip_replace = True
+                    prefer_column = True
+                elif table:
+                    prefer_column = (table.name, column.name) in grouped_columns
+                    # An unexpanded star may group this input. Let the engine resolve the collision.
+                    if group_by_all_has_star and alias_expr and not prefer_column:
+                        continue
+
+            if (
+                not table
+                and not column.table
+                and resolve_table
+                and scope.can_be_correlated
+                and not resolver.has_unknown_sources
+                and (
+                    (
+                        is_having
+                        and (
+                            not in_having_agg
+                            or (
+                                agg_ancestor is not None
+                                and _agg_references_local_source(agg_ancestor, scope, resolver)
+                            )
+                        )
+                        and (
+                            not alias_expr
+                            or (in_having_agg and precedence == AliasPrecedence.GROUPED_SOURCE)
+                        )
+                    )
+                    or (is_qualify and (not alias_expr or prefer_column))
+                )
+            ):
+                outer_table, has_outer = _resolve_outer_column(column, resolver)
+                if outer_table:
+                    table = outer_table
+                elif has_outer:
+                    skip_replace = True
 
             if table and (not alias_expr or skip_replace or prefer_column):
                 column.set("table", table)
+                replaced = True
             elif not column.table and alias_expr and not skip_replace:
                 # For queries like SELECT x + 1 AS y FROM read_parquet('f') WHERE y > 1, we can't
                 # determine whether y in y > 1 refers to the alias or a source column, so we bail
@@ -803,15 +846,7 @@ def _expand_order_by_and_distinct_on(
                 for col in find_all_in_scope(original, exp.Column):
                     if col.table or not (new_name := renamed_outputs.get(col.name)):
                         continue
-                    cur = col.parent
-                    in_non_alias_expr = False
-                    while cur is not None and cur is not clause:
-                        if isinstance(cur, (exp.AggFunc, exp.Window, exp.WithinGroup)):
-                            in_non_alias_expr = True
-                            break
-                        cur = cur.parent
-                    if not in_non_alias_expr:
-                        col.set("this", exp.to_identifier(new_name))
+                    col.set("this", exp.to_identifier(new_name))
 
             if original is not expanded:
                 original.replace(expanded)
@@ -1657,7 +1692,22 @@ def _qualify_positional_column(
     return False
 
 
-def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Identifier | None:
+def _agg_references_local_source(agg: exp.Expr, scope: Scope, resolver: Resolver) -> bool:
+    agg_root = agg
+    while isinstance(agg_root.parent, (exp.Filter, exp.WithinGroup)):
+        agg_root = agg_root.parent
+    for col in find_all_in_scope(agg_root, exp.Column):
+        if col.table:
+            if col.table in scope.selected_sources:
+                return True
+        elif resolver.get_table(col) is not None:
+            return True
+    return False
+
+
+def _resolve_outer_column(
+    column: exp.Column, resolver: Resolver
+) -> tuple[exp.Identifier | None, bool]:
     column_name = column.name
     scope = resolver.scope
     shadowing_sources = set(scope.selected_sources)
@@ -1686,12 +1736,16 @@ def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Ident
                 table = outer_resolver.get_table(column, source_columns)
 
                 # A source in between with the same name would capture the qualified column
-                return table if table and table.name not in shadowing_sources else None
+                return (table if table and table.name not in shadowing_sources else None), True
 
         scope = outer_resolver.scope
         shadowing_sources.update(source_columns)
 
-    return None
+    return None, False
+
+
+def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Identifier | None:
+    return _resolve_outer_column(column, resolver)[0]
 
 
 def _qualify_columns(
