@@ -5,7 +5,11 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot._typing import E
 from sqlglot.helper import tsort
-from sqlglot.optimizer.helpers import comma_join_has_tighter_follower, is_comma_join
+from sqlglot.optimizer.helpers import (
+    comma_join_has_tighter_follower,
+    has_unqualified_column,
+    is_comma_join,
+)
 from sqlglot.optimizer.scope import build_scope, find_all_in_scope
 
 
@@ -203,7 +207,7 @@ def _is_correlated_join_source(join: exp.Join) -> bool:
     if isinstance(target, exp.UDTF) or (
         isinstance(target, exp.Table) and isinstance(target.this, exp.Func)
     ):
-        return bool(_in_scope_table_names(target))
+        return bool(_in_scope_table_names(target)) or has_unqualified_column(target)
     return False
 
 

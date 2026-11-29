@@ -10,7 +10,7 @@ from sqlglot.dialects.dialect import AliasPrecedence, Dialect, DialectType, Usin
 from sqlglot.errors import OptimizeError, highlight_sql
 from sqlglot.helper import tsort
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.helpers import is_comma_join, is_implicit_group_by_all
+from sqlglot.optimizer.helpers import is_comma_join, is_implicit_group_by_all, is_lambda_param
 from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import (
     Scope,
@@ -412,12 +412,25 @@ def _expand_using(
         join.set("on", exp.and_(*conditions, copy=False))
 
     if column_tables:
-        for column in scope.columns:
+        columns_to_expand: list[tuple[exp.Column, exp.Table | None]] = [
+            (column, resolver._get_tvf_table(column)) for column in scope.columns
+        ]
+        for tvf_node in scope.tables:
+            if not isinstance(tvf_node.this, exp.Func) or isinstance(
+                tvf_node.this, exp.GenerateSeries
+            ):
+                continue
+            for col in _qualifiable_tvf_columns(tvf_node):
+                columns_to_expand.append((col, tvf_node))
+
+        for column, tvf_table in columns_to_expand:
             if not column.table and (groups := column_tables.get(column.name)):
                 coalesce_tables: Iterable[str] | None = None
-                if (join_context := resolver._get_column_join_context(column)) is not None:
+                join_context = resolver._get_column_join_context(tvf_table or column)
+                if join_context is not None:
+                    exclude_join = tvf_table is not None
                     group_sources = resolver._get_available_source_columns(
-                        join_context, join_group=True
+                        join_context, join_group=True, exclude_join=exclude_join
                     )
                     matching = [
                         visible
@@ -430,7 +443,7 @@ def _expand_using(
                         column.name in cols for cols in group_sources.values()
                     ):
                         all_avail = resolver._get_available_source_columns(
-                            join_context, join_group=False
+                            join_context, join_group=False, exclude_join=exclude_join
                         )
                         all_matching = [
                             visible
@@ -439,7 +452,7 @@ def _expand_using(
                         ]
                         if len(all_matching) == 1:
                             coalesce_tables = all_matching[0]
-                elif len(groups) == 1:
+                elif tvf_table is None and len(groups) == 1:
                     coalesce_tables = groups[0]
 
                 if not coalesce_tables:
@@ -1706,7 +1719,7 @@ def _agg_references_local_source(agg: exp.Expr, scope: Scope, resolver: Resolver
 
 
 def _resolve_outer_column(
-    column: exp.Column, resolver: Resolver
+    column: exp.Column, resolver: Resolver, *, stop_on_unknown: bool = False
 ) -> tuple[exp.Identifier | None, bool]:
     column_name = column.name
     scope = resolver.scope
@@ -1738,10 +1751,88 @@ def _resolve_outer_column(
                 # A source in between with the same name would capture the qualified column
                 return (table if table and table.name not in shadowing_sources else None), True
 
+            if stop_on_unknown and any(not cols or "*" in cols for cols in source_columns.values()):
+                return None, False
+
         scope = outer_resolver.scope
         shadowing_sources.update(source_columns)
 
     return None, False
+
+
+def _qualifiable_tvf_columns(table: exp.Table) -> list[exp.Column]:
+    return [
+        col
+        for col in walk_in_scope(table.this)
+        if isinstance(col, exp.Column)
+        and not col.table
+        and not (isinstance(col.parent, exp.Alias) and col.parent.arg_key == "rename")
+        and not is_lambda_param(col, table.this)
+        and not (
+            isinstance(col.parent, exp.EQ)
+            and col.arg_key == "this"
+            and col.parent.parent is table.this
+        )
+    ]
+
+
+def _qualify_tvf_columns(
+    scope: Scope,
+    resolver: Resolver,
+    udtf_column_sources: dict[int, dict[str, exp.Table | Scope]],
+) -> None:
+    has_laterals_or_pivots = bool(
+        scope.expression.args.get("laterals") or scope.expression.args.get("pivots")
+    )
+    for table in scope.tables:
+        if not isinstance(table.this, exp.Func) or isinstance(table.this, exp.GenerateSeries):
+            continue
+
+        tvf_cols = _qualifiable_tvf_columns(table)
+        if not tvf_cols:
+            continue
+
+        join_context = resolver._get_column_join_context(table)
+        preceding_sources: dict[str, t.Sequence[str]] = (
+            dict(
+                resolver._get_available_source_columns(
+                    join_context, join_group=False, exclude_join=True
+                )
+            )
+            if join_context is not None
+            else {}
+        )
+        if scope.lateral_sources:
+            for name in scope.lateral_sources:
+                preceding_sources.setdefault(name, resolver.get_source_columns(name))
+
+        has_unknown_preceding = has_laterals_or_pivots or any(
+            not cols or "*" in cols for cols in preceding_sources.values()
+        )
+
+        for col in tvf_cols:
+            try:
+                target = resolver.get_table(col)
+            except OptimizeError:
+                target = None
+
+            lateral_sources = udtf_column_sources.get(id(col))
+            if target and lateral_sources is not None and target.name not in lateral_sources:
+                target = None
+
+            if target:
+                col.set("table", target)
+            elif (
+                scope.can_be_correlated
+                and not has_unknown_preceding
+                and not any(col.name in cols for cols in preceding_sources.values())
+            ):
+                try:
+                    outer_table, _ = _resolve_outer_column(col, resolver, stop_on_unknown=True)
+                except OptimizeError:
+                    outer_table = None
+                if outer_table:
+                    col.set("table", outer_table)
 
 
 def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Identifier | None:
@@ -1853,6 +1944,8 @@ def _qualify_columns(
                 else:
                     # BigQuery and Postgres allow tables to be referenced as columns, treating them as structs/records
                     scope.replace(column, exp.TableColumn(this=column.this))
+
+    _qualify_tvf_columns(scope, resolver, udtf_column_sources)
 
     pivots = scope.pivots
 

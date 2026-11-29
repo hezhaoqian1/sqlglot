@@ -11,6 +11,7 @@ from sqlglot.optimizer.helpers import (
     is_comma_join,
     is_implicit_group_by_all,
     projection_has_aggregate,
+    unqualified_tvf_columns,
 )
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope, traverse_scope
 
@@ -777,6 +778,33 @@ def _mergeable(
 
         return False
 
+    def _unqualified_tvf_blocks_merge(projections: dict[str, exp.Expr]) -> bool:
+        has_star = any(s.is_star for s in inner_select.selects)
+        inner_names = (
+            set(projections) | set(inner_scope.outer_columns) | set(source.alias_column_names)
+        )
+        stack: list[Scope] = [outer_scope]
+        while stack:
+            cur = stack.pop()
+            if cur is inner_scope or cur.expression is inner_scope.expression:
+                continue
+            if any(has_star or col.name in inner_names for col in unqualified_tvf_columns(cur)):
+                return True
+            for child in chain(
+                cur.cte_scopes,
+                cur.derived_table_scopes,
+                cur.subquery_scopes,
+                cur.udtf_scopes,
+                cur.set_operation_scopes,
+            ):
+                if (
+                    child is not inner_scope
+                    and child.expression is not inner_scope.expression
+                    and child.can_be_correlated
+                ):
+                    stack.append(child)
+        return False
+
     return (
         not _constant_projection_empties_group_by_all(column_free_aliases)
         and not _outer_select_joins_on_inner_select_join(projections)
@@ -787,6 +815,7 @@ def _mergeable(
         and not _order_blocks_merge(
             projections, window_aliases, number_literal_aliases, volatile_aliases
         )
+        and not _unqualified_tvf_blocks_merge(projections)
         and not (inner_scope.is_cte and _is_recursive())
     )
 

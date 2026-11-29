@@ -52,15 +52,15 @@ class Resolver:
         """
         column_name = column.name
 
-        tvf_table = self._get_generate_series_table(column) if source_columns is None else None
+        tvf_table = self._get_tvf_table(column) if source_columns is None else None
         join_context = (
             self._get_column_join_context(tvf_table or column) if source_columns is None else None
         )
         is_semi_or_anti_join = join_context is not None and join_context.is_semi_or_anti_join
 
         # A SEMI/ANTI join's own table is excluded from the global lookup below, so skip it here.
-        # Arguments of a GenerateSeries TVF (e.g. RANGE(k)) can only see preceding or lateral
-        # sources, never the TVF itself or later siblings.
+        # Arguments of a table-valued function (e.g. RANGE(k), my_tvf(k)) can only see preceding
+        # or lateral sources, never the TVF itself or later siblings.
         table_name = (
             None
             if is_semi_or_anti_join or tvf_table is not None
@@ -351,12 +351,12 @@ class Resolver:
 
         return unambiguous_columns.get(column_name)
 
-    def _get_generate_series_table(self, column: exp.Column | exp.Identifier) -> exp.Table | None:
+    def _get_tvf_table(self, column: exp.Column | exp.Identifier) -> exp.Table | None:
         node = column.parent
         while node is not None and node is not self.scope.expression:
             if (
                 isinstance(node, exp.Table)
-                and isinstance(node.this, exp.GenerateSeries)
+                and isinstance(node.this, exp.Func)
                 and node.find_ancestor(exp.Select) is self.scope.expression
             ):
                 return node

@@ -3,7 +3,13 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, walk_in_scope
+from sqlglot.optimizer.scope import (
+    Scope,
+    build_scope,
+    find_all_in_scope,
+    find_in_scope,
+    walk_in_scope,
+)
 
 WINDOW_HAS_AGGREGATE = "window_has_aggregate"
 
@@ -101,15 +107,49 @@ def is_comma_join(join: exp.Join) -> bool:
     )
 
 
-def _has_unqualified_column(expression: exp.Expr | None) -> bool:
+def is_lambda_param(column: exp.Column, stop: exp.Expr) -> bool:
+    cur = column.parent
+    while cur is not None and cur is not stop:
+        if isinstance(cur, exp.Lambda) and any(p.name == column.name for p in cur.expressions):
+            return True
+        cur = cur.parent
+    return False
+
+
+def unqualified_tvf_columns(scope: Scope) -> list[exp.Column]:
+    cols: list[exp.Column] = []
+    for table in scope.tables:
+        if not isinstance(table.this, exp.Func) or isinstance(table.this, exp.GenerateSeries):
+            continue
+        for node in walk_in_scope(table.this):
+            if (
+                isinstance(node, exp.Column)
+                and not node.table
+                and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
+                and not is_lambda_param(node, table.this)
+            ):
+                cols.append(node)
+    return cols
+
+
+def has_unqualified_column(expression: exp.Expr | None) -> bool:
     if not expression:
         return False
-    if any(not col.table for col in find_all_in_scope(expression, exp.Column)):
+    if any(
+        not col.table
+        and not (isinstance(col.parent, exp.Alias) and col.parent.arg_key == "rename")
+        and not is_lambda_param(col, expression)
+        for col in find_all_in_scope(expression, exp.Column)
+    ):
         return True
     for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
         subquery_scope = build_scope(subquery)
         if subquery_scope and any(
-            not col.table for scope in subquery_scope.traverse() for col in scope.external_columns
+            (
+                any(not col.table for col in scope.external_columns)
+                or bool(unqualified_tvf_columns(scope))
+            )
+            for scope in subquery_scope.traverse()
         ):
             return True
     return False
@@ -118,11 +158,11 @@ def _has_unqualified_column(expression: exp.Expr | None) -> bool:
 def _has_unqualified_correlated_source(join: exp.Join) -> bool:
     target = join.this
     if isinstance(target, exp.Lateral):
-        return _has_unqualified_column(target.this)
+        return has_unqualified_column(target.this)
     if isinstance(target, exp.UDTF) or (
         isinstance(target, exp.Table) and isinstance(target.this, exp.Func)
     ):
-        return _has_unqualified_column(target)
+        return has_unqualified_column(target)
     return False
 
 
@@ -151,7 +191,7 @@ def comma_join_has_tighter_follower(join: exp.Join) -> bool:
             or follower.kind in ("PASTE", "ASOF", "ANY", "ARRAY")
             or follower.args.get("using")
             or follower.args.get("nearest")
-            or _has_unqualified_column(follower.args.get("on"))
+            or has_unqualified_column(follower.args.get("on"))
             or _has_unqualified_correlated_source(follower)
         ):
             return True

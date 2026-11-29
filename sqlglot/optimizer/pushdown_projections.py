@@ -6,7 +6,11 @@ from collections import defaultdict, deque
 from sqlglot import alias, exp
 from sqlglot.errors import OptimizeError
 from sqlglot.helper import seq_get
-from sqlglot.optimizer.helpers import has_implicit_grouping, projection_has_aggregate
+from sqlglot.optimizer.helpers import (
+    has_implicit_grouping,
+    projection_has_aggregate,
+    unqualified_tvf_columns,
+)
 from sqlglot.optimizer.journal import Journal, record
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope, traverse_scope
 
@@ -389,12 +393,34 @@ def projection_reachability(
                 source = scopes_by_expression[id(source.expression)]
                 owner(table_column).dependencies.extend(output_nodes[source])
 
+        tvf_unqualified = unqualified_tvf_columns(scope)
+        if tvf_unqualified:
+            same_scope_sources: list[Scope] = []
+            for name, reference in scope.references:
+                if name in scope.semi_or_anti_join_tables:
+                    continue
+                ref_source = scopes_by_expression.get(id(reference)) or scope.sources.get(name)
+                if isinstance(ref_source, Scope) and (
+                    src_scope := scopes_by_expression.get(id(ref_source.expression))
+                ):
+                    same_scope_sources.append(src_scope)
+
+            for col in tvf_unqualified:
+                col_owner = owner(col)
+                for src_scope in same_scope_sources:
+                    if src_targets := outputs_by_name[src_scope].get(col.name):
+                        col_owner.dependencies.extend(src_targets)
+
         if scope.can_be_correlated:
             unqualified_cols = [
                 col for col in scope.columns if not col.table and id(col) in scope.column_index
             ]
+            seen_ids = {id(col) for col in unqualified_cols}
+            for col in tvf_unqualified:
+                if id(col) not in seen_ids:
+                    unqualified_cols.append(col)
+                    seen_ids.add(id(col))
             if isinstance(query, exp.Select):
-                seen_ids = {id(col) for col in unqualified_cols}
                 for clause in (query.args.get("having"), query.args.get("qualify")):
                     if clause:
                         for col in find_all_in_scope(clause, exp.Column):

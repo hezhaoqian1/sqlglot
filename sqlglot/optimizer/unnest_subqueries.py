@@ -7,6 +7,7 @@ from sqlglot.optimizer.helpers import (
     is_auto_grouping_element,
     is_implicit_group_by_all,
     projection_has_aggregate,
+    unqualified_tvf_columns,
 )
 from sqlglot._typing import E
 
@@ -71,6 +72,9 @@ def unnest_subqueries(expression: E) -> E:
                 # An ungrouped aggregate can produce a row even when the joined input is empty.
                 continue
 
+        if _has_unqualified_tvf_correlation(scope):
+            continue
+
         if scope.external_columns:
             # a correlated set operation branch can't be hoisted out on its own
             if scope.scope_type != ScopeType.SET_OPERATION:
@@ -79,6 +83,17 @@ def unnest_subqueries(expression: E) -> E:
             unnest(select, parent, next_alias_name)
 
     return expression
+
+
+def _has_unqualified_tvf_correlation(scope: Scope) -> bool:
+    return bool(
+        unqualified_tvf_columns(scope)
+        or any(
+            child.can_be_correlated and unqualified_tvf_columns(child)
+            for child in scope.traverse()
+            if child is not scope
+        )
+    )
 
 
 def unnest(select, parent_select, next_alias_name):

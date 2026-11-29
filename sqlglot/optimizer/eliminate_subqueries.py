@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
+from sqlglot.optimizer.helpers import is_lambda_param, unqualified_tvf_columns
 from sqlglot.optimizer.scope import Scope, build_scope, walk_in_scope
 from sqlglot._typing import E
 
@@ -291,15 +292,6 @@ def _has_internal_from_source(child: Scope, scope: Scope) -> bool:
     return False
 
 
-def _is_lambda_param(column: exp.Column, stop: exp.Expr) -> bool:
-    cur = column.parent
-    while cur is not None and cur is not stop:
-        if isinstance(cur, exp.Lambda) and any(p.name == column.name for p in cur.expressions):
-            return True
-        cur = cur.parent
-    return False
-
-
 def _has_unqualified_having_or_qualify_col(scope: Scope) -> bool:
     if not isinstance(scope.expression, exp.Select):
         return False
@@ -311,7 +303,7 @@ def _has_unqualified_having_or_qualify_col(scope: Scope) -> bool:
                 isinstance(node, exp.Column)
                 and not node.table
                 and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
-                and not _is_lambda_param(node, clause)
+                and not is_lambda_param(node, clause)
             ):
                 return True
     return False
@@ -348,7 +340,9 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
             else:
                 has_unqualified = True
 
-        if not has_unqualified and _has_unqualified_having_or_qualify_col(cur):
+        if not has_unqualified and (
+            _has_unqualified_having_or_qualify_col(cur) or unqualified_tvf_columns(cur)
+        ):
             has_unqualified = True
 
         if has_unqualified and (_loses_outer() or not _has_internal_from_source(cur, scope)):

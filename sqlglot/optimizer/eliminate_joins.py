@@ -8,6 +8,7 @@ from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
     is_auto_grouping_element,
     is_comma_join,
+    unqualified_tvf_columns,
 )
 from sqlglot.optimizer.normalize import normalized
 from sqlglot.optimizer.scope import Scope, find_in_scope, traverse_scope
@@ -66,7 +67,11 @@ def eliminate_joins(expression: E) -> E:
         # it's hard to determine if a join isn't used.
         # It's probably possible to infer this from the outputs of derived tables.
         # But for now, let's just skip this rule.
-        if scope.unqualified_columns or scope.scans_all_subscope_columns:
+        if (
+            scope.unqualified_columns
+            or scope.scans_all_subscope_columns
+            or unqualified_tvf_columns(scope)
+        ):
             continue
 
         # Reverse the joins so we can remove chains of unused joins
@@ -205,6 +210,9 @@ def _join_is_used(scope: Scope, join: exp.Join, alias: str, inner_source: Scope)
         stack.extend(child.cte_scopes)
         stack.extend(child.udtf_scopes)
         stack.extend(d for d in child.derived_table_scopes if d is not inner_source)
+
+        if child.can_be_correlated and unqualified_tvf_columns(child):
+            return True
 
         if (
             any(name == alias for name, _ in child.references)
