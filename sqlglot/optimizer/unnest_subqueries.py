@@ -213,19 +213,52 @@ def unnest(select, parent_select, next_alias_name):
         _replace(predicate, join_key_not_null)
 
     group = select.args.get("group")
+    distinct = select.args.get("distinct")
+    distinct_on = (
+        distinct if isinstance(distinct, exp.Distinct) and distinct.args.get("on") else None
+    )
+    order = select.args.get("order")
+    has_clause_srf = bool(
+        (order and find_in_scope(order, *exp.SET_RETURNING_FUNCTIONS))
+        or (distinct_on and find_in_scope(distinct_on, *exp.SET_RETURNING_FUNCTIONS))
+    )
+    needs_wrap = False
 
     if group:
-        if {value.this} != set(group.expressions):
-            select = (
-                exp.select(exp.alias_(exp.column(value.alias, "_q"), value.alias))
-                .from_(select.subquery("_q", copy=False), copy=False)
-                .group_by(exp.column(value.alias, "_q"), copy=False)
+        needs_wrap = (
+            has_clause_srf or not _is_plain_group(group) or {value.this} != set(group.expressions)
+        )
+    else:
+        has_window_or_srf = has_clause_srf or bool(
+            find_in_scope(value.this, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
+        )
+        is_scalar_agg = not has_window_or_srf and (
+            projection_has_aggregate(value.this, select.args.get("windows"))
+            or _has_order_aggregate(select)
+        )
+        if has_window_or_srf or (
+            not is_scalar_agg
+            and (
+                select.args.get("having")
+                or select.args.get("qualify")
+                or select.args.get("windows")
+                or order
+                or distinct_on
             )
-    elif not find_in_scope(value.this, exp.AggFunc):
-        group_key = value.this
-        if isinstance(group_key, exp.Expression) and group_key.is_int:
-            group_key = group_key + exp.Literal.number(0)
-        select = select.group_by(group_key, copy=False)
+        ):
+            needs_wrap = True
+        elif not is_scalar_agg:
+            group_key = value.this
+            if isinstance(group_key, exp.Expression) and group_key.is_int:
+                group_key = group_key + exp.Literal.number(0)
+            select = select.group_by(group_key, copy=False)
+
+    if needs_wrap:
+        select = (
+            exp.select(exp.alias_(exp.column(value.alias, "_q"), value.alias))
+            .from_(select.subquery("_q", copy=False), copy=False)
+            .group_by(exp.column(value.alias, "_q"), copy=False)
+        )
 
     parent_select.join(
         select,
@@ -253,11 +286,21 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
     if parent_predicate is not None and parent_predicate.parent_select is not parent_select:
         return
 
+    distinct = select.args.get("distinct")
+    distinct_on = (
+        distinct if isinstance(distinct, exp.Distinct) and distinct.args.get("on") else None
+    )
     other = _other_operand(parent_predicate)
     if isinstance(parent_predicate, (exp.In, exp.Any, exp.All)) and (
         select.args.get("group")
         or select.args.get("having")
-        or find_in_scope(select, exp.AggFunc, exp.Anonymous)
+        or select.args.get("qualify")
+        or select.args.get("windows")
+        or select.args.get("order")
+        or distinct_on
+        or find_in_scope(
+            select, exp.AggFunc, exp.Anonymous, exp.Window, *exp.SET_RETURNING_FUNCTIONS
+        )
         or (
             isinstance(parent_predicate, exp.In)
             and parent_predicate.args.get("query") is not select.parent
@@ -307,22 +350,47 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
     zero_fill = False
 
     if isinstance(parent_predicate, exp.Exists):
-        if select.args.get("having") or select.args.get("qualify"):
+        order = select.args.get("order")
+        if (
+            select.args.get("having")
+            or select.args.get("qualify")
+            or any(
+                find_in_scope(projection, *exp.SET_RETURNING_FUNCTIONS)
+                for projection in select.selects
+            )
+            or (order and find_in_scope(order, *exp.SET_RETURNING_FUNCTIONS))
+            or (distinct_on and find_in_scope(distinct_on, *exp.SET_RETURNING_FUNCTIONS))
+        ):
             return
 
         group = select.args.get("group")
+        windows = select.args.get("windows")
+        if is_implicit_group_by_all(select):
+            if any(
+                not projection_has_aggregate(projection, windows)
+                and find_in_scope(projection, exp.Subquery)
+                for projection in select.selects
+            ):
+                return
+            has_grouping_key = any(
+                not projection_has_aggregate(projection, windows)
+                and find_in_scope(projection, exp.Column)
+                for projection in select.selects
+            )
+        else:
+            has_grouping_key = bool(group)
 
-        # GROUP BY ALL groups by the non-aggregate projections, so without any it's a no-op
-        if not group or (
-            is_implicit_group_by_all(select)
-            and all(find_in_scope(projection, exp.AggFunc) for projection in select.selects)
-        ):
-            if _has_aggregate_projection(select):
+        # GROUP BY ALL infers grouping keys only from non-aggregate projections with columns.
+        if not has_grouping_key:
+            has_distinct_agg = bool(distinct_on and projection_has_aggregate(distinct_on, windows))
+            if (
+                _has_aggregate_projection(select)
+                or _has_order_aggregate(select)
+                or has_distinct_agg
+            ):
                 _replace(parent_predicate, exp.true())
                 return
         elif not _is_plain_group(group):
-            return
-        if any(find_in_scope(projection, exp.Anonymous) for projection in select.selects):
             return
     elif not isinstance(parent_predicate, (exp.All, exp.Any, exp.In)):
         value = select.selects[0]
@@ -330,21 +398,26 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
         if group and not _has_plain_explicit_group(select):
             return
 
-        if not group and (
-            select.args.get("having") or select.args.get("qualify") or _has_order_aggregate(select)
+        if (
+            select.args.get("qualify")
+            or select.args.get("windows")
+            or select.args.get("order")
+            or distinct_on
+            or (not group and select.args.get("having"))
         ):
             return
 
-        if isinstance(value.unalias(), exp.Subquery) or find_in_scope(value, exp.Window):
+        if isinstance(value.unalias(), exp.Subquery) or find_in_scope(
+            value, exp.Window, *exp.SET_RETURNING_FUNCTIONS
+        ):
             return
 
-        if find_in_scope(value, exp.AggFunc, exp.Anonymous):
+        if find_in_scope(value, exp.AggFunc):
             projection = value.unalias().unnest()
             if (
                 not value.alias
                 or len(select.selects) != 1
                 or not _is_supported_scalar_aggregate(projection)
-                or select.args.get("qualify")
             ):
                 return
 
@@ -460,6 +533,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
         select.set("group", None)
         select.set("distinct", None)
         select.set("order", None)
+        select.set("windows", None)
 
     for key in group_by:
         # add all keys to the projections of the subquery so that we can use it as a join key
