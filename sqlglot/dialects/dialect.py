@@ -16,7 +16,6 @@ from sqlglot import exp
 from sqlglot.dialects import DIALECT_MODULE_NAMES
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.generator import _DISPATCH_CACHE, Generator, unsupported_args
-from sqlglot.expressions import apply_index_offset
 from sqlglot.helper import (
     AutoName,
     find_new_name,
@@ -1456,17 +1455,32 @@ def mod_func_sql(self: Generator, expression: exp.Mod) -> str:
     return self.func("MOD", expression.this, expression.expression)
 
 
+def guard_safe_zero_based_bracket(
+    self: Generator, expression: exp.Bracket, key: exp.Expr | None, access_sql: str
+) -> str:
+    # BigQuery SAFE_OFFSET(i) returns NULL for negative indices, whereas 1-based targets
+    # like DuckDB, Presto, Spark, and ClickHouse index from the end on negative indices (or error on 0).
+    if (
+        expression.args.get("offset") == 0
+        and expression.args.get("safe") is True
+        and key is not None
+        and not (isinstance(key, exp.Literal) and key.is_int and int(key.to_py()) >= 1)
+    ):
+        case: exp.Expr = exp.Case(ifs=[exp.If(this=key.copy() >= 1, true=access_sql)])
+        if (
+            isinstance(expression.parent, (exp.Dot, exp.Bracket))
+            and expression.parent.this is expression
+        ):
+            case = exp.paren(case, copy=False)
+        return self.sql(case)
+    return access_sql
+
+
 def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
-    index = seq_get(
-        apply_index_offset(
-            expression.this,
-            expression.expressions,
-            1 - expression.args.get("offset", 0),
-            dialect=self.dialect,
-        ),
-        0,
+    index = seq_get(self.bracket_offset_expressions(expression, index_offset=1), 0)
+    return guard_safe_zero_based_bracket(
+        self, expression, index, self.func("ELEMENT_AT", expression.this, index)
     )
-    return self.func("ELEMENT_AT", expression.this, index)
 
 
 def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:

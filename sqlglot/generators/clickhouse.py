@@ -7,6 +7,7 @@ from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     arg_max_or_min_no_count,
     array_sort_order,
+    guard_safe_zero_based_bracket,
     inline_array_unless_query,
     jarowinkler_similarity,
     json_extract_segments,
@@ -24,7 +25,7 @@ from sqlglot.dialects.dialect import (
     sha2_digest_sql,
 )
 from sqlglot.generator import unsupported_args
-from sqlglot.helper import is_int
+from sqlglot.helper import is_int, seq_get
 from sqlglot.optimizer.simplify import simplify_parens
 from collections import defaultdict
 
@@ -847,3 +848,10 @@ class ClickHouseGenerator(generator.Generator):
 
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         return self.timestamptrunc_sql(expression)
+
+    def bracket_sql(self, expression: exp.Bracket) -> str:
+        bracket = super().bracket_sql(expression)
+        if expression.args.get("offset") == 0 and expression.args.get("safe") is True:
+            key = seq_get(self.bracket_offset_expressions(expression), 0)
+            return guard_safe_zero_based_bracket(self, expression, key, bracket)
+        return bracket

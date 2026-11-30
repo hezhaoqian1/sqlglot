@@ -8,6 +8,7 @@ from sqlglot.dialects.dialect import (
     unit_to_var,
     timestampdiff_sql,
     date_delta_to_binary_interval_op,
+    guard_safe_zero_based_bracket,
     groupconcat_sql,
 )
 from sqlglot.generators.spark2 import Spark2Generator, temporary_storage_provider
@@ -211,7 +212,9 @@ class SparkGenerator(Spark2Generator):
     def bracket_sql(self, expression: exp.Bracket) -> str:
         if expression.args.get("safe"):
             key = seq_get(self.bracket_offset_expressions(expression, index_offset=1), 0)
-            return self.func("TRY_ELEMENT_AT", expression.this, key)
+            return guard_safe_zero_based_bracket(
+                self, expression, key, self.func("TRY_ELEMENT_AT", expression.this, key)
+            )
 
         return super().bracket_sql(expression)
 

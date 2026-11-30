@@ -23,6 +23,7 @@ from sqlglot.dialects.dialect import (
     generate_series_sql,
     getbit_sql,
     groupconcat_sql,
+    guard_safe_zero_based_bracket,
     inline_array_unless_query,
     map_date_part,
     months_between_sql,
@@ -3349,23 +3350,27 @@ class DuckDBGenerator(generator.Generator):
 
     def bracket_sql(self, expression: exp.Bracket) -> str:
         if self.dialect.version >= (1, 2):
-            return super().bracket_sql(expression)
+            bracket = super().bracket_sql(expression)
+        else:
+            # https://duckdb.org/2025/02/05/announcing-duckdb-120.html#breaking-changes
+            this = expression.this
+            if isinstance(this, exp.Array):
+                this.replace(exp.paren(this))
 
-        # https://duckdb.org/2025/02/05/announcing-duckdb-120.html#breaking-changes
-        this = expression.this
-        if isinstance(this, exp.Array):
-            this.replace(exp.paren(this))
+            bracket = super().bracket_sql(expression)
 
-        bracket = super().bracket_sql(expression)
+            if not expression.args.get("returns_list_for_maps"):
+                if not this.type:
+                    from sqlglot.optimizer.annotate_types import annotate_types
 
-        if not expression.args.get("returns_list_for_maps"):
-            if not this.type:
-                from sqlglot.optimizer.annotate_types import annotate_types
+                    this = annotate_types(this, dialect=self.dialect)
 
-                this = annotate_types(this, dialect=self.dialect)
+                if this.is_type(exp.DType.MAP):
+                    bracket = f"({bracket})[1]"
 
-            if this.is_type(exp.DType.MAP):
-                bracket = f"({bracket})[1]"
+        if expression.args.get("offset") == 0 and expression.args.get("safe") is True:
+            key = seq_get(self.bracket_offset_expressions(expression), 0)
+            return guard_safe_zero_based_bracket(self, expression, key, bracket)
 
         return bracket
 

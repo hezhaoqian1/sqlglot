@@ -1163,6 +1163,9 @@ def apply_index_offset(
     expressions: list[E],
     offset: int,
     dialect: DialectType = None,
+    *,
+    allow_unknown_index: bool = False,
+    allow_unknown_index_for_array: bool = False,
 ) -> list[E]:
     if not offset or len(expressions) != 1:
         return expressions
@@ -1175,7 +1178,8 @@ def apply_index_offset(
     if not this.type:
         annotate_types(this, dialect=dialect)
 
-    if t.cast(DataType, this.type).this not in (
+    this_type = t.cast(DataType, this.type).this
+    if this_type not in (
         DType.UNKNOWN,
         DType.ARRAY,
     ):
@@ -1184,7 +1188,11 @@ def apply_index_offset(
     if not expression.type:
         annotate_types(expression, dialect=dialect)
 
-    if t.cast(DataType, expression.type).this in DataType.INTEGER_TYPES:
+    expr_type = t.cast(DataType, expression.type).this
+    if expr_type in DataType.INTEGER_TYPES or (
+        expr_type == DType.UNKNOWN
+        and (allow_unknown_index or (allow_unknown_index_for_array and this_type == DType.ARRAY))
+    ):
         logger.info("Applying array index offset (%s)", offset)
         expression = simplify(expression + offset)
         return [expression]

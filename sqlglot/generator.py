@@ -3994,11 +3994,17 @@ class Generator:
         if expression.args.get("json_access"):
             return expression.expressions
 
+        # Explicit OFFSET/SAFE_OFFSET (offset=0, safe is not None) or ARRAY-typed ORDINAL/ELEMENT_AT
+        # guarantees integer array indexing even when the index expression has UNKNOWN type.
+        safe = expression.args.get("safe")
+
         return apply_index_offset(
             expression.this,
             expression.expressions,
             (index_offset or self.dialect.INDEX_OFFSET) - expression.args.get("offset", 0),
             dialect=self.dialect,
+            allow_unknown_index=safe is not None and expression.args.get("offset") == 0,
+            allow_unknown_index_for_array=safe is not None,
         )
 
     def bracket_sql(self, expression: exp.Bracket) -> str:

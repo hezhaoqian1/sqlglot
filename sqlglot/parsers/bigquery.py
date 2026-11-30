@@ -618,19 +618,23 @@ class BigQueryParser(parser.Parser):
         if this is bracket:
             return bracket
 
-        if isinstance(bracket, exp.Bracket):
-            for expression in bracket.expressions:
-                name = expression.name.upper()
+        curr: exp.Expr | None = bracket
+        while isinstance(curr, exp.Bracket) and curr is not this:
+            if curr.args.get("offset") is None:
+                for expression in curr.expressions:
+                    name = expression.name.upper()
 
-                expressions = expression.expressions
+                    expressions = expression.expressions
 
-                if name not in self.BRACKET_OFFSETS or not expressions:
-                    break
+                    if name not in self.BRACKET_OFFSETS or not expressions:
+                        break
 
-                offset, safe = self.BRACKET_OFFSETS[name]
-                bracket.set("offset", offset)
-                bracket.set("safe", safe)
-                expression.replace(expressions[0])
+                    offset, safe = self.BRACKET_OFFSETS[name]
+                    curr.set("offset", offset)
+                    curr.set("safe", safe)
+                    expression.replace(expressions[0])
+
+            curr = curr.this
 
         return bracket
 
