@@ -550,10 +550,16 @@ class TSQLParser(parser.Parser):
 
         return execute
 
-    def _parse_datepart(self) -> exp.Extract:
+    def _parse_datepart(self) -> exp.Extract | exp.DayOfWeek:
         this = self._parse_var(tokens=[TokenType.IDENTIFIER])
         expression = self._parse_bitwise() if self._match(TokenType.COMMA) else None
         name = map_date_part(this, self.dialect)
+
+        if expression and name and name.name.upper() == "DAYOFWEEK":
+            return self.expression(
+                exp.DayOfWeek(this=expression),
+                comments=this.pop_comments() if this else None,
+            )
 
         return self.expression(exp.Extract(this=name, expression=expression))
 
