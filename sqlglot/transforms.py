@@ -348,18 +348,14 @@ def unnest_to_explode(
 ) -> exp.Expr:
     """Convert cross join unnest into lateral view explode."""
 
-    def _unnest_zip_exprs(
-        u: exp.Unnest, unnest_exprs: list[exp.Expr], has_multi_expr: bool
-    ) -> list[exp.Expr]:
+    def _unnest_zip_expr(unnest_exprs: list[exp.Expr], has_multi_expr: bool) -> exp.Expr:
         if has_multi_expr:
             if not unnest_using_arrays_zip:
                 raise UnsupportedError("Cannot transpile UNNEST with multiple input arrays")
 
             # Use INLINE(ARRAYS_ZIP(...)) for multiple expressions
-            zip_exprs: list[exp.Expr] = [exp.Anonymous(this="ARRAYS_ZIP", expressions=unnest_exprs)]
-            u.set("expressions", zip_exprs)
-            return zip_exprs
-        return unnest_exprs
+            return exp.Anonymous(this="ARRAYS_ZIP", expressions=[e.copy() for e in unnest_exprs])
+        return unnest_exprs[0].copy()
 
     def _udtf_type(u: exp.Unnest, has_multi_expr: bool) -> type[exp.Func]:
         if u.args.get("offset"):
@@ -368,41 +364,50 @@ def unnest_to_explode(
 
     if isinstance(expression, exp.Select):
         from_ = expression.args.get("from_")
+        from_replacement: tuple[exp.Unnest, exp.Table] | None = None
 
         if from_ and isinstance(from_.this, exp.Unnest):
             unnest: exp.Unnest = from_.this
-            alias: exp.TableAlias | None = unnest.args.get("alias")
             exprs: list[exp.Expr] = unnest.expressions
-            has_multi_expr = len(exprs) > 1
-            this, *_ = _unnest_zip_exprs(unnest, exprs, has_multi_expr)
+            if not exprs:
+                raise UnsupportedError("Cannot transpile empty UNNEST to EXPLODE")
 
-            columns: list[exp.Identifier] = alias.columns if alias else []
+            has_multi_expr = len(exprs) > 1
+            this = _unnest_zip_expr(exprs, has_multi_expr)
+
+            alias: exp.TableAlias | None = unnest.args.get("alias")
+            columns: list[exp.Identifier] = [c.copy() for c in alias.columns] if alias else []
             offset: exp.Expr | None = unnest.args.get("offset")
             if offset:
                 columns.insert(
-                    0, offset if isinstance(offset, exp.Identifier) else exp.to_identifier("pos")
+                    0,
+                    offset.copy()
+                    if isinstance(offset, exp.Identifier)
+                    else exp.to_identifier("pos"),
                 )
 
-            unnest.replace(
+            from_replacement = (
+                unnest,
                 exp.Table(
                     this=_udtf_type(unnest, has_multi_expr)(this=this),
-                    alias=exp.TableAlias(this=alias.this, columns=columns) if alias else None,
-                )
+                    alias=exp.TableAlias(
+                        this=alias.this.copy() if alias.this else None, columns=columns
+                    )
+                    if alias
+                    else None,
+                ),
             )
 
         joins: list[exp.Join] = expression.args.get("joins") or []
-        for join in list(joins):
+        join_conversions: list[tuple[exp.Join, exp.Lateral]] = []
+
+        for join in joins:
             join_expr = join.this
-
             is_lateral = isinstance(join_expr, exp.Lateral)
-
             unnest = join_expr.this if is_lateral else join_expr
 
             if isinstance(unnest, exp.Unnest):
-                if is_lateral:
-                    alias = join_expr.args.get("alias")
-                else:
-                    alias = unnest.args.get("alias")
+                alias = join_expr.args.get("alias") if is_lateral else unnest.args.get("alias")
 
                 if alias is None:
                     raise UnsupportedError(
@@ -427,40 +432,50 @@ def unnest_to_explode(
                     )
 
                 exprs = unnest.expressions
-                # The number of unnest.expressions will be changed by _unnest_zip_exprs, we need to record it here
+                if not exprs:
+                    raise UnsupportedError("Cannot transpile empty UNNEST to LATERAL VIEW EXPLODE")
+
                 has_multi_expr = len(exprs) > 1
-                exprs = _unnest_zip_exprs(unnest, exprs, has_multi_expr)
+                alias_cols: list[exp.Identifier] = [c.copy() for c in alias.columns]
 
-                joins.remove(join)
-
-                alias_cols: list[exp.Identifier] = alias.columns
-
-                # # Handle UNNEST to LATERAL VIEW EXPLODE: Exception is raised when there are 0 or > 2 aliases
                 # Spark LATERAL VIEW EXPLODE requires single alias for array/struct and two for Map type column unlike unnest in trino/presto which can take an arbitrary amount.
                 # Refs: https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-lateral-view.html
-
-                if not has_multi_expr and len(alias_cols) not in (1, 2):
+                if not alias_cols or (not has_multi_expr and len(alias_cols) > 2):
                     raise UnsupportedError(
                         "CROSS JOIN UNNEST to LATERAL VIEW EXPLODE transformation requires explicit column aliases"
                     )
+
+                this = _unnest_zip_expr(exprs, has_multi_expr)
 
                 offset = unnest.args.get("offset")
                 if offset:
                     alias_cols.insert(
                         0,
-                        offset if isinstance(offset, exp.Identifier) else exp.to_identifier("pos"),
+                        offset.copy()
+                        if isinstance(offset, exp.Identifier)
+                        else exp.to_identifier("pos"),
                     )
 
-                for e, column in zip(exprs, alias_cols):
-                    expression.append(
-                        "laterals",
+                join_conversions.append(
+                    (
+                        join,
                         exp.Lateral(
-                            this=_udtf_type(unnest, has_multi_expr)(this=e),
+                            this=_udtf_type(unnest, has_multi_expr)(this=this),
                             view=True,
                             outer=join.side == "LEFT",
-                            alias=exp.TableAlias(this=alias.this, columns=alias_cols),
+                            alias=exp.TableAlias(
+                                this=alias.this.copy() if alias.this else None, columns=alias_cols
+                            ),
                         ),
                     )
+                )
+
+        if from_replacement is not None:
+            from_replacement[0].replace(from_replacement[1])
+
+        for join, lateral in join_conversions:
+            joins.remove(join)
+            expression.append("laterals", lateral)
 
     return expression
 
