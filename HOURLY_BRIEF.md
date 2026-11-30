@@ -1,6 +1,36 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-11-30 07:35 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `3ae5a1c` — **104 commits**, `001a0eb..3ae5a1c` = 84 commits pending one-time GCM GitHub re-auth push) | **Commits Merged**: **104** (`3ae5a1c`)
+**Updated**: 2026-12-01 03:35 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `40ba08c` — **139 local commits**, full `unittest` **`2,263/2,263` OK**)
+
+---
+
+## 0. 跨方言日期/时间函数修复汇总表（实测 DuckDB 2.0.1 & SQLite 3.53.1）
+
+> 本阶段共落盘 **13 个独立小提交**（其中 4 个含单处上游错误断言修正，均在真实库验证并写入 commit message；其余仅“保守”的上游断言一概未动）。
+
+| Commit | 涉及方言 | 函数 / 语法 | 原来错成什么样 | 修复与真实库验证结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| `0bcec64` | T-SQL / Fabric → DuckDB / PG / Presto / SQLite | `DATEPART(WEEKDAY/DW, x)` | 透传 `EXTRACT(WEEKDAY ...)` 导致 DuckDB 偏移 1 天（周日 0≠1）或在其他库报错 | 统一解析为 `exp.DayOfWeek`（周日=1..周六=7），DuckDB/SQLite 实测 7/7 星期一致 |
+| `75de431` | T-SQL / Fabric → 各方言 | `DATEADD` / `DATEDIFF` / `DATEPART` 缩写单位 | `yy`/`qq`/`mm`/`dy`/`dd`/`wk`/`hh`/`mi`/`ss`/`ms`/`mcs`/`ns` 等缩写漏映射导致无效单位或误算 | 补齐全部 T-SQL datepart 缩写映射，DuckDB 实测通过 |
+| `4d49228` | T-SQL / Fabric → DuckDB / PG / SQLite | `DATEDIFF(unit, a, b)` | 边界语义与周日周起始未透传，跨年/跨周结果错位 | 标记 `date_part_boundary=True` + `WEEK -> WeekStart(SUNDAY)`，DuckDB/SQLite 实测对齐 |
+| `3b7402b` | MySQL / BigQuery / DuckDB / SQLite 等 | `DATEADD` / `DATE_ADD`（datetime 字符串字面量） | 字符串 `'2024-01-15 10:30:00'` 被截断为 `DATE`，时分秒被静默丢弃 | 保留时间部分不误转 `DATE`，DuckDB/SQLite 实测通过 |
+| `28d0a66` *(DT-2)* | Presto / Spark / Databricks / StarRocks / Snowflake / T-SQL → DuckDB / SQLite / Postgres | `DATEDIFF` / `DATE_DIFF`（经过时间 vs 边界） | Presto/Spark/Databricks 经过时间 3 参 `DATE_DIFF` 被 DuckDB 当成边界差（如 `2023-12-31` 到 `2024-01-01` 算成 1 年）；SQLite 边界差缺 `YEAR`/`QUARTER`/`MONTH`/`HOUR`/`MINUTE`/`SECOND` 且 `JULIANDAY*24` 存在 IEEE-754 浮点漂移；Postgres 边界 `WEEK` 未对齐 `DATE_TRUNC('WEEK')` | 经过时间标 `date_part_boundary=False`（DuckDB 输出 `DATE_SUB`）；SQLite 改用精确整数 `STRFTIME` + `exp.Div(..., typed=True)` 零漂移；Postgres 对齐 `DATE_TRUNC('WEEK')`（DuckDB vs SQLite **1,372/1,372** 一致） |
+| `f6bc536` *(DT-3)* | MySQL / SingleStore / Doris / StarRocks → DuckDB / SQLite / PG / Redshift / Snowflake / BigQuery / ClickHouse / Presto / Spark | 2 参 `FROM_UNIXTIME(ts, fmt)` | 解析成 `exp.UnixToTime` 导致格式串 `fmt` 在 DuckDB/SQLite/PG/Snowflake/BigQuery/ClickHouse/Presto/Spark 被静默丢弃（返回时间戳而非格式化字符串）；1 参 `UnixToStr` 在 DuckDB 触发 1 参 `STRFTIME` 崩溃、在 Presto 输出字面量 `None` | 2 参解析为 `exp.UnixToStr`（保留 1 参 `UnixToTime`），补全 6 方言 `unixtostr_sql` 与 DuckDB/Presto 默认 `TIME_FORMAT`；DuckDB/SQLite 实测及多方言往返通过 |
+| `99c8cf4` *(DT-5)* | BigQuery / Snowflake → Postgres / Exasol / SQLite / DuckDB / Presto / T-SQL | `LAST_DAY(d, unit)`（`YEAR`/`QUARTER`/`WEEK`/`ISOWEEK`/`WEEK(<day>)`） | Postgres/Exasol/Presto/T-SQL 静默忽略第二参数永远返回月末；SQLite 输出不存在的 `LAST_DAY()`；DuckDB 遇到字符串字面量直接 Binder 崩溃且 `copy=False` 篡改 AST | 全方言实现 `MONTH`/`YEAR`/`QUARTER`/`WEEK`/`ISOWEEK`/`WEEK(<day>)`（Postgres 用 `3 MONTH` 避开非法 `1 QUARTER`；T-SQL 用 `DATEFIRST` 无关的 `ISO_WEEK`；SQLite 用 `weekday N` 与整除）；DuckDB vs SQLite **376/376** 实测一致 |
+| `714a26d` *(DT-6)* | BigQuery / T-SQL / Postgres / Redshift / Presto / Trino / DuckDB / Snowflake / Spark / MySQL / Exasol | `DATE_TRUNC` / `TIMESTAMP_TRUNC` / `DATETIME_TRUNC` / `DATETRUNC` | 周一/周日周起始错位导致 `BigQuery -> DuckDB -> BigQuery` 往返 `DATE_DIFF(..., WEEK)` 从 `1` 翻成 `0`；T-SQL `WEEK` 误当周一、`ISO_WEEK` 报错；`ISOWEEK` 在周一制方言产出非法单位且 MySQL 静默退化成 `DATE(d)`；多方言静默丢弃 `zone` 或生成非法 3 参 `DATE_TRUNC`；`AT TIME ZONE` 前二元运算缺括号报错 | BigQuery 为裸周一 `WEEK` 生成 `WEEK(MONDAY)` 并按 `DATE`/`DATETIME` 分发；T-SQL 规范化 `WEEK->SUNDAY`/`ISO_WEEK->MONDAY`；Postgres/Presto 模拟任意 `WeekStart`；`ISOWEEK -> 'WEEK'`；`zone` 告警；DuckDB **196/196** 往返 + **49/49** 周起始实测一致 |
+| `fb9cd0a` *(DT-4)* | Postgres / Redshift / Spark / Hive / SingleStore → 全 32 具名方言 | `TO_CHAR` / `TO_TIMESTAMP` / `TO_DATE` / `UNIX_TIMESTAMP`（`TIME_MAPPING` 与 `%mstrict`） | Postgres 把单字符 `D`/`d` 映射到 ISO `%u`（周日=1 混成周一=1）且在 trie 里劫持 `Dy`→`7y`、`Day`→`7ay`、`FMDay`→`FM7ay`、`ID`→`I7`，同时缺 `Mon`/`Month`/`HH`/`AM`；Spark 内部 `%mstrict`/`%dstrict` 泄露进 30+ 具名方言回退 SQL | `D`/`d` 改为 `ID`/`id -> %u` 并补齐月/日/12 小时/AM 映射；新增 `_fallback_format_time`（仅转换具名方言字面量格式，保护 `""` 基准 IR 与 Drill 动态列）；DuckDB 实测 + 全 32 方言零 `strict` 泄露 |
+| `3077bda` *(DT-8, 上游错断言 #1)* | Presto / DuckDB / Snowflake → **Spark / Spark2 / Databricks** | `DAY_OF_WEEK` / `ISODOW` (`exp.DayOfWeekIso`) | 上游公式写成 `((DAYOFWEEK(x) % 7) + 1)`（方向写反），**一周 7 天全错（偏 +2 mod 7）**：原断言 [test_presto.py:456](tests/dialects/test_presto.py#L456) `2012-08-08`（周三）算出 `5`（真实 ISO=`3`） | 改为 `(((DAYOFWEEK(x) + 5) % 7) + 1)` 并单处修正 `test_presto.py:456`；DuckDB 2.0.1 & SQLite 3.53.1 实测 8/8 全部准确 |
+| `5de4572` *(DT-9, 上游错断言 #2)* | 通用 / Presto / DuckDB → **SingleStore** | `DAYOFWEEK_ISO` (`exp.DayOfWeekIso`) | 与 Spark 同源的反向公式 `((DAYOFWEEK(x) % 7) + 1)`，**一周 7 天全错**：原断言 [test_singlestore.py:323](tests/dialects/test_singlestore.py#L323) `2014-04-18`（周五）算出 `7`（周日！真实 ISO=`5`） | 改为 `(((DAYOFWEEK(x) + 5) % 7) + 1)` 并单处修正 `test_singlestore.py:323`；DuckDB 2.0.1 & SQLite 3.53.1 实测 8/8 全部准确 |
+| `58bec64` *(DT-10, 上游错断言 #3)* | BigQuery → **DuckDB** | `DATE(TIMESTAMP[, tz])` | 生成 `CAST(CAST(CAST(x AS TIMESTAMPTZ) AS TIMESTAMP) AT TIME ZONE 'UTC' AT TIME ZONE tz AS DATE)`，中间 `CAST(TIMESTAMPTZ AS TIMESTAMP)` 注入当前会话时区偏移：`Asia/Shanghai` 下 `DATE(TIMESTAMP '2024-01-01 02:00:00 UTC', 'America/New_York')` 返回 **`2024-01-01`（错 1 年）**、`2016-12-25 00:00 UTC` 转 LA 返回 **`2016-12-25`（错 1 天）**；1 参默认 UTC 在非 UTC 会话同样错 1 天 | 实现会话时区无关的 `DuckDBGenerator.date_sql`（区分无时区字面量、显式 `TIMESTAMPTZ`、`SAFE_CAST`/`TRY_CAST`、`TIMESTAMP_ADD/SUB`、二元 `zone`），单处修正 [test_duckdb.py:2762](tests/dialects/test_duckdb.py#L2762)；DuckDB 2.0.1 四时区（`UTC`/`Asia/Shanghai`/`America/New_York`/`Pacific/Auckland`）实测全过 |
+| `40ba08c` *(DT-11, 上游错断言 #4)* | BigQuery → **DuckDB** | `FORMAT_TIMESTAMP(fmt, ts[, tz])` | 静默丢弃第 3 参数时区 `tz`，且通过 `CAST(TIMESTAMPTZ AS TIMESTAMP)` 按本地会话时区偏移：原断言同时间戳 `2050-12-25 15:30:55+00` 在上海偏 `+8h`（`23:30:55`）、纽约偏 `-5h`（`10:30:55`），`20:30:55+00` 在上海直接翻成 **`Dec-26-2050`（错 1 天）**；3 参查纽约时间在上海错 **13 小时** | 实现 `DuckDBGenerator.timetostr_sql`（支持第 3 参 `zone`、2 参默认 UTC、保留 `TIMESTAMP_MILLIS`/`MICROS` 与 SQLite `STRFTIME` 引脚、括号包裹周移位 `TimestampTrunc`），单处修正 [test_bigquery.py:3744](tests/dialects/test_bigquery.py#L3744)；DuckDB 2.0.1 四时区实测全过 |
+
+---
+
+## 0b. Commits #105–#139 阶段增量摘要（均经 `8d939364` `APPROVE` + 全量 `unittest` 通过）
+
+- **优化器语义修复（#105–#111）**：`31f6c82`（`eliminate_joins` 要求单射等值且无 `COLLATE` 覆盖）、`8d76d66` / `c5437fb` / `4df28d7`（`ORDER BY`/`GROUP BY`/`DISTINCT ON` 常量位置序号防折叠/防内联/保留包裹）、`cb6a79c`（未知连接键类型安全回退与 `PIVOT` 别名类型传播）。
+- **数组与 JSON 跨方言语义修复（#115–#130）**：`4d9aeb9`（BigQuery 动态 `OFFSET`/负 `SAFE_OFFSET`/链式下标）、`26977d1`（`ARRAY_SLICE` 边界对齐）、`419ee7f`（0 基 `ARRAY_POSITION`/`ARRAYS_OVERLAP`）、`409104f`（`LEFT JOIN UNNEST` 与 0 基 `WITH OFFSET`）、`3ad9b83` / `603824f` / `2e2d35f` / `6bd6c97` / `75cdac1` / `76367ef` / `0fdd37e`（BigQuery/Snowflake/SQLite/DuckDB/Postgres JSON 类型提取、`TRY_PARSE_JSON`、`OBJECT_AGG` + `FILTER`、非数组 `ARRAY_SIZE -> NULL`、SQLite `TO_JSON` SQL `NULL` 保留）、`9a536ec`（`GenerateSeries` 负/动态步长边界）、`01af330`（`TYPE_LITERAL_PARSERS` 优先级与 JSON 链式类型）、`653f1bd`（`annotate_types` 保留 1 基下标偏移）、`943081b`（`unnest_to_explode` 两阶段原子化）、`3fd4661`（消除 DuckDB `copy=False` AST 篡改与全局 `MAX_BIT_POSITION` 污染）。
+- **跨方言日期/时间主线（#109, #112–#114, #131–#139）**：见上方 §0 汇总表。
 
 ---
 
