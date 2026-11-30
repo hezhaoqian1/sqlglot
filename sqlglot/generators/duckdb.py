@@ -59,6 +59,11 @@ _CONNECT_BY_ARGS_TO_SKIP = frozenset({"connect", "where", "from_", "with_", "exp
 # The pattern matches timezone offsets that appear after the time portion
 TIMEZONE_PATTERN = re.compile(r":\d{2}.*?[+\-]\d{2}(?::\d{2})?")
 
+# Naive ISO date/datetime literal without any timezone suffix
+_NAIVE_DATETIME_LITERAL_RE = re.compile(
+    r"^\s*\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{1,2}(?::\d{1,2}(?:\.\d+)?)?)?\s*$"
+)
+
 # Characters that must be escaped when building regex expressions in INITCAP
 REGEX_ESCAPE_REPLACEMENTS = {
     "\\": "\\\\",
@@ -242,22 +247,88 @@ def _to_boolean_sql(self: DuckDBGenerator, expression: exp.ToBoolean) -> str:
     return self.sql(case_expr)
 
 
-# BigQuery -> DuckDB conversion for the DATE function
-def _date_sql(self: DuckDBGenerator, expression: exp.Date) -> str:
-    this = expression.this
-    zone = self.sql(expression, "zone")
+def _unwrap_naive_timestamptz_literal(node: exp.Expr) -> tuple[exp.Literal, bool] | None:
+    if (
+        isinstance(node, exp.Cast)
+        and node.to.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
+        and isinstance(node.this, exp.Literal)
+        and node.this.is_string
+        and _NAIVE_DATETIME_LITERAL_RE.match(node.this.this)
+    ):
+        return node.this.copy(), isinstance(node, exp.TryCast)
+    if (
+        isinstance(node, exp.Timestamp)
+        and node.args.get("with_tz")
+        and isinstance(node.this, exp.Literal)
+        and node.this.is_string
+        and _NAIVE_DATETIME_LITERAL_RE.match(node.this.this)
+    ):
+        return node.this.copy(), False
+    return None
 
-    if zone:
-        # BigQuery considers "this" at UTC, converts it to the specified
-        # time zone and then keeps only the DATE part
-        # To micmic that, we:
-        #   (1) Cast to TIMESTAMP to remove DuckDB's local tz
-        #   (2) Apply consecutive AtTimeZone calls for UTC -> zone conversion
-        this = exp.cast(this, exp.DType.TIMESTAMP)
-        at_utc = exp.AtTimeZone(this=this, zone=exp.Literal.string("UTC"))
-        this = exp.AtTimeZone(this=at_utc, zone=zone)
 
-    return self.sql(exp.cast(expression=this, to=exp.DType.DATE))
+def _is_duckdb_timestamptz(self: DuckDBGenerator, node: exp.Expr) -> bool:
+    cur = node.unnest()
+    if isinstance(cur, (exp.TimestampAdd, exp.TimestampSub)) and cur.this:
+        return _is_duckdb_timestamptz(self, cur.this)
+
+    typed: exp.Expr = cur
+    if not typed.type:
+        from sqlglot.optimizer.annotate_types import annotate_types
+
+        typed = annotate_types(cur.copy(), dialect=self.dialect)
+
+    return typed.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
+
+
+def _project_to_wall_time(self: DuckDBGenerator, node: exp.Expr, zone: exp.Expr) -> exp.Expr:
+    copied = node.copy()
+    zone_expr: exp.Expr = (
+        exp.Paren(this=zone.copy()) if isinstance(zone, exp.Binary) else zone.copy()
+    )
+
+    unwrapped = _unwrap_naive_timestamptz_literal(copied)
+    if unwrapped is not None:
+        naive_lit, is_try = unwrapped
+        cast_ts = exp.TryCast if is_try else exp.Cast
+        utc_ts = exp.AtTimeZone(
+            this=cast_ts(this=naive_lit, to=exp.DataType.build(exp.DType.TIMESTAMP)),
+            zone=exp.Literal.string("UTC"),
+        )
+        return exp.AtTimeZone(this=utc_ts, zone=zone_expr)
+
+    if isinstance(copied, exp.Literal) and copied.is_string:
+        if _NAIVE_DATETIME_LITERAL_RE.match(copied.this):
+            utc_ts = exp.AtTimeZone(
+                this=exp.cast(copied, exp.DType.TIMESTAMP), zone=exp.Literal.string("UTC")
+            )
+            return exp.AtTimeZone(this=utc_ts, zone=zone_expr)
+        return exp.AtTimeZone(this=exp.cast(copied, exp.DType.TIMESTAMPTZ), zone=zone_expr)
+
+    if _is_duckdb_timestamptz(self, copied):
+        target = exp.Paren(this=copied) if isinstance(copied, exp.Binary) else copied
+        return exp.AtTimeZone(this=target, zone=zone_expr)
+
+    typed: exp.Expr = copied
+    if not typed.type:
+        from sqlglot.optimizer.annotate_types import annotate_types
+
+        typed = annotate_types(copied.copy(), dialect=self.dialect)
+
+    if typed.is_type(
+        exp.DType.TIMESTAMP,
+        exp.DType.TIMESTAMPNTZ,
+        exp.DType.DATETIME,
+        exp.DType.DATE,
+        *exp.DataType.TEXT_TYPES,
+    ):
+        utc_ts = exp.AtTimeZone(
+            this=exp.cast(copied, exp.DType.TIMESTAMP), zone=exp.Literal.string("UTC")
+        )
+        return exp.AtTimeZone(this=utc_ts, zone=zone_expr)
+
+    # Untyped column/expression: BigQuery 2-arg DATE(ts, tz) takes TIMESTAMP (= DuckDB TIMESTAMPTZ)
+    return exp.AtTimeZone(this=exp.cast(copied, exp.DType.TIMESTAMPTZ), zone=zone_expr)
 
 
 # BigQuery -> DuckDB conversion for the TIME_DIFF function
@@ -1671,7 +1742,6 @@ class DuckDBGenerator(generator.Generator):
             if e.args.get("abbreviated")
             else self.func("MONTHNAME", e.this)
         ),
-        exp.Date: _date_sql,
         exp.DateAdd: _date_delta_to_binary_interval_op(),
         exp.DateFromParts: _date_from_parts_sql,
         exp.DateSub: _date_delta_to_binary_interval_op(),
@@ -5271,3 +5341,35 @@ class DuckDBGenerator(generator.Generator):
 
         self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
         return self.function_fallback_sql(expression)
+
+    def date_sql(self, expression: exp.Date) -> str:
+        this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
+
+        zone = expression.args.get("zone")
+        if zone:
+            projected = _project_to_wall_time(self, this, zone)
+            return self.sql(exp.cast(projected, exp.DType.DATE))
+
+        unwrapped = _unwrap_naive_timestamptz_literal(this)
+        if unwrapped is not None:
+            naive_lit, is_try = unwrapped
+            cast_ts = exp.TryCast if is_try else exp.Cast
+            return self.sql(
+                exp.cast(
+                    cast_ts(this=naive_lit, to=exp.DataType.build(exp.DType.TIMESTAMP)),
+                    exp.DType.DATE,
+                )
+            )
+
+        if _is_duckdb_timestamptz(self, this):
+            copied = this.copy()
+            target = exp.Paren(this=copied) if isinstance(copied, exp.Binary) else copied
+            return self.sql(
+                exp.cast(
+                    exp.AtTimeZone(this=target, zone=exp.Literal.string("UTC")), exp.DType.DATE
+                )
+            )
+
+        return self.sql(exp.cast(this.copy(), exp.DType.DATE))
