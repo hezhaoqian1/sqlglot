@@ -81,7 +81,9 @@ class SingleStoreGenerator(MySQLGenerator):
         exp.CastToStrType: lambda self, e: self.sql(
             exp.cast(e.this, DataType.from_str(e.args["to"].name))
         ),
-        exp.StrToUnix: unsupported_args("format")(rename_func("UNIX_TIMESTAMP")),
+        exp.StrToUnix: unsupported_args("format")(
+            lambda self, e: self.func("UNIX_TIMESTAMP", e.this)
+        ),
         exp.TimeToUnix: rename_func("UNIX_TIMESTAMP"),
         exp.TimeStrToUnix: rename_func("UNIX_TIMESTAMP"),
         exp.UnixSeconds: rename_func("UNIX_TIMESTAMP"),

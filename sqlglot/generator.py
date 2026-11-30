@@ -4641,11 +4641,11 @@ class Generator:
 
     # Base implementation that excludes safe, zone, and target_type metadata args
     def strtotime_sql(self, expression: exp.StrToTime) -> str:
-        return self.func("STR_TO_TIME", expression.this, expression.args.get("format"))
+        return self.func("STR_TO_TIME", expression.this, self._fallback_format_time(expression))
 
     # Base implementation that excludes the safe and default_year metadata args
     def strtodate_sql(self, expression: exp.StrToDate) -> str:
-        return self.func("STR_TO_DATE", expression.this, expression.args.get("format"))
+        return self.func("STR_TO_DATE", expression.this, self._fallback_format_time(expression))
 
     def parsedatetime_sql(self, expression: exp.ParseDatetime) -> str:
         return self.func(
@@ -5230,7 +5230,20 @@ class Generator:
                 for value in arg_value:
                     args.append(value)
             elif arg_value is not None:
-                args.append(arg_value)
+                if key == "format" and isinstance(
+                    expression,
+                    (
+                        exp.UnixToStr,
+                        exp.StrToUnix,
+                        exp.TimeToStr,
+                        exp.UnixToTime,
+                        exp.StrToTime,
+                        exp.StrToDate,
+                    ),
+                ):
+                    args.append(self._fallback_format_time(expression))
+                else:
+                    args.append(arg_value)
 
         return self.func(self.function_name(expression), *args)
 
@@ -5273,6 +5286,17 @@ class Generator:
             inverse_time_mapping or self.dialect.INVERSE_TIME_MAPPING,
             inverse_time_trie or self.dialect.INVERSE_TIME_TRIE,
         )
+
+    def _fallback_format_time(self, expression: exp.Expr) -> str | exp.Expr | None:
+        fmt = expression.args.get("format")
+        if not (fmt and fmt.is_string):
+            return fmt
+
+        from sqlglot.dialects.dialect import Dialect
+
+        if type(self.dialect) is Dialect:
+            return fmt
+        return self.format_time(expression)
 
     def expressions(
         self,

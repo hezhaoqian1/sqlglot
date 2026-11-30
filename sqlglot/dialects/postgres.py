@@ -44,12 +44,23 @@ class Postgres(Dialect):
     }
 
     TIME_MAPPING = {
-        "d": "%u",  # 1-based day of week
-        "D": "%u",  # 1-based day of week
+        "AM": "%p",
+        "id": "%u",  # ISO 8601 1-based day of week (Monday=1..Sunday=7)
+        "ID": "%u",  # ISO 8601 1-based day of week (Monday=1..Sunday=7)
         "dd": "%d",  # day of month
         "DD": "%d",  # day of month
         "ddd": "%j",  # zero padded day of year
         "DDD": "%j",  # zero padded day of year
+        "DAY": "%A",
+        "Day": "%A",
+        "FMDay": "%A",
+        "FMDAY": "%A",
+        "FMday": "%A",
+        "DY": "%a",
+        "Dy": "%a",
+        "FMDy": "%a",
+        "FMDY": "%a",
+        "FMdy": "%a",
         "FMDD": "%-d",  # - is no leading zero for Python; same for FM in postgres
         "FMDDD": "%-j",  # day of year
         "FMHH12": "%-I",  # 9
@@ -57,7 +68,11 @@ class Postgres(Dialect):
         "FMMI": "%-M",  # Minute
         "FMMM": "%-m",  # 1
         "FMSS": "%-S",  # Second
+        "hh12": "%I",
+        "hh24": "%H",
+        "hh": "%I",
         "HH12": "%I",  # 09
+        "HH": "%I",  # 09
         "HH24": "%H",  # 09
         "iw": "%V",  # ISO 8601 week of year
         "IW": "%V",  # ISO 8601 week of year
@@ -67,12 +82,22 @@ class Postgres(Dialect):
         "MI": "%M",  # zero padded minute
         "mm": "%m",  # 01
         "MM": "%m",  # 01
+        "MONTH": "%B",
+        "Month": "%B",
+        "FMMonth": "%B",
+        "FMMONTH": "%B",
+        "FMmonth": "%B",
+        "MON": "%b",
+        "FMMon": "%b",
+        "FMMON": "%b",
+        "FMmon": "%b",
         "OF": "%z",  # utc offset
         "ss": "%S",  # zero padded second
         "SS": "%S",  # zero padded second
         "TMDay": "%A",  # TM is locale dependent
         "TMDy": "%a",
         "TMMon": "%b",  # Sep
+        "Mon": "%b",  # Sep
         "TMMonth": "%B",  # September
         "day": "%Aenlower",  # tuesday
         "dy": "%aenlower",  # tue
