@@ -1211,3 +1211,12 @@ class BigQueryGenerator(generator.Generator):
             return self.sql(case)
 
         return self.function_fallback_sql(expression)
+
+    def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.func(
+            "FORMAT_TIMESTAMP",
+            self.format_time(expression) or self.dialect.TIME_FORMAT,
+            exp.UnixToTime(this=expression.this.copy()),
+        )

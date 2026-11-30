@@ -924,3 +924,6 @@ class MySQLGenerator(generator.Generator):
             self.unsupported("GROUP_CONCAT does not support LIMIT.")
             this = this.this
         return f"""GROUP_CONCAT({self.sql(this)} SEPARATOR {self.sql(expression, "separator") or "','"})"""
+
+    def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
+        return self.func("FROM_UNIXTIME", expression.this, self.format_time(expression))

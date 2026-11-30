@@ -48,6 +48,8 @@ def _array_sort_sql(self: ClickHouseGenerator, expression: exp.ArraySort) -> str
 def _unix_to_time_sql(self: ClickHouseGenerator, expression: exp.UnixToTime) -> str:
     scale = expression.args.get("scale")
     timestamp = expression.this
+    if not timestamp:
+        return self.function_fallback_sql(expression)
 
     if scale in (None, exp.UnixToTime.SECONDS):
         return self.func("fromUnixTimestamp", exp.cast(timestamp, exp.DType.BIGINT))
@@ -855,3 +857,12 @@ class ClickHouseGenerator(generator.Generator):
             key = seq_get(self.bracket_offset_expressions(expression), 0)
             return guard_safe_zero_based_bracket(self, expression, key, bracket)
         return bracket
+
+    def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.func(
+            "formatDateTime",
+            exp.UnixToTime(this=expression.this.copy()),
+            self.format_time(expression) or self.dialect.TIME_FORMAT,
+        )

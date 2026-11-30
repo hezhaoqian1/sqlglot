@@ -73,7 +73,14 @@ class SingleStoreParser(MySQLParser):
         ),
         "WEEKDAY": lambda args: exp.paren(exp.DayOfWeek(this=seq_get(args, 0)) + 5, copy=False) % 7,
         "UNIX_TIMESTAMP": exp.StrToUnix.from_arg_list,
-        "FROM_UNIXTIME": build_formatted_time(exp.UnixToTime, "mysql"),
+        "FROM_UNIXTIME": lambda args: (
+            exp.UnixToStr(
+                this=seq_get(args, 0),
+                format=MySQL.format_time(seq_get(args, 1)),
+            )
+            if len(args) > 1
+            else exp.UnixToTime.from_arg_list(args)
+        ),
         "TIME_BUCKET": lambda args: exp.DateBin(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),

@@ -8,7 +8,6 @@ from sqlglot.dialects.dialect import (
     Dialect,
     build_date_delta,
     build_date_delta_with_interval,
-    build_formatted_time,
     isnull_to_is_null,
 )
 from sqlglot.helper import seq_get
@@ -149,7 +148,14 @@ class MySQLParser(parser.Parser):
         "DAYOFWEEK": _build_ts_or_ds_to_date(exp.DayOfWeek),
         "DAYOFYEAR": _build_ts_or_ds_to_date(exp.DayOfYear),
         "FORMAT": exp.NumberToStr.from_arg_list,
-        "FROM_UNIXTIME": build_formatted_time(exp.UnixToTime),
+        "FROM_UNIXTIME": lambda args, dialect: (
+            exp.UnixToStr(
+                this=seq_get(args, 0),
+                format=dialect.format_time(seq_get(args, 1)),
+            )
+            if len(args) > 1
+            else exp.UnixToTime.from_arg_list(args)
+        ),
         "ISNULL": isnull_to_is_null,
         "LEFT": lambda args: exp.Left(
             this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=True

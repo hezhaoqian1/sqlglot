@@ -1843,7 +1843,9 @@ class DuckDBGenerator(generator.Generator):
             exp.cast(self.func("EPOCH", _implicit_datetime_cast(e.this)), exp.DType.BIGINT)
         ),
         exp.UnixToStr: lambda self, e: self.func(
-            "STRFTIME", self.func("TO_TIMESTAMP", e.this), self.format_time(e)
+            "STRFTIME",
+            self.func("TO_TIMESTAMP", e.this),
+            self.format_time(e) or self.dialect.TIME_FORMAT,
         ),
         exp.UnixToTime: _unix_to_time_sql,
         exp.UnixToTimeStr: lambda self, e: f"CAST(TO_TIMESTAMP({self.sql(e, 'this')}) AS TEXT)",

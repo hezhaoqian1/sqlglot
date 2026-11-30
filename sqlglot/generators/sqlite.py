@@ -908,6 +908,16 @@ class SQLiteGenerator(generator.Generator):
     def isascii_sql(self, expression: exp.IsAscii) -> str:
         return f"(NOT {self.sql(expression.this)} GLOB CAST(x'2a5b5e012d7f5d2a' AS TEXT))"
 
+    def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.func(
+            "STRFTIME",
+            self.format_time(expression) or self.dialect.TIME_FORMAT,
+            expression.this,
+            exp.Literal.string("unixepoch"),
+        )
+
     @unsupported_args("this")
     def currentschema_sql(self, expression: exp.CurrentSchema) -> str:
         return "'main'"

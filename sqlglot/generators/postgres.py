@@ -986,3 +986,12 @@ class PostgresGenerator(generator.Generator):
         )
 
         return self.sql(case_expr)
+
+    def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.func(
+            "TO_CHAR",
+            exp.UnixToTime(this=expression.this.copy()),
+            self.format_time(expression) or self.dialect.TIME_FORMAT,
+        )

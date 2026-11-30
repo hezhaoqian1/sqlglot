@@ -441,8 +441,10 @@ class PrestoGenerator(generator.Generator):
         exp.TsOrDsDiff: _ts_or_ds_diff_sql,
         exp.TsOrDsToDate: _ts_or_ds_to_date_sql,
         exp.Unhex: rename_func("FROM_HEX"),
-        exp.UnixToStr: lambda self, e: (
-            f"DATE_FORMAT(FROM_UNIXTIME({self.sql(e, 'this')}), {self.format_time(e)})"
+        exp.UnixToStr: lambda self, e: self.func(
+            "DATE_FORMAT",
+            self.func("FROM_UNIXTIME", e.this),
+            self.format_time(e) or self.dialect.TIME_FORMAT,
         ),
         exp.UnixToTime: _unix_to_time_sql,
         exp.UnixToTimeStr: lambda self, e: f"CAST(FROM_UNIXTIME({self.sql(e, 'this')}) AS VARCHAR)",
