@@ -370,12 +370,16 @@ class PostgresGenerator(generator.Generator):
         # ARRAY_LENGTH(arr, 1) returns NULL for an empty array, whereas CARDINALITY returns 0
         if not expression.expression:
             if is_json_expr(expression.this, include_variant=True):
-                func_name = (
-                    "JSONB_ARRAY_LENGTH"
-                    if self._is_jsonb_expr(expression.this)
-                    else "JSON_ARRAY_LENGTH"
+                is_jsonb = self._is_jsonb_expr(expression.this)
+                func_name = "JSONB_ARRAY_LENGTH" if is_jsonb else "JSON_ARRAY_LENGTH"
+                return self.sql(
+                    exp.case().when(
+                        exp.JSONType(this=expression.this.copy(), jsonb=is_jsonb).eq(
+                            exp.Literal.string("array")
+                        ),
+                        exp.func(func_name, expression.this.copy()),
+                    )
                 )
-                return self.func(func_name, expression.this)
             return self.func("CARDINALITY", expression.this)
 
         return super().arraysize_sql(expression)

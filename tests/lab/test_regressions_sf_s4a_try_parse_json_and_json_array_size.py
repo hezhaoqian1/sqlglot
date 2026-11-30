@@ -112,7 +112,7 @@ class TestSFS4aTryParseJSONAndJSONArraySize(unittest.TestCase):
         sf_len = parse_one("""SELECT ARRAY_SIZE(PARSE_JSON('[1, 2, 3]'))""", read="snowflake")
         self.assertEqual(
             sf_len.copy().sql("postgres"),
-            """SELECT JSON_ARRAY_LENGTH(CAST('[1, 2, 3]' AS JSON))""",
+            """SELECT CASE WHEN JSON_TYPEOF(CAST('[1, 2, 3]' AS JSON)) = 'array' THEN JSON_ARRAY_LENGTH(CAST('[1, 2, 3]' AS JSON)) END""",
         )
         for target in ("presto", "trino", "athena"):
             with self.subTest(target=target):
@@ -126,14 +126,17 @@ class TestSFS4aTryParseJSONAndJSONArraySize(unittest.TestCase):
             parse_one("SELECT ARRAY_SIZE(CAST(s AS JSONB)['items'])", read="postgres").sql(
                 "postgres"
             ),
-            "SELECT JSONB_ARRAY_LENGTH(CAST(s AS JSONB)['items'])",
+            "SELECT CASE WHEN JSONB_TYPEOF(CAST(s AS JSONB)['items']) = 'array' THEN JSONB_ARRAY_LENGTH(CAST(s AS JSONB)['items']) END",
         )
         jb_ann = annotate_types(
             parse_one("SELECT ARRAY_SIZE(t.jb) FROM t", read="snowflake"),
             schema={"t": {"jb": "JSONB"}},
             dialect="postgres",
         )
-        self.assertEqual(jb_ann.sql("postgres"), "SELECT JSONB_ARRAY_LENGTH(t.jb) FROM t")
+        self.assertEqual(
+            jb_ann.sql("postgres"),
+            "SELECT CASE WHEN JSONB_TYPEOF(t.jb) = 'array' THEN JSONB_ARRAY_LENGTH(t.jb) END FROM t",
+        )
 
         # Positive controls: non-JSON arrays and 2-arg ARRAY_LENGTH stay unchanged
         arr = parse_one("SELECT ARRAY_SIZE(arr) FROM t", read="snowflake")

@@ -2994,7 +2994,12 @@ class DuckDBGenerator(generator.Generator):
 
     def arraysize_sql(self, expression: exp.ArraySize) -> str:
         if not expression.expression and is_json_expr(expression.this, include_variant=True):
-            return self.func("JSON_ARRAY_LENGTH", expression.this)
+            return self.sql(
+                exp.case().when(
+                    exp.JSONType(this=expression.this.copy()).eq(exp.Literal.string("ARRAY")),
+                    exp.func("JSON_ARRAY_LENGTH", expression.this.copy()),
+                )
+            )
         return super().arraysize_sql(expression)
 
     def _objectagg_sql(
