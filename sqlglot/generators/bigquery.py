@@ -1043,8 +1043,17 @@ class BigQueryGenerator(generator.Generator):
                 # BQ doesn't support bracket syntax with string values for structs
                 return f"{self.sql(this)}.{arg.name}"
 
-        expressions_sql = self.expressions(expression, flat=True)
         offset = expression.args.get("offset")
+        bracket_expressions = (
+            self.bracket_offset_expressions(expression)
+            if offset is None
+            else expression.expressions
+        )
+        expressions_sql = (
+            self.expressions(expression, flat=True)
+            if bracket_expressions is expression.expressions
+            else ", ".join(self.sql(e) for e in bracket_expressions)
+        )
 
         if offset == 0:
             expressions_sql = f"OFFSET({expressions_sql})"

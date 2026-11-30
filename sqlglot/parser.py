@@ -8967,12 +8967,24 @@ class Parser:
                     dialect=self.dialect,
                 )
 
+            orig_expressions = expressions
             expressions = apply_index_offset(
                 this, expressions, -self.dialect.INDEX_OFFSET, dialect=self.dialect
             )
+            target = this
             this = self.expression(
-                exp.Bracket(this=this, expressions=expressions), comments=this.pop_comments()
+                exp.Bracket(this=target, expressions=expressions), comments=target.pop_comments()
             )
+            if self.dialect.INDEX_OFFSET and len(orig_expressions) == 1:
+                if expressions is not orig_expressions:
+                    if target.is_type(exp.DType.UNKNOWN):
+                        this.meta["speculative_offset"] = -self.dialect.INDEX_OFFSET
+                elif (
+                    target.is_type(exp.DType.UNKNOWN, exp.DType.ARRAY)
+                    and not isinstance(orig_expressions[0], exp.Slice)
+                    and orig_expressions[0].is_type(exp.DType.UNKNOWN)
+                ):
+                    this.meta["index_offset"] = self.dialect.INDEX_OFFSET
 
         self._add_comments(this)
         return self._parse_bracket(this)

@@ -3993,14 +3993,31 @@ class Generator:
         if expression.args.get("json_access"):
             return expression.expressions
 
+        speculative_offset = expression.meta_get("speculative_offset")
+        if (
+            speculative_offset
+            and len(expression.expressions) == 1
+            and expression.this
+            and expression.this.type
+            and not expression.this.is_type(exp.DType.UNKNOWN, exp.DType.ARRAY)
+        ):
+            from sqlglot.optimizer.simplify import simplify
+
+            return [simplify(expression.expressions[0].copy() + (-speculative_offset))]
+
         # Explicit OFFSET/SAFE_OFFSET (offset=0, safe is not None) or ARRAY-typed ORDINAL/ELEMENT_AT
         # guarantees integer array indexing even when the index expression has UNKNOWN type.
         safe = expression.args.get("safe")
+        base_offset = expression.args.get("offset")
+        if base_offset is None:
+            base_offset = expression.meta_get("index_offset", 0)
+
+        target_offset = index_offset if index_offset is not None else self.dialect.INDEX_OFFSET
 
         return apply_index_offset(
             expression.this,
             expression.expressions,
-            (index_offset or self.dialect.INDEX_OFFSET) - expression.args.get("offset", 0),
+            target_offset - base_offset,
             dialect=self.dialect,
             allow_unknown_index=safe is not None and expression.args.get("offset") == 0,
             allow_unknown_index_for_array=safe is not None,

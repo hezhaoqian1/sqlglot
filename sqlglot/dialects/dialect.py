@@ -1464,15 +1464,28 @@ def guard_safe_zero_based_bracket(
         expression.args.get("offset") == 0
         and expression.args.get("safe") is True
         and key is not None
-        and not (isinstance(key, exp.Literal) and key.is_int and int(key.to_py()) >= 1)
     ):
-        case: exp.Expr = exp.Case(ifs=[exp.If(this=key.copy() >= 1, true=access_sql)])
-        if (
-            isinstance(expression.parent, (exp.Dot, exp.Bracket))
-            and expression.parent.this is expression
-        ):
-            case = exp.paren(case, copy=False)
-        return self.sql(case)
+        this = expression.this
+        if this and not this.type and not expression.args.get("json_access"):
+            from sqlglot.optimizer.annotate_types import annotate_types
+
+            annotate_types(this, dialect=self.dialect)
+
+        min_index = (
+            0
+            if expression.args.get("json_access")
+            or len(expression.expressions) != 1
+            or (this and this.type and not this.is_type(exp.DType.UNKNOWN, exp.DType.ARRAY))
+            else 1
+        )
+        if not (isinstance(key, exp.Literal) and key.is_int and int(key.to_py()) >= min_index):
+            case: exp.Expr = exp.Case(ifs=[exp.If(this=key.copy() >= min_index, true=access_sql)])
+            if (
+                isinstance(expression.parent, (exp.Dot, exp.Bracket))
+                and expression.parent.this is expression
+            ):
+                case = exp.paren(case, copy=False)
+            return self.sql(case)
     return access_sql
 
 

@@ -1075,6 +1075,31 @@ class TypeAnnotator:
         bracket_arg = seq_get(expression.expressions, 0)
         this = expression.this
 
+        if (
+            bracket_arg is not None
+            and len(expression.expressions) == 1
+            and this
+            and this.type
+            and not this.is_type(exp.DType.UNKNOWN)
+        ):
+            speculative_offset = expression.meta_get("speculative_offset")
+            if speculative_offset:
+                expression.meta.pop("speculative_offset", None)
+                if not this.is_type(exp.DType.ARRAY):
+                    from sqlglot.optimizer.simplify import simplify
+
+                    restored = simplify(bracket_arg.copy() + (-speculative_offset))
+                    prev_overwrite = self._overwrite_types
+                    self._overwrite_types = False
+                    try:
+                        self.annotate_expression(restored)
+                    finally:
+                        self._overwrite_types = prev_overwrite
+                    expression.set("expressions", [restored])
+                    bracket_arg = restored
+            elif not this.is_type(exp.DType.ARRAY) and expression.meta_get("index_offset"):
+                expression.meta.pop("index_offset", None)
+
         if isinstance(bracket_arg, exp.Slice):
             self._set_type(expression, this.type)
         elif this.type.is_type(exp.DType.ARRAY):
