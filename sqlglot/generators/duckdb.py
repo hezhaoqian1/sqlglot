@@ -2983,13 +2983,18 @@ class DuckDBGenerator(generator.Generator):
 
     def parsejson_sql(self, expression: exp.ParseJSON) -> str:
         arg = expression.this
-        if expression.args.get("safe"):
+        if expression.args.get("safe") is True and arg:
             return self.sql(
                 exp.case()
-                .when(exp.func("json_valid", arg), exp.cast(arg.copy(), "JSON"))
+                .when(exp.func("json_valid", arg.copy()), exp.cast(arg.copy(), "JSON"))
                 .else_(exp.null())
             )
         return self.func("JSON", arg)
+
+    def arraysize_sql(self, expression: exp.ArraySize) -> str:
+        if not expression.expression and is_json_expr(expression.this, include_variant=True):
+            return self.func("JSON_ARRAY_LENGTH", expression.this)
+        return super().arraysize_sql(expression)
 
     def unicode_sql(self, expression: exp.Unicode) -> str:
         if expression.args.get("empty_is_null"):

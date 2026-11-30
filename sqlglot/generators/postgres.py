@@ -368,6 +368,13 @@ class PostgresGenerator(generator.Generator):
     def arraysize_sql(self, expression: exp.ArraySize) -> str:
         # ARRAY_LENGTH(arr, 1) returns NULL for an empty array, whereas CARDINALITY returns 0
         if not expression.expression:
+            if is_json_expr(expression.this, include_variant=True):
+                func_name = (
+                    "JSONB_ARRAY_LENGTH"
+                    if self._is_jsonb_expr(expression.this)
+                    else "JSON_ARRAY_LENGTH"
+                )
+                return self.func(func_name, expression.this)
             return self.func("CARDINALITY", expression.this)
 
         return super().arraysize_sql(expression)
@@ -439,7 +446,9 @@ class PostgresGenerator(generator.Generator):
         exp.JSONExtractScalar: _json_extract_sql("JSON_EXTRACT_PATH_TEXT", "->>"),
         exp.JSONBExtract: lambda self, e: arrow_json_extract_sql(self, e, op="#>"),
         exp.JSONBExtractScalar: lambda self, e: arrow_json_extract_sql(self, e, op="#>>"),
-        exp.ParseJSON: lambda self, e: self.sql(exp.cast(e.this, exp.DType.JSON)),
+        exp.ParseJSON: lambda self, e: (
+            self.sql(exp.cast(e.this, exp.DType.JSON)) if e.this else self.function_fallback_sql(e)
+        ),
         exp.JSONPathKey: json_path_key_only_name,
         exp.JSONPathRoot: lambda *_: "",
         exp.JSONPathSubscript: lambda self, e: self.json_path_part(e.this),

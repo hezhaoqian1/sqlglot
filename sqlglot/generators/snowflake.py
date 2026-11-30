@@ -528,7 +528,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.Min: min_or_least,
         exp.NthValue: nth_value_from_sql,
         exp.ParseJSON: lambda self, e: self.func(
-            f"{'TRY_' if e.args.get('safe') else ''}PARSE_JSON", e.this
+            f"{'TRY_' if e.args.get('safe') is True else ''}PARSE_JSON", e.this
         ),
         exp.ToBinary: lambda self, e: self.func(
             f"{'TRY_' if e.args.get('safe') else ''}TO_BINARY", e.this, e.args.get("format")

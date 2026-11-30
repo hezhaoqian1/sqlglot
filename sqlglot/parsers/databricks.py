@@ -26,6 +26,7 @@ class DatabricksParser(SparkParser):
         "DATE_DIFF": build_date_delta(exp.DateDiff),
         "NOW": exp.CurrentTimestamp.from_arg_list,
         "TO_DATE": build_formatted_time(exp.TsOrDsToDate),
+        "TRY_PARSE_JSON": lambda args: exp.ParseJSON(this=seq_get(args, 0), safe=True),
         "UNIFORM": lambda args: exp.Uniform(
             this=seq_get(args, 0), expression=seq_get(args, 1), seed=seq_get(args, 2)
         ),

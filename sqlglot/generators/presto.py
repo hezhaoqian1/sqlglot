@@ -12,6 +12,7 @@ from sqlglot.dialects.dialect import (
     datestrtodate_sql,
     encode_decode_sql,
     if_sql,
+    is_json_expr,
     left_to_substring_sql,
     no_ilike_sql,
     no_pivot_sql,
@@ -799,3 +800,20 @@ class PrestoGenerator(generator.Generator):
                 return self.sql(exp.Lateral(this=query))
             return self.sql(query)
         return super().unnest_sql(expression)
+
+    def parsejson_sql(self, expression: exp.ParseJSON) -> str:
+        if expression.args.get("safe") is True and not isinstance(expression.parent, exp.Try):
+            return self.sql(
+                exp.Try(
+                    this=exp.ParseJSON(
+                        this=expression.this.copy() if expression.this else None,
+                        expression=expression.expression.copy() if expression.expression else None,
+                    )
+                )
+            )
+        return super().parsejson_sql(expression)
+
+    def arraysize_sql(self, expression: exp.ArraySize) -> str:
+        if not expression.expression and is_json_expr(expression.this, include_variant=True):
+            return self.func("JSON_ARRAY_LENGTH", expression.this)
+        return super().arraysize_sql(expression)

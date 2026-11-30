@@ -157,6 +157,11 @@ class DatabricksGenerator(SparkGenerator):
 
         return super().lateral_sql(expression)
 
+    def parsejson_sql(self, expression: exp.ParseJSON) -> str:
+        if expression.args.get("safe") is True:
+            return self.func("TRY_PARSE_JSON", expression.this, expression.expression)
+        return super().parsejson_sql(expression)
+
     def datatype_sql(self, expression: exp.DataType) -> str:
         # Databricks only supports a timestamp precision of 6 (microseconds) or 7 to 9
         # (nanoseconds), so drop any other precision it would reject, e.g. TIMESTAMP(0)

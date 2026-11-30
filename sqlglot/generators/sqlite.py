@@ -360,7 +360,7 @@ class SQLiteGenerator(generator.Generator):
         this = expression.copy()
         if not isinstance(this, exp.Paren):
             unwrapped: exp.Expr | None = this
-            while isinstance(unwrapped, exp.ParseJSON):
+            while isinstance(unwrapped, exp.ParseJSON) and unwrapped.args.get("safe") is not True:
                 unwrapped = unwrapped.this
             if isinstance(unwrapped, (exp.Binary, exp.Unary)) and not isinstance(
                 unwrapped, exp.Paren
@@ -432,6 +432,21 @@ class SQLiteGenerator(generator.Generator):
                 .when(exp.Literal.string("null"), exp.Literal.string("NULL_VALUE"))
             )
         return self.function_fallback_sql(expression)
+
+    def parsejson_sql(self, expression: exp.ParseJSON) -> str:
+        arg = expression.this
+        if expression.args.get("safe") is True and arg:
+            return self.sql(
+                exp.case()
+                .when(exp.func("json_valid", arg.copy()), exp.cast(arg.copy(), exp.DType.JSON))
+                .else_(exp.null())
+            )
+        return super().parsejson_sql(expression)
+
+    def arraysize_sql(self, expression: exp.ArraySize) -> str:
+        if not expression.expression and is_json_expr(expression.this, include_variant=True):
+            return self.func("JSON_ARRAY_LENGTH", expression.this)
+        return super().arraysize_sql(expression)
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         if expression == SQLITE_NOW:

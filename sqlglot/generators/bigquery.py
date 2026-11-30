@@ -1077,8 +1077,17 @@ class BigQueryGenerator(generator.Generator):
         return self.func("CONTAINS_SUBSTR", this, expr, expression.args.get("json_scope"))
 
     def parsejson_sql(self, expression: exp.ParseJSON) -> str:
-        if expression.args.get("is_literal"):
+        if expression.args.get("is_literal") is True:
             return f"JSON {self.sql(expression, 'this')}"
+        if expression.args.get("safe") is True and not isinstance(expression.parent, exp.SafeFunc):
+            return self.sql(
+                exp.SafeFunc(
+                    this=exp.ParseJSON(
+                        this=expression.this.copy() if expression.this else None,
+                        expression=expression.expression.copy() if expression.expression else None,
+                    )
+                )
+            )
         return super().parsejson_sql(expression)
 
     def float64_sql(self, expression: exp.Float64) -> str:
