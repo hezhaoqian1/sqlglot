@@ -1135,3 +1135,46 @@ class BigQueryGenerator(generator.Generator):
             self.unsupported(f"Unsupported CLUSTER BY {self.sql(expression, 'this')}")
             return ""
         return self.op_expressions("CLUSTER BY", expression)
+
+    def arrayslice_sql(self, expression: exp.ArraySlice) -> str:
+        start = expression.args.get("start")
+        end = expression.args.get("end")
+        if (
+            expression.this is not None
+            and expression.args.get("zero_based")
+            and expression.args.get("is_length") is False
+            and not expression.args.get("inclusive_end")
+            and start is not None
+            and end is not None
+        ):
+            # Snowflake's 'to' bound is exclusive, whereas BigQuery's end offset is inclusive.
+            # Guard end = 0 so it stays empty rather than becoming -1 (full slice to end).
+            empty_start: exp.Expr = (
+                exp.Literal.number(1)
+                if start.is_int
+                else exp.case().when(start.copy().is_(exp.null()), exp.null()).else_(1)
+            )
+            if end.is_int:
+                end_val = int(end.to_py())
+                if end_val == 0:
+                    return self.func(
+                        "ARRAY_SLICE", expression.this, empty_start, exp.Literal.number(0)
+                    )
+                return self.func(
+                    "ARRAY_SLICE", expression.this, start, exp.Literal.number(end_val - 1)
+                )
+            empty_slice = exp.ArraySlice(
+                this=expression.this.copy(), start=empty_start, end=exp.Literal.number(0)
+            )
+            shifted_slice = exp.ArraySlice(
+                this=expression.this.copy(), start=start.copy(), end=end.copy() - 1
+            )
+            case: exp.Expr = exp.case().when(end.copy().eq(0), empty_slice).else_(shifted_slice)
+            if (
+                isinstance(expression.parent, (exp.Dot, exp.Bracket))
+                and expression.parent.this is expression
+            ):
+                case = exp.paren(case, copy=False)
+            return self.sql(case)
+
+        return self.function_fallback_sql(expression)

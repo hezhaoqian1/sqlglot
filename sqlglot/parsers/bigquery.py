@@ -234,6 +234,14 @@ class BigQueryParser(parser.Parser):
     FUNCTIONS: t.ClassVar[dict[str, t.Callable]] = {
         **{k: v for k, v in parser.Parser.FUNCTIONS.items() if k != "SEARCH"},
         "APPROX_TOP_COUNT": exp.ApproxTopK.from_arg_list,
+        "ARRAY_SLICE": lambda args: exp.ArraySlice(
+            this=seq_get(args, 0),
+            start=seq_get(args, 1),
+            end=seq_get(args, 2),
+            zero_based=True,
+            is_length=False,
+            inclusive_end=True,
+        ),
         "BIT_AND": exp.BitwiseAndAgg.from_arg_list,
         "BIT_OR": exp.BitwiseOrAgg.from_arg_list,
         "BIT_XOR": exp.BitwiseXorAgg.from_arg_list,

@@ -1196,3 +1196,30 @@ class SnowflakeGenerator(generator.Generator):
                 return self.sql(exp.Mode(this=order.expressions[0].this))
 
         return super().withingroup_sql(expression)
+
+    def arrayslice_sql(self, expression: exp.ArraySlice) -> str:
+        end = expression.args.get("end")
+        if (
+            expression.this is not None
+            and expression.args.get("zero_based")
+            and expression.args.get("is_length") is False
+            and expression.args.get("inclusive_end")
+            and end is not None
+        ):
+            # BigQuery's end offset is inclusive, whereas Snowflake's 'to' bound is exclusive.
+            if end.is_int:
+                end_val = int(end.to_py())
+                end = (
+                    exp.ArraySize(this=expression.this.copy())
+                    if end_val == -1
+                    else exp.Literal.number(end_val + 1)
+                )
+            else:
+                end = (
+                    exp.case()
+                    .when(end.copy().eq(-1), exp.ArraySize(this=expression.this.copy()))
+                    .else_(end.copy() + 1)
+                )
+            return self.func("ARRAY_SLICE", expression.this, expression.args.get("start"), end)
+
+        return self.function_fallback_sql(expression)

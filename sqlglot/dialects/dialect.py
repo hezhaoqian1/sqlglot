@@ -1484,26 +1484,40 @@ def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
 
 
 def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:
-    start = expression.args["start"]
+    start = expression.args.get("start")
     end = expression.args.get("end")
 
     # Preserve unmarked slices and bounds that require runtime normalization or narrowing.
     if (
         expression.args.get("is_length") is False
         and expression.args.get("step") is None
+        and start is not None
         and start.is_int
-        and 0 <= start.to_py() <= 2**31 - 1
         and end is not None
         and end.is_int
-        and 0 <= end.to_py() <= 2**31 - 1
     ):
-        start_value = max(start.to_py(), 1)
-        return self.func(
-            "SLICE",
-            expression.this,
-            exp.Literal.number(start_value),
-            exp.Literal.number(max(end.to_py() - start_value + 1, 0)),
-        )
+        start_py = int(start.to_py())
+        end_py = int(end.to_py())
+        if expression.args.get("zero_based"):
+            if 0 <= start_py <= 2**31 - 2 and 0 <= end_py <= 2**31 - 2:
+                length = max(
+                    end_py - start_py + (1 if expression.args.get("inclusive_end") else 0),
+                    0,
+                )
+                return self.func(
+                    "SLICE",
+                    expression.this,
+                    exp.Literal.number(start_py + 1),
+                    exp.Literal.number(length),
+                )
+        elif 0 <= start_py <= 2**31 - 1 and 0 <= end_py <= 2**31 - 1:
+            start_value = max(start_py, 1)
+            return self.func(
+                "SLICE",
+                expression.this,
+                exp.Literal.number(start_value),
+                exp.Literal.number(max(end_py - start_value + 1, 0)),
+            )
 
     return rename_func("SLICE")(self, expression)
 

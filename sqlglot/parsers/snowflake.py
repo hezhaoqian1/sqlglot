@@ -481,6 +481,7 @@ class SnowflakeParser(parser.Parser):
             start=seq_get(args, 1),
             end=seq_get(args, 2),
             zero_based=True,
+            is_length=False,
         ),
         "ARRAY_SORT": _build_array_sort,
         "ARRAY_FLATTEN": exp.Flatten.from_arg_list,

@@ -98,6 +98,7 @@ class ArraySlice(Expression, Func):
         "step": False,
         "zero_based": False,
         "is_length": False,
+        "inclusive_end": False,
     }
 
 

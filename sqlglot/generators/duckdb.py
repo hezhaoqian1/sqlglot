@@ -3811,33 +3811,22 @@ class DuckDBGenerator(generator.Generator):
         Spark's SLICE uses a length, so normalize negative starts before computing
         the inclusive end index. Starts before the array produce an empty slice.
 
-        Transpiles Snowflake's ARRAY_SLICE (0-indexed, exclusive end) to DuckDB's
-        ARRAY_SLICE (1-indexed, inclusive end) by wrapping start and end in CASE
-        expressions that adjust the index at query time:
-          - start: CASE WHEN start >= 0 THEN start + 1 ELSE start END
-          - end:   CASE WHEN end < 0 THEN end - 1 ELSE end END
+        Transpiles 0-indexed ARRAY_SLICE (Snowflake exclusive end, BigQuery inclusive end)
+        to DuckDB's 1-indexed inclusive ARRAY_SLICE using CASE expressions:
+          - start:            CASE WHEN start >= 0 THEN start + 1 ELSE start END
+          - end (exclusive):  CASE WHEN end < 0 THEN end - 1 ELSE end END
+          - end (inclusive):  CASE WHEN end >= 0 THEN end + 1 ELSE end END
         """
         start, end = expression.args.get("start"), expression.args.get("end")
 
         if expression.args.get("zero_based"):
             if start is not None:
-                start = (
-                    exp.case()
-                    .when(
-                        exp.GTE(this=start.copy(), expression=exp.Literal.number(0)),
-                        exp.Add(this=start.copy(), expression=exp.Literal.number(1)),
-                    )
-                    .else_(start)
-                )
+                start = exp.case().when(start.copy() >= 0, start.copy() + 1).else_(start.copy())
             if end is not None and not expression.args.get("is_length"):
-                end = (
-                    exp.case()
-                    .when(
-                        exp.LT(this=end.copy(), expression=exp.Literal.number(0)),
-                        exp.Sub(this=end.copy(), expression=exp.Literal.number(1)),
-                    )
-                    .else_(end)
-                )
+                if expression.args.get("inclusive_end"):
+                    end = exp.case().when(end.copy() >= 0, end.copy() + 1).else_(end.copy())
+                else:
+                    end = exp.case().when(end.copy() < 0, end.copy() - 1).else_(end.copy())
 
         if expression.args.get("is_length") and start is not None and end is not None:
             if not start.is_int or start.to_py() < 0:
