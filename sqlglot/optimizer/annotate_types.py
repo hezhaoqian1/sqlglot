@@ -336,13 +336,17 @@ class TypeAnnotator:
                 selects = src_types
 
             elif isinstance(source, Scope):
-                selects = self._get_source_scope_selects(source)
+                selected = scope.selected_sources.get(source_name)
+                ref_node = selected[0] if selected else None
+                selects = self._get_source_scope_selects(source, ref_node=ref_node)
 
             self._scope_source_selects[key] = selects
 
         return selects
 
-    def _get_source_scope_selects(self, source: Scope) -> dict[str, exp.DataType | exp.DType]:
+    def _get_source_scope_selects(
+        self, source: Scope, ref_node: exp.Expr | None = None
+    ) -> dict[str, exp.DataType | exp.DType]:
         expression = source.expression
 
         if source.is_cte:
@@ -405,11 +409,54 @@ class TypeAnnotator:
 
             return result
 
+        if ref_node is None and isinstance(expression.parent, exp.Subquery):
+            ref_node = expression.parent
+        ref_columns = (
+            ref_node.alias_column_names if isinstance(ref_node, (exp.Table, exp.Subquery)) else []
+        )
+        outer_columns = source.outer_columns
+        alias_columns: list[str] = []
+        if ref_columns or outer_columns:
+            max_len = max(len(ref_columns), len(outer_columns))
+            alias_columns = [
+                (
+                    ref_columns[i]
+                    if i < len(ref_columns) and ref_columns[i]
+                    else outer_columns[i]
+                    if i < len(outer_columns) and outer_columns[i]
+                    else ""
+                )
+                for i in range(max_len)
+            ]
+
         if isinstance(expression, exp.SetOperation):
-            return dict(self._get_setop_column_types(expression))
+            setop_types = self._get_setop_column_types(expression)
+            if alias_columns and len(alias_columns) <= len(setop_types):
+                return {
+                    (
+                        alias_columns[i] if i < len(alias_columns) and alias_columns[i] else name
+                    ): col_type
+                    for i, (name, col_type) in enumerate(setop_types)
+                }
+            return dict(setop_types)
 
         if isinstance(expression, exp.Selectable):
-            return {s.alias_or_name: s.type for s in expression.selects if s.type}
+            selects = expression.selects
+            if (
+                alias_columns
+                and len(alias_columns) <= len(selects)
+                and not any(s.is_star or isinstance(s, exp.Aliases) for s in selects)
+            ):
+                return {
+                    (
+                        alias_columns[i]
+                        if i < len(alias_columns) and alias_columns[i]
+                        else s.alias_or_name
+                    ): s.type
+                    for i, s in enumerate(selects)
+                    if s.type
+                }
+            return {s.alias_or_name: s.type for s in selects if s.type}
 
         return {}
 
