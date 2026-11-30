@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    adjust_generate_series_end,
     array_append_sql,
     array_concat_sql,
     date_delta_sql,
@@ -498,12 +499,6 @@ class SnowflakeGenerator(generator.Generator):
         ),
         exp.FromTimeZone: lambda self, e: self.func(
             "CONVERT_TIMEZONE", e.args.get("zone"), "'UTC'", e.this
-        ),
-        exp.GenerateSeries: lambda self, e: self.func(
-            "ARRAY_GENERATE_RANGE",
-            e.args["start"],
-            e.args["end"] if e.args.get("is_end_exclusive") else e.args["end"] + 1,
-            e.args.get("step"),
         ),
         exp.GetExtract: rename_func("GET"),
         exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, sep=""),
@@ -1068,6 +1063,14 @@ class SnowflakeGenerator(generator.Generator):
             expr_sql = self.sql(exp.WithinGroup(this=expr_sql, expression=order))
 
         return expr_sql
+
+    def generateseries_sql(self, expression: exp.GenerateSeries) -> str:
+        start = expression.args.get("start")
+        end = expression.args.get("end")
+        step = expression.args.get("step")
+        if expression.args.get("is_end_exclusive") is not True and end is not None:
+            end = adjust_generate_series_end(end, step, to_exclusive=True)
+        return self.func("ARRAY_GENERATE_RANGE", start, end, step)
 
     @unsupported_args("expression")
     def jsontype_sql(self, expression: exp.JSONType) -> str:

@@ -1838,6 +1838,40 @@ def array_append_sql(
     return _array_append_sql
 
 
+def adjust_generate_series_end(
+    end: exp.Expr, step: exp.Expr | None, to_exclusive: bool
+) -> exp.Expr:
+    """Shift an inclusive/exclusive GenerateSeries end bound by +/- 1 in the step direction."""
+    pos_end = end.copy() + 1 if to_exclusive else end.copy() - 1
+    neg_end = end.copy() - 1 if to_exclusive else end.copy() + 1
+
+    if not step:
+        return pos_end
+
+    step_val = step.unnest()
+    if step_val.is_number:
+        val = step_val.to_py()
+        return neg_end if isinstance(val, (int, float, Decimal)) and val < 0 else pos_end
+
+    neg = False
+    inner: exp.Expr | None = step_val
+    while isinstance(inner, exp.Neg):
+        neg = not neg
+        inner = inner.this.unnest() if inner.this is not None else None
+    if isinstance(inner, exp.Interval):
+        arg = inner.this.unnest() if inner.this is not None else None
+        if arg is not None:
+            if arg.is_number:
+                arg_val = arg.to_py()
+                if isinstance(arg_val, (int, float, Decimal)) and arg_val < 0:
+                    neg = not neg
+            elif arg.is_string and arg.name.lstrip().startswith("-"):
+                neg = not neg
+        return neg_end if neg else pos_end
+
+    return exp.case().when(step.copy() < 0, neg_end).else_(pos_end)
+
+
 def generate_series_sql(
     func_name: str, exclusive_func_name: str | None = None
 ) -> t.Callable[[Generator, exp.GenerateSeries], str]:
@@ -1846,15 +1880,12 @@ def generate_series_sql(
         end = expression.args.get("end")
         step = expression.args.get("step")
 
-        if expression.args.get("is_end_exclusive"):
+        if expression.args.get("is_end_exclusive") is True:
             if exclusive_func_name:
                 return self.func(exclusive_func_name, start, end, step)
-            # The last value is one before the end in the direction of the step
-            if step and step.is_int and t.cast(int, step.to_py()) < 0:
-                adjusted_end: exp.Expr = exp.Add(this=end, expression=exp.Literal.number(1))
-            else:
-                adjusted_end = exp.Sub(this=end, expression=exp.Literal.number(1))
-            return self.func(func_name, start, adjusted_end, step)
+            if end is not None:
+                end = adjust_generate_series_end(end, step, to_exclusive=False)
+            return self.func(func_name, start, end, step)
 
         return self.func(func_name, start, end, step)
 
