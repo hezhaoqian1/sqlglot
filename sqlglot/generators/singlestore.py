@@ -180,7 +180,6 @@ class SingleStoreGenerator(MySQLGenerator):
         exp.JSONObject: unsupported_args("null_handling", "unique_keys", "return_type", "encoding")(
             rename_func("JSON_BUILD_OBJECT")
         ),
-        exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} % 7) + 1)",
         exp.DayOfMonth: rename_func("DAY"),
         exp.Hll: rename_func("APPROX_COUNT_DISTINCT"),
         exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),
@@ -1621,3 +1620,10 @@ class SingleStoreGenerator(MySQLGenerator):
         not_null = " NOT NULL" if expression.args.get("not_null") else ""
         type = self.sql(expression, "data_type") or "AUTO"
         return f"AS {this} PERSISTED {type}{not_null}"
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        # SingleStore DAYOFWEEK is Sunday=1..Saturday=7; ISO is Monday=1..Sunday=7
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        return self.sql(
+            exp.paren(exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False) + 1, copy=False)
+        )
