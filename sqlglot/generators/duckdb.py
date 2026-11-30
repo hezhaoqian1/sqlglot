@@ -977,14 +977,12 @@ def _build_week_trunc_expression(
     Shift formula: Sunday (7) gets +1, others get (1 - start_dow).
     """
     shift_days = 1 if start_dow == 7 else 1 - start_dow
-    truncated = exp.func("DATE_TRUNC", unit=exp.var("WEEK"), this=date_expr)
-
     if shift_days == 0:
-        return truncated
+        return exp.func("DATE_TRUNC", unit=exp.var("WEEK"), this=date_expr.copy())
 
     shift = exp.Interval(this=exp.Literal.string(str(shift_days)), unit=exp.var("DAY"))
-    shifted_date = exp.DateAdd(this=date_expr, expression=shift)
-    truncated.set("this", shifted_date)
+    shifted_date = exp.DateAdd(this=date_expr.copy(), expression=shift)
+    truncated = exp.func("DATE_TRUNC", unit=exp.var("WEEK"), this=shifted_date)
 
     if preserve_start_day:
         interval = exp.Interval(this=exp.Literal.string(str(-shift_days)), unit=exp.var("DAY"))
@@ -1013,15 +1011,16 @@ def _date_diff_sql(self: DuckDBGenerator, expression: exp.DateDiff | exp.Datetim
     date_part_boundary = expression.args.get("date_part_boundary")
 
     # Extract week start day; returns None if day is dynamic (column/placeholder)
+    unit_sql: exp.Expr | None = None
     week_start = week_unit_to_dow(unit)
     if date_part_boundary and week_start and this and expr:
-        expression.set("unit", exp.Literal.string("WEEK"))
+        unit_sql = exp.Literal.string("WEEK")
 
         # Truncate both dates to week boundaries to respect input dialect semantics
         this = _build_week_trunc_expression(this, week_start)
         expr = _build_week_trunc_expression(expr, week_start)
 
-    return self.func("DATE_DIFF", unit_to_str(expression), expr, this)
+    return self.func("DATE_DIFF", unit_sql or unit_to_str(expression), expr, this)
 
 
 def _generate_datetime_array_sql(
@@ -2525,17 +2524,19 @@ class DuckDBGenerator(generator.Generator):
         - For n > 0: returns (n - 1) % 32768 (maximum return value is 32767)
         """
         this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
 
         return self.sql(
             exp.Mod(
                 this=exp.Paren(
                     this=exp.If(
-                        this=exp.GT(this=this, expression=exp.Literal.number(0)),
+                        this=exp.GT(this=this.copy(), expression=exp.Literal.number(0)),
                         true=this - exp.Literal.number(1),
-                        false=exp.Abs(this=this),
+                        false=exp.Abs(this=this.copy()),
                     )
                 ),
-                expression=MAX_BIT_POSITION,
+                expression=MAX_BIT_POSITION.copy(),
             )
         )
 
@@ -4787,17 +4788,20 @@ class DuckDBGenerator(generator.Generator):
             else weekstart_unit_to_str(self, expression, century_from_zero=True)
         )
 
-        if week_start:
+        if week_start and date:
             result = self.sql(
                 _build_week_trunc_expression(date, week_start, preserve_start_day=True)
             )
         else:
             result = self.func("DATE_TRUNC", unit, date)
 
-        if expression.args.get("input_type_preserved") and date.is_type(
-            *exp.DataType.TEMPORAL_TYPES
+        if (
+            date
+            and date.type
+            and expression.args.get("input_type_preserved")
+            and date.is_type(*exp.DataType.TEMPORAL_TYPES)
         ):
-            return self.sql(exp.Cast(this=result, to=date.type))
+            return self.sql(exp.Cast(this=result, to=date.type.copy()))
 
         return result
 
@@ -4826,14 +4830,14 @@ class DuckDBGenerator(generator.Generator):
         )
         date_unit = is_date_unit(unit) or bool(week_start)
 
-        def _trunc_expr(this: exp.Expr) -> exp.Expr:
-            if week_start:
+        def _trunc_expr(this: exp.Expr | None) -> exp.Expr:
+            if week_start and this:
                 return _build_week_trunc_expression(
                     this, week_start, preserve_start_day=True, cast_to_date=False
                 )
             return exp.DateTrunc(
-                unit=unit,
-                this=this,
+                unit=unit.copy() if unit else None,
+                this=this.copy() if this else None,
                 century_from_zero=expression.args.get("century_from_zero"),
             )
 
@@ -4842,26 +4846,28 @@ class DuckDBGenerator(generator.Generator):
             # Double AT TIME ZONE needed for BigQuery compatibility:
             # 1. First AT TIME ZONE: ensures truncation happens in the target timezone
             # 2. Second AT TIME ZONE: converts the DATE result back to TIMESTAMPTZ (preserving time component)
-            timestamp = exp.AtTimeZone(this=timestamp, zone=zone)
+            timestamp = exp.AtTimeZone(
+                this=timestamp.copy() if timestamp else None, zone=zone.copy()
+            )
             trunced = _trunc_expr(timestamp)
             if isinstance(trunced, exp.DateAdd):
                 # Parenthesize so the trailing AT TIME ZONE binds to the whole shifted expression
                 trunced = exp.Paren(this=trunced)
-            return self.sql(exp.AtTimeZone(this=trunced, zone=zone))
+            return self.sql(exp.AtTimeZone(this=trunced, zone=zone.copy()))
 
         result = self.sql(_trunc_expr(timestamp))
-        if expression.args.get("input_type_preserved"):
-            if timestamp.type and timestamp.is_type(exp.DType.TIME, exp.DType.TIMETZ):
+        if timestamp and timestamp.type and expression.args.get("input_type_preserved"):
+            if timestamp.is_type(exp.DType.TIME, exp.DType.TIMETZ):
                 dummy_date = exp.Cast(
                     this=exp.Literal.string("1970-01-01"),
                     to=exp.DataType(this=exp.DType.DATE),
                 )
-                date_time = exp.Add(this=dummy_date, expression=timestamp)
+                date_time = exp.Add(this=dummy_date, expression=timestamp.copy())
                 result = self.func("DATE_TRUNC", unit, date_time)
-                return self.sql(exp.Cast(this=result, to=timestamp.type))
+                return self.sql(exp.Cast(this=result, to=timestamp.type.copy()))
 
             if timestamp.is_type(*exp.DataType.TEMPORAL_TYPES):
-                return self.sql(exp.Cast(this=result, to=timestamp.type))
+                return self.sql(exp.Cast(this=result, to=timestamp.type.copy()))
 
         return result
 
@@ -4873,16 +4879,21 @@ class DuckDBGenerator(generator.Generator):
 
         unit_str = unit.name.upper() if isinstance(unit, (exp.Var, exp.Literal)) else ""
 
-        if expression.args.get("boundary_for_date") and all(
-            arg.is_type(exp.DType.DATE, exp.DType.DATETIME, exp.DType.TIMESTAMP)
-            for arg in (expression.this, expression.expression)
+        if (
+            expression.args.get("boundary_for_date")
+            and expression.this
+            and expression.expression
+            and all(
+                arg.is_type(exp.DType.DATE, exp.DType.DATETIME, exp.DType.TIMESTAMP)
+                for arg in (expression.this, expression.expression)
+            )
         ):
             return _date_diff_sql(
                 self,
                 exp.DateDiff(
-                    this=expression.this,
-                    expression=expression.expression,
-                    unit=unit,
+                    this=expression.this.copy(),
+                    expression=expression.expression.copy(),
+                    unit=unit.copy() if unit else None,
                     date_part_boundary=True,
                 ),
             )
