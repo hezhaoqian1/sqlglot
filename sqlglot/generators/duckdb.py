@@ -1009,11 +1009,13 @@ def _date_diff_sql(self: DuckDBGenerator, expression: exp.DateDiff | exp.Datetim
     # Whereas for other units such as MONTH it does respect month boundaries:
     #  SELECT DATE_DIFF('MONTH', CAST('2024-11-30' AS DATE), CAST('2024-12-01' AS DATE)) --> 1 (Month crossed)
     date_part_boundary = expression.args.get("date_part_boundary")
+    if date_part_boundary is False:
+        return self.func("DATE_SUB", unit_to_str(expression), expr, this)
 
     # Extract week start day; returns None if day is dynamic (column/placeholder)
     unit_sql: exp.Expr | None = None
     week_start = week_unit_to_dow(unit)
-    if date_part_boundary and week_start and this and expr:
+    if date_part_boundary is True and week_start and this and expr:
         unit_sql = exp.Literal.string("WEEK")
 
         # Truncate both dates to week boundaries to respect input dialect semantics

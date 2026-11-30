@@ -26,14 +26,18 @@ def _build_datediff(args: list) -> exp.Expr:
     this = seq_get(args, 0)
     expression = seq_get(args, 1)
 
+    date_part_boundary = None
     if len(args) == 3:
         unit = exp.var(this.name) if this and this.name else this
         this = args[2]
+        if not unit or unit.name.upper() != "WEEK":
+            date_part_boundary = False
 
     return exp.DateDiff(
         this=exp.TsOrDsToDate(this=this) if this else None,
         expression=exp.TsOrDsToDate(this=expression) if expression else None,
         unit=unit,
+        date_part_boundary=date_part_boundary,
     )
 
 

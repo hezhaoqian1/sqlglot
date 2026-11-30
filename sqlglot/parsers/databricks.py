@@ -7,6 +7,13 @@ from sqlglot.parsers.spark import SparkParser
 from sqlglot.tokens import TokenType
 
 
+def _build_datediff(args: list) -> exp.DateDiff:
+    expr = build_date_delta(exp.DateDiff)(args)
+    if len(args) >= 3:
+        expr.set("date_part_boundary", False)
+    return expr
+
+
 class DatabricksParser(SparkParser):
     LOG_DEFAULTS_TO_LN = True
     STRICT_CAST = True
@@ -22,8 +29,8 @@ class DatabricksParser(SparkParser):
         **SparkParser.FUNCTIONS,
         "IFF": exp.If.from_arg_list,
         "GETDATE": exp.CurrentTimestamp.from_arg_list,
-        "DATEDIFF": build_date_delta(exp.DateDiff),
-        "DATE_DIFF": build_date_delta(exp.DateDiff),
+        "DATEDIFF": _build_datediff,
+        "DATE_DIFF": _build_datediff,
         "NOW": exp.CurrentTimestamp.from_arg_list,
         "TO_DATE": build_formatted_time(exp.TsOrDsToDate),
         "TRY_PARSE_JSON": lambda args: exp.ParseJSON(this=seq_get(args, 0), safe=True),

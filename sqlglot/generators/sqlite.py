@@ -713,27 +713,99 @@ class SQLiteGenerator(generator.Generator):
 
     def datediff_sql(self, expression: exp.DateDiff) -> str:
         raw_unit = expression.args.get("unit")
+        boundary = expression.args.get("date_part_boundary") is True
         dow: int | None = None
 
         if isinstance(raw_unit, exp.WeekStart):
             dow = week_unit_to_dow(raw_unit)
-            unit = (
-                "WEEK"
-                if expression.args.get("date_part_boundary") and dow is not None
-                else self.weekstart_name(raw_unit)
-            )
+            unit = "WEEK" if boundary and dow is not None else self.weekstart_name(raw_unit)
         else:
             unit = raw_unit.name.upper() if raw_unit else "DAY"
-            if unit == "ISOWEEK":
+            if unit in ("WEEK", "ISOWEEK"):
                 dow = 1
                 unit = "WEEK"
 
-        if unit == "WEEK" and expression.args.get("date_part_boundary") and dow is not None:
+        if boundary and expression.this and expression.expression:
+            end_expr, start_expr = expression.this, expression.expression
+
+            def _int_strftime(fmt: str, arg: exp.Expr) -> exp.Expr:
+                return exp.cast(
+                    exp.func("STRFTIME", exp.Literal.string(fmt), arg.copy()), exp.DType.INT
+                )
+
+            def _trunc_epoch(fmt: str, arg: exp.Expr) -> exp.Expr:
+                return exp.cast(
+                    exp.func(
+                        "STRFTIME",
+                        exp.Literal.string("%s"),
+                        exp.func("STRFTIME", exp.Literal.string(fmt), arg.copy()),
+                    ),
+                    exp.DType.INT,
+                )
+
+            if unit == "YEAR":
+                return self.sql(
+                    exp.paren(
+                        _int_strftime("%Y", end_expr) - _int_strftime("%Y", start_expr), copy=False
+                    )
+                )
+            if unit == "QUARTER":
+                end_q = (_int_strftime("%Y", end_expr) * 4) + exp.Div(
+                    this=exp.paren(_int_strftime("%m", end_expr) - 1, copy=False),
+                    expression=exp.Literal.number(3),
+                    typed=True,
+                )
+                start_q = (_int_strftime("%Y", start_expr) * 4) + exp.Div(
+                    this=exp.paren(_int_strftime("%m", start_expr) - 1, copy=False),
+                    expression=exp.Literal.number(3),
+                    typed=True,
+                )
+                return self.sql(exp.paren(end_q - start_q, copy=False))
+            if unit == "MONTH":
+                end_m = (_int_strftime("%Y", end_expr) * 12) + _int_strftime("%m", end_expr)
+                start_m = (_int_strftime("%Y", start_expr) * 12) + _int_strftime("%m", start_expr)
+                return self.sql(exp.paren(end_m - start_m, copy=False))
+            if unit == "HOUR":
+                diff_s = _trunc_epoch("%Y-%m-%d %H:00:00", end_expr) - _trunc_epoch(
+                    "%Y-%m-%d %H:00:00", start_expr
+                )
+                return self.sql(
+                    exp.paren(
+                        exp.Div(
+                            this=exp.paren(diff_s, copy=False),
+                            expression=exp.Literal.number(3600),
+                            typed=True,
+                        ),
+                        copy=False,
+                    )
+                )
+            if unit == "MINUTE":
+                diff_s = _trunc_epoch("%Y-%m-%d %H:%M:00", end_expr) - _trunc_epoch(
+                    "%Y-%m-%d %H:%M:00", start_expr
+                )
+                return self.sql(
+                    exp.paren(
+                        exp.Div(
+                            this=exp.paren(diff_s, copy=False),
+                            expression=exp.Literal.number(60),
+                            typed=True,
+                        ),
+                        copy=False,
+                    )
+                )
+            if unit == "SECOND":
+                return self.sql(
+                    exp.paren(
+                        _int_strftime("%s", end_expr) - _int_strftime("%s", start_expr), copy=False
+                    )
+                )
+
+        if unit == "WEEK" and boundary and dow is not None:
             modifiers: tuple[exp.Expr, ...] = (
                 exp.Literal.string("start of day"),
                 exp.Literal.string(f"weekday {(dow - 1) % 7}"),
             )
-        elif unit == "DAY" and expression.args.get("date_part_boundary"):
+        elif unit == "DAY" and boundary:
             modifiers = (exp.Literal.string("start of day"),)
         else:
             modifiers = ()
@@ -746,6 +818,8 @@ class SQLiteGenerator(generator.Generator):
             sql = f"{sql} / 7.0"
         elif unit == "MONTH":
             sql = f"{sql} / 30.0"
+        elif unit == "QUARTER":
+            sql = f"{sql} / 90.0"
         elif unit == "YEAR":
             sql = f"{sql} / 365.0"
         elif unit == "HOUR":

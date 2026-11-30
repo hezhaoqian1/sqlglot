@@ -64,7 +64,10 @@ class StarRocksParser(MySQLParser):
         "SUBDATE": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "DATE_TRUNC": build_timestamp_trunc,
         "DATE_DIFF": lambda args: exp.DateDiff(
-            this=seq_get(args, 1), expression=seq_get(args, 2), unit=seq_get(args, 0)
+            this=seq_get(args, 1),
+            expression=seq_get(args, 2),
+            unit=seq_get(args, 0),
+            date_part_boundary=False,
         ),
         "ARRAY_FLATTEN": exp.Flatten.from_arg_list,
         "LIKE": build_like(exp.Like),

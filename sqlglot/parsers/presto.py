@@ -129,7 +129,10 @@ class PrestoParser(parser.Parser):
             this=seq_get(args, 2), expression=seq_get(args, 1), unit=seq_get(args, 0)
         ),
         "DATE_DIFF": lambda args: exp.DateDiff(
-            this=seq_get(args, 2), expression=seq_get(args, 1), unit=seq_get(args, 0)
+            this=seq_get(args, 2),
+            expression=seq_get(args, 1),
+            unit=seq_get(args, 0),
+            date_part_boundary=False,
         ),
         "DATE_FORMAT": build_formatted_time(exp.TimeToStr),
         "DATE_PARSE": build_formatted_time(exp.StrToTime),

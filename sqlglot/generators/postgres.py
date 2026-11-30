@@ -122,12 +122,17 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
         )
     else:
         unit = expression.text("unit").upper() or "DAY"
-        if unit == "ISOWEEK":
+        if unit in ("WEEK", "ISOWEEK"):
             dow = 1
             unit = "WEEK"
 
     # Dialects like MySQL count crossed day boundaries, which maps to DATE subtraction
-    if unit == "DAY" and expression.args.get("date_part_boundary"):
+    if (
+        unit == "DAY"
+        and expression.args.get("date_part_boundary")
+        and expression.this
+        and expression.expression
+    ):
         this = exp.cast(expression.this, exp.DType.DATE)
         expr = exp.cast(expression.expression, exp.DType.DATE)
         return self.sql(exp.paren(this - expr))
@@ -139,7 +144,7 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
 
     # The arithmetic below counts complete units between the operands, whereas dialects that set
     # date_part_boundary count unit boundary crossings, so the operands are truncated down to the
-    # unit to make the two coincide. Plain WEEK is left out since its start day differs across dialects
+    # unit to make the two coincide (plain WEEK defaults to Monday-start for boundary dialects).
     if expression.args.get("date_part_boundary"):
         if dow is not None and expression.this and expression.expression:
             end_ts: exp.Expr = exp.cast(expression.this, exp.DType.TIMESTAMP)
