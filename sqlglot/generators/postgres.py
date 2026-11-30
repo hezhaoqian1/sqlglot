@@ -608,7 +608,9 @@ class PostgresGenerator(generator.Generator):
         while cur is not None:
             if isinstance(cur, exp.JSONBExtract) or cur.is_type(exp.DType.JSONB):
                 return True
-            if isinstance(cur, exp.JSONExtract):
+            if isinstance(cur, (exp.JSONExtract, exp.Bracket)) or (
+                isinstance(cur, exp.Dot) and not isinstance(cur.expression, exp.Func)
+            ):
                 cur = cur.this.unnest() if cur.this else None
             else:
                 break

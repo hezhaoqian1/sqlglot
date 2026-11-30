@@ -2543,6 +2543,13 @@ def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> 
         if include_variant
         else (exp.DType.JSON, exp.DType.JSONB)
     )
+    while (
+        isinstance(expr, exp.Bracket)
+        or (isinstance(expr, exp.Dot) and not isinstance(expr.expression, exp.Func))
+    ) and expr.this is not None:
+        if expr.is_type(*types):
+            return True
+        expr = expr.this.unnest()
     return (
         isinstance(expr, (exp.ParseJSON, exp.JSONExtract, exp.JSONBExtract))
         or (isinstance(expr, exp.JSONFormat) and bool(expr.args.get("to_json")))

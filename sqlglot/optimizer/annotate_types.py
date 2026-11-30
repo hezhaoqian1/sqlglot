@@ -1072,14 +1072,20 @@ class TypeAnnotator:
         return expression
 
     def _annotate_bracket(self, expression: exp.Bracket) -> exp.Bracket:
-        bracket_arg = expression.expressions[0]
+        bracket_arg = seq_get(expression.expressions, 0)
         this = expression.this
 
         if isinstance(bracket_arg, exp.Slice):
             self._set_type(expression, this.type)
         elif this.type.is_type(exp.DType.ARRAY):
             self._set_type(expression, seq_get(this.type.expressions, 0))
-        elif isinstance(this, (exp.Map, exp.VarMap)) and bracket_arg in this.keys:
+        elif this.type.is_type(exp.DType.JSON, exp.DType.JSONB):
+            self._set_type(expression, this.type)
+        elif (
+            isinstance(this, (exp.Map, exp.VarMap))
+            and bracket_arg is not None
+            and bracket_arg in this.keys
+        ):
             index = this.keys.index(bracket_arg)
             value = seq_get(this.values, index)
             self._set_type(expression, value.type if value else None)
@@ -1130,6 +1136,12 @@ class TypeAnnotator:
                 if e.name == expression.expression.name:
                     self._set_type(expression, e.kind)
                     break
+        elif (
+            this_type
+            and this_type.is_type(exp.DType.JSON, exp.DType.JSONB)
+            and not isinstance(expression.expression, exp.Func)
+        ):
+            self._set_type(expression, this_type)
 
         return expression
 

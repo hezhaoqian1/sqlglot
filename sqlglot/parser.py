@@ -7171,7 +7171,6 @@ class Parser:
 
             if isinstance(this, exp.Literal):
                 literal = this.name
-                this = self._parse_column_ops(this)
 
                 if self.ZONE_AWARE_TIMESTAMP_CONSTRUCTOR and TIME_ZONE_RE.search(literal):
                     if data_type.is_type(exp.DType.TIMESTAMP):
@@ -7181,8 +7180,9 @@ class Parser:
 
                 parser = self.TYPE_LITERAL_PARSERS.get(data_type.this)
                 if parser:
-                    return parser(self, this, data_type)
+                    return self._parse_column_ops(parser(self, this, data_type))
 
+                this = self._parse_column_ops(this)
                 return self.expression(exp.Cast(this=this, to=data_type))
 
             # The expressions arg gets set by the parser when we have something like DECIMAL(38, 0)
