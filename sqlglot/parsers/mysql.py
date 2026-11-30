@@ -61,6 +61,14 @@ def _build_ts_or_ds_to_date(klass: type[exp.Expr]) -> t.Callable[[list], exp.Exp
     return _builder
 
 
+def _build_unix_timestamp(args: list[exp.Expr]) -> exp.Expr:
+    if not args:
+        return exp.TimeToUnix(this=exp.CurrentTimestamp())
+    if len(args) == 1:
+        return exp.TimeStrToUnix(this=args[0])
+    return exp.Anonymous(this="UNIX_TIMESTAMP", expressions=args)
+
+
 def _show_parser(*args: t.Any, **kwargs: t.Any) -> t.Callable[[MySQLParser], exp.Show]:
     def _parse(self: MySQLParser) -> exp.Show:
         return self._parse_show_mysql(*args, **kwargs)
@@ -189,6 +197,7 @@ class MySQLParser(parser.Parser):
             if args
             else exp.ToDays()
         ),
+        "UNIX_TIMESTAMP": _build_unix_timestamp,
         "VARIANCE": exp.VariancePop.from_arg_list,
         "VERSION": exp.CurrentVersion.from_arg_list,
         "WEEK": lambda args: exp.Week(

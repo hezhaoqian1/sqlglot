@@ -33,6 +33,17 @@ def _build_strftime(args: list, dialect: t.Any) -> exp.Anonymous | exp.TimeToStr
     return exp.Anonymous(this="STRFTIME", expressions=args)
 
 
+def _build_unixepoch(args: list[exp.Expr]) -> exp.Expr:
+    if not args:
+        return exp.TimeToUnix(this=exp.CurrentTimestamp())
+    if len(args) == 1:
+        arg = args[0]
+        if arg.is_string and arg.name.lower() == "now":
+            return exp.TimeToUnix(this=exp.CurrentTimestamp())
+        return exp.TimeStrToUnix(this=arg)
+    return exp.Anonymous(this="UNIXEPOCH", expressions=args)
+
+
 def _build_max(args: list) -> exp.Max | exp.Greatest:
     # The multi-argument max() is a scalar that returns NULL if any argument is NULL
     if len(args) > 1:
@@ -134,6 +145,7 @@ class SQLiteParser(parser.Parser):
         "SQLITE_VERSION": exp.CurrentVersion.from_arg_list,
         "TIME": lambda args: exp.Anonymous(this="TIME", expressions=args),
         "UNICODE": lambda args: exp.Unicode(this=seq_get(args, 0), empty_is_null=True),
+        "UNIXEPOCH": _build_unixepoch,
     }
 
     FUNCTION_PARSERS = {

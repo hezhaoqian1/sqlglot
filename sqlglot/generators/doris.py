@@ -90,7 +90,6 @@ class DorisGenerator(MySQLGenerator):
         exp.TimeStrToDate: rename_func("TO_DATE"),
         exp.TsOrDsAdd: lambda self, e: self.func("DATE_ADD", e.this, e.expression),
         exp.TsOrDsToDate: lambda self, e: self.func("TO_DATE", e.this),
-        exp.TimeToUnix: rename_func("UNIX_TIMESTAMP"),
         exp.TimestampTrunc: lambda self, e: self.func(
             "DATE_TRUNC", e.this, weekstart_unit_to_str(self, e)
         ),

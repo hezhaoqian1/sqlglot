@@ -1852,9 +1852,6 @@ class DuckDBGenerator(generator.Generator):
         exp.RegrValy: _regr_val_sql,
         exp.Return: lambda self, e: self.sql(e, "this"),
         exp.ReturnsProperty: lambda self, e: "TABLE" if isinstance(e.this, exp.Schema) else "",
-        exp.StrToUnix: lambda self, e: self.func(
-            "EPOCH", self.func("STRPTIME", e.this, self.format_time(e))
-        ),
         exp.Struct: _struct_sql,
         exp.Transform: rename_func("LIST_TRANSFORM"),
         exp.TimeAdd: _date_delta_to_binary_interval_op(),
@@ -1866,9 +1863,6 @@ class DuckDBGenerator(generator.Generator):
         exp.TimestampSub: _date_delta_to_binary_interval_op(),
         exp.TimeStrToDate: lambda self, e: self.sql(exp.cast(e.this, exp.DType.DATE)),
         exp.TimeStrToTime: timestrtotime_sql,
-        exp.TimeStrToUnix: lambda self, e: self.func(
-            "EPOCH", exp.cast(e.this, exp.DType.TIMESTAMP)
-        ),
         exp.ToBoolean: _to_boolean_sql,
         exp.ToVariant: lambda self, e: self.sql(
             exp.cast(e.this, exp.DataType.from_str("VARIANT", dialect="duckdb"))
@@ -5442,3 +5436,22 @@ class DuckDBGenerator(generator.Generator):
                 )
 
         return self.func("STRFTIME", this, fmt)
+
+    def timestrtounix_sql(self, expression: exp.TimeStrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
+        if self._is_temporal_expr(this):
+            return self.func("EPOCH", this)
+        return self.func("EPOCH", exp.cast(this, exp.DType.TIMESTAMP, copy=True))
+
+    def strtounix_sql(self, expression: exp.StrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.func("EPOCH", exp.CurrentTimestamp())
+        if self._is_temporal_expr(this):
+            return self.func("EPOCH", this)
+        fmt = self.format_time(expression)
+        if not fmt:
+            return self.func("EPOCH", exp.cast(this, exp.DType.TIMESTAMP, copy=True))
+        return self.func("EPOCH", self.func("STRPTIME", this, fmt))

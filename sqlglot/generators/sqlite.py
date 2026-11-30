@@ -40,6 +40,14 @@ DATE_PART_FORMATS = {
     "DAYOFYEAR": "%j",
     "QUARTER": "%m",
 }
+SQLITE_ISO_UNIX_FORMATS = {
+    "'%Y-%m-%d'",
+    "'%Y-%m-%d %H:%M:%S'",
+    "'%Y-%m-%d %T'",
+    "'%Y-%m-%dT%H:%M:%S'",
+    "'%Y-%m-%d %H:%M'",
+    "'%Y-%m-%dT%H:%M'",
+}
 
 
 def _transform_create(expression: exp.Expr) -> exp.Expr:
@@ -1122,3 +1130,37 @@ class SQLiteGenerator(generator.Generator):
             return "RANGE CURRENT ROW"
 
         return super().windowspec_sql(expression)
+
+    def _unixepoch_sql(self, this: exp.Expr | None) -> str:
+        if this is None:
+            return self.func("UNIXEPOCH")
+        cur = this.unnest()
+        if (isinstance(cur, exp.CurrentTimestamp) and not any(cur.args.values())) or (
+            cur == SQLITE_NOW
+        ):
+            return self.func("UNIXEPOCH")
+        return self.func("UNIXEPOCH", this)
+
+    def timetounix_sql(self, expression: exp.TimeToUnix) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self._unixepoch_sql(expression.this)
+
+    def timestrtounix_sql(self, expression: exp.TimeStrToUnix) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self._unixepoch_sql(expression.this)
+
+    def strtounix_sql(self, expression: exp.StrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.func("UNIXEPOCH")
+        if self._is_temporal_expr(this):
+            return self._unixepoch_sql(this)
+        raw_fmt = expression.args.get("format")
+        if not raw_fmt:
+            return self._unixepoch_sql(this)
+        if raw_fmt.is_string and self.format_time(expression) in SQLITE_ISO_UNIX_FORMATS:
+            return self._unixepoch_sql(this)
+        self.unsupported("SQLite does not support parsing custom timestamp formats in STR_TO_UNIX")
+        return self.function_fallback_sql(expression)

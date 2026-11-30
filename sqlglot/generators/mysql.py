@@ -934,3 +934,25 @@ class MySQLGenerator(generator.Generator):
 
     def unixtostr_sql(self, expression: exp.UnixToStr) -> str:
         return self.func("FROM_UNIXTIME", expression.this, self.format_time(expression))
+
+    def timetounix_sql(self, expression: exp.TimeToUnix) -> str:
+        this = expression.this
+        if not this or (
+            isinstance(this.unnest(), exp.CurrentTimestamp) and not any(this.unnest().args.values())
+        ):
+            return self.func("UNIX_TIMESTAMP")
+        return self.func("UNIX_TIMESTAMP", this)
+
+    def strtounix_sql(self, expression: exp.StrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.func("UNIX_TIMESTAMP")
+        cur = this.unnest()
+        if isinstance(cur, exp.CurrentTimestamp) and not any(cur.args.values()):
+            return self.func("UNIX_TIMESTAMP")
+        if self._is_temporal_expr(this):
+            return self.func("UNIX_TIMESTAMP", this)
+        fmt = self.format_time(expression)
+        if not fmt:
+            return self.func("UNIX_TIMESTAMP", this)
+        return self.func("UNIX_TIMESTAMP", self.func("STR_TO_DATE", this, fmt))

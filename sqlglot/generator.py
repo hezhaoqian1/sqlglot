@@ -7132,3 +7132,43 @@ class Generator:
         this = self.sql(expression, "this")
         to = self.sql(expression, "to")
         return f"RENAME INDEX {this} TO {to}"
+
+    def _is_temporal_expr(
+        self,
+        expression: exp.Expr,
+        types: t.Collection[exp.DType] = exp.DataType.TEMPORAL_TYPES,
+    ) -> bool:
+        cur = expression.unnest()
+        if cur.is_string or isinstance(cur, exp.Null):
+            return False
+        if cur.type:
+            return cur.is_type(*types)
+        if isinstance(cur, exp.Column):
+            return False
+        if types is exp.DataType.TEMPORAL_TYPES and isinstance(
+            cur,
+            (
+                exp.CurrentTimestamp,
+                exp.CurrentDate,
+                exp.TsOrDsAdd,
+                exp.DateAdd,
+                exp.DateSub,
+                exp.DatetimeAdd,
+                exp.DatetimeSub,
+                exp.TimestampAdd,
+                exp.TimestampSub,
+                exp.AddMonths,
+                exp.DateTrunc,
+                exp.TimestampTrunc,
+                exp.DatetimeTrunc,
+                exp.LastDay,
+                exp.UnixToTime,
+            ),
+        ):
+            return True
+        if isinstance(cur, exp.CurrentTimestamp) and exp.DType.TIMESTAMPTZ in types:
+            return True
+
+        from sqlglot.optimizer.annotate_types import annotate_types
+
+        return annotate_types(cur.copy(), dialect=self.dialect).is_type(*types)

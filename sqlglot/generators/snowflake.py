@@ -1256,3 +1256,28 @@ class SnowflakeGenerator(generator.Generator):
             exp.UnixToTime(this=expression.this.copy()),
             self.format_time(expression) or self.dialect.TIME_FORMAT,
         )
+
+    def timestrtounix_sql(self, expression: exp.TimeStrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
+        if self._is_temporal_expr(this):
+            return self.func("DATE_PART", exp.var("epoch_second"), this)
+        return self.func(
+            "DATE_PART", exp.var("epoch_second"), exp.cast(this, exp.DType.TIMESTAMP, copy=True)
+        )
+
+    def strtounix_sql(self, expression: exp.StrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.func("DATE_PART", exp.var("epoch_second"), exp.CurrentTimestamp())
+        if self._is_temporal_expr(this):
+            return self.func("DATE_PART", exp.var("epoch_second"), this)
+        fmt = self.format_time(expression)
+        if not fmt:
+            return self.func(
+                "DATE_PART",
+                exp.var("epoch_second"),
+                exp.cast(this, exp.DType.TIMESTAMP, copy=True),
+            )
+        return self.func("DATE_PART", exp.var("epoch_second"), self.func("TO_TIMESTAMP", this, fmt))

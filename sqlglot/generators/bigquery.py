@@ -1253,3 +1253,24 @@ class BigQueryGenerator(generator.Generator):
             self.format_time(expression) or self.dialect.TIME_FORMAT,
             exp.UnixToTime(this=expression.this.copy()),
         )
+
+    def timestrtounix_sql(self, expression: exp.TimeStrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
+        if self._is_temporal_expr(this, (exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)):
+            return self.func("UNIX_SECONDS", this)
+        return self.func("UNIX_SECONDS", exp.cast(this, exp.DType.TIMESTAMPTZ, copy=True))
+
+    def strtounix_sql(self, expression: exp.StrToUnix) -> str:
+        this = expression.this
+        if not this:
+            return self.func("UNIX_SECONDS", exp.CurrentTimestamp())
+        if self._is_temporal_expr(this, (exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)):
+            return self.func("UNIX_SECONDS", this)
+        if self._is_temporal_expr(this):
+            return self.func("UNIX_SECONDS", exp.cast(this, exp.DType.TIMESTAMPTZ, copy=True))
+        fmt = self.format_time(expression)
+        if not fmt:
+            return self.func("UNIX_SECONDS", exp.cast(this, exp.DType.TIMESTAMPTZ, copy=True))
+        return self.func("UNIX_SECONDS", self.func("PARSE_TIMESTAMP", fmt, this))
