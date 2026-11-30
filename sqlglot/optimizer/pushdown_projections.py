@@ -291,10 +291,10 @@ def projection_reachability(
             # Keeping the prefix preserves positions referenced by remaining ORDER BY ordinals.
             max_ordinal = max(
                 (
-                    int(ordered.this.to_py())
+                    int(ordinal.this)
                     for order in orders
                     for ordered in order.expressions
-                    if isinstance(ordered.this, exp.Literal) and ordered.this.is_int
+                    if (ordinal := _positional_ordinal_literal(ordered.this)) is not None
                 ),
                 default=0,
             )
@@ -721,6 +721,13 @@ def default_selection(is_agg: bool) -> exp.Alias:
     return alias(exp.Max(this=exp.Literal.number(1)) if is_agg else "1", "_").assert_is(exp.Alias)
 
 
+def _positional_ordinal_literal(node: exp.Expr) -> exp.Literal | None:
+    cur: exp.Expr | None = node
+    while isinstance(cur, (exp.Paren, exp.Pos, exp.Collate)):
+        cur = cur.this
+    return cur if isinstance(cur, exp.Literal) and cur.is_int else None
+
+
 def _group_by_ordinal_refs(
     select: exp.Select,
 ) -> list[tuple[exp.Literal, exp.Expr]]:
@@ -738,10 +745,10 @@ def _group_by_ordinal_refs(
         for node in nodes:
             if isinstance(node, GROUPING_CONSTRUCTS):
                 collect(node.iter_expressions())
-            elif node.is_int and isinstance(node, exp.Literal):
-                pos = int(node.this)
+            elif (literal := _positional_ordinal_literal(node)) is not None:
+                pos = int(literal.this)
                 if 1 <= pos <= n:
-                    refs.append((node, selects[pos - 1]))
+                    refs.append((literal, selects[pos - 1]))
 
     collect(group.iter_expressions())
 
