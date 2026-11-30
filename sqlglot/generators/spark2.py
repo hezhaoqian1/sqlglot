@@ -184,8 +184,6 @@ class Spark2Generator(HiveGenerator):
             ),
             exp.DateFromParts: rename_func("MAKE_DATE"),
             exp.DayOfMonth: rename_func("DAYOFMONTH"),
-            # (DAY_OF_WEEK(datetime) % 7) + 1 is equivalent to DAYOFWEEK_ISO(datetime)
-            exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} % 7) + 1)",
             exp.DayOfYear: rename_func("DAYOFYEAR"),
             exp.From: transforms.preprocess([_unalias_pivot]),
             exp.FromTimeZone: lambda self, e: self.func(
@@ -331,3 +329,10 @@ class Spark2Generator(HiveGenerator):
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "zone")
         return self.func("TRUNC", expression.this, weekstart_unit_to_str(self, expression))
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        # Spark DAYOFWEEK is Sunday=1..Saturday=7; ISO is Monday=1..Sunday=7
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        return self.sql(
+            exp.paren(exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False) + 1, copy=False)
+        )
