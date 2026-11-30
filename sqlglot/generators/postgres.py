@@ -32,6 +32,7 @@ from sqlglot.dialects.dialect import (
     no_paren_current_date_sql,
     no_pivot_sql,
     no_trycast_sql,
+    object_agg_not_null_filter,
     regexp_replace_global_modifier,
     rename_func,
     sha256_sql,
@@ -586,6 +587,44 @@ class PostgresGenerator(generator.Generator):
         if isinstance(pair, exp.JSONKeyValue):
             args = [pair.this, pair.expression]
         return self.func("JSON_OBJECT_AGG", *args)
+
+    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+        key, value = expression.this, expression.expression
+        if (
+            not self.SUPPORTS_JSONB
+            or not key
+            or not value
+            or (isinstance(value, exp.Order) and not value.this)
+        ):
+            return self.function_fallback_sql(expression)
+        if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
+            return self.func("JSON_OBJECT_AGG", key, value)
+        agg = exp.Filter(
+            this=exp.JSONObjectAgg(expressions=[key.copy(), value.copy()]),
+            expression=exp.Where(this=object_agg_not_null_filter(key, value)),
+        )
+        return self.sql(
+            exp.Coalesce(
+                this=agg,
+                expressions=[exp.cast(exp.Literal.string("{}"), exp.DType.JSON)],
+            )
+        )
+
+    @unsupported_args("options")
+    def jsonformat_sql(self, expression: exp.JSONFormat) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        if not self.SUPPORTS_JSONB:
+            if expression.args.get("to_json") is True:
+                return self.function_fallback_sql(expression)
+            return self.func("JSON_SERIALIZE", expression.this)
+        if expression.args.get("to_json") is True:
+            return self.func("TO_JSON", expression.this)
+        if expression.args.get("is_json") is True or is_json_expr(
+            expression.this, include_variant=True
+        ):
+            return self.sql(exp.cast(expression.this, exp.DType.TEXT))
+        return self.sql(exp.cast(exp.func("TO_JSON", expression.this.copy()), exp.DType.TEXT))
 
     def schemacommentproperty_sql(self, expression: exp.SchemaCommentProperty) -> str:
         self.unsupported("Table comments are not supported in the CREATE statement")

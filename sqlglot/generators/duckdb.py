@@ -34,6 +34,7 @@ from sqlglot.dialects.dialect import (
     no_make_interval_sql,
     no_time_sql,
     no_timestamp_sql,
+    object_agg_not_null_filter,
     rename_func,
     remove_from_array_using_filter,
     strposition_sql,
@@ -2995,6 +2996,35 @@ class DuckDBGenerator(generator.Generator):
         if not expression.expression and is_json_expr(expression.this, include_variant=True):
             return self.func("JSON_ARRAY_LENGTH", expression.this)
         return super().arraysize_sql(expression)
+
+    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+        key, value = expression.this, expression.expression
+        if (
+            not key
+            or not value
+            or (isinstance(value, exp.Order) and not value.this)
+            or isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup))
+        ):
+            return self.function_fallback_sql(expression)
+
+        not_null = object_agg_not_null_filter(key, value)
+        key_arg: exp.Expr = key.copy()
+        if isinstance(value, exp.Order) and value.expressions:
+            key_arg = exp.Order(this=key_arg, expressions=[e.copy() for e in value.expressions])
+        keys = exp.Filter(
+            this=exp.ArrayAgg(this=key_arg),
+            expression=exp.Where(this=not_null),
+        )
+        values = exp.Filter(
+            this=exp.ArrayAgg(this=value.copy()),
+            expression=exp.Where(this=not_null.copy()),
+        )
+        return self.sql(
+            exp.Coalesce(
+                this=exp.func("TO_JSON", exp.Map(keys=keys, values=values)),
+                expressions=[exp.cast(exp.Literal.string("{}"), exp.DType.JSON)],
+            )
+        )
 
     def unicode_sql(self, expression: exp.Unicode) -> str:
         if expression.args.get("empty_is_null"):

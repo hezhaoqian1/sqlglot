@@ -2551,10 +2551,20 @@ def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> 
             return True
         expr = expr.this.unnest()
     return (
-        isinstance(expr, (exp.ParseJSON, exp.JSONExtract, exp.JSONBExtract))
-        or (isinstance(expr, exp.JSONFormat) and bool(expr.args.get("to_json")))
+        isinstance(expr, (exp.ParseJSON, exp.JSONExtract, exp.JSONBExtract, exp.ObjectAgg))
+        or (isinstance(expr, exp.JSONFormat) and expr.args.get("to_json") is True)
         or expr.is_type(*types)
     )
+
+
+def object_agg_not_null_filter(key: exp.Expr, value: exp.Expr) -> exp.Expr:
+    def _not_null(arg: exp.Expr) -> exp.Expr:
+        expr = (arg.this if isinstance(arg, exp.Order) and arg.this is not None else arg).copy()
+        if isinstance(expr, (exp.Connector, exp.Predicate, exp.Not)):
+            expr = exp.paren(expr, copy=False)
+        return expr.is_(exp.null()).not_()
+
+    return exp.and_(_not_null(key), _not_null(value))
 
 
 def isnull_to_is_null(args: BuilderArgs) -> exp.Expr:

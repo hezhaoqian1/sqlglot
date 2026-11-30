@@ -15,6 +15,7 @@ from sqlglot.dialects.dialect import (
     no_pivot_sql,
     no_tablesample_sql,
     no_trycast_sql,
+    object_agg_not_null_filter,
     rename_func,
     strposition_sql,
     week_unit_to_dow,
@@ -447,6 +448,45 @@ class SQLiteGenerator(generator.Generator):
         if not expression.expression and is_json_expr(expression.this, include_variant=True):
             return self.func("JSON_ARRAY_LENGTH", expression.this)
         return super().arraysize_sql(expression)
+
+    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+        key, value = expression.this, expression.expression
+        if not key or not value or (isinstance(value, exp.Order) and not value.this):
+            return self.function_fallback_sql(expression)
+
+        val_expr = value.this if isinstance(value, exp.Order) else value
+        val_arg: exp.Expr = value.copy()
+        if (
+            val_expr is not None
+            and is_json_expr(val_expr, include_variant=True)
+            and not (isinstance(val_expr, exp.ParseJSON) and val_expr.args.get("safe") is True)
+            and not (isinstance(val_expr, exp.Cast) and val_expr.is_type(exp.DType.JSON))
+        ):
+            wrapped: exp.Expr = exp.cast(val_expr.copy(), exp.DType.JSON)
+            if isinstance(value, exp.Order):
+                val_arg = value.copy()
+                val_arg.set("this", wrapped)
+            else:
+                val_arg = wrapped
+
+        if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
+            return self.func("JSON_GROUP_OBJECT", key, val_arg)
+        return self.sql(
+            exp.Filter(
+                this=exp.JSONObjectAgg(expressions=[key.copy(), val_arg]),
+                expression=exp.Where(this=object_agg_not_null_filter(key, value)),
+            )
+        )
+
+    @unsupported_args("options")
+    def jsonformat_sql(self, expression: exp.JSONFormat) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        if expression.args.get("is_json") is True or is_json_expr(
+            expression.this, include_variant=True
+        ):
+            return self.func("JSON", expression.this)
+        return self.func("JSON_QUOTE", expression.this)
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         if expression == SQLITE_NOW:
