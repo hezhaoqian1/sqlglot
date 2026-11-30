@@ -170,63 +170,6 @@ def _base64_decode_sql(self: DuckDBGenerator, expression: exp.Expr, to_string: b
     return self.sql(input_expr)
 
 
-def _last_day_sql(self: DuckDBGenerator, expression: exp.LastDay) -> str:
-    """
-    DuckDB's LAST_DAY only supports finding the last day of a month.
-    For other date parts (year, quarter, week), we need to implement equivalent logic.
-    """
-    date_expr = expression.this
-    unit_expr = expression.args.get("unit")
-
-    week_start = week_unit_to_dow(unit_expr)
-    if week_start:
-        # The week's last day precedes its start day; DuckDB DAYOFWEEK: Sunday=0, ..., Saturday=6
-        last_dow = week_start - 1
-        dow = exp.func("EXTRACT", "DAYOFWEEK", date_expr)
-
-        # Days to the last day of week: (last_dow + 7 - dayofweek) % 7
-        days_to_last_expr = exp.Mod(
-            this=exp.Paren(this=exp.Sub(this=exp.Literal.number(last_dow + 7), expression=dow)),
-            expression=exp.Literal.number(7),
-        )
-        interval_expr = exp.Interval(this=days_to_last_expr, unit=exp.var("DAY"))
-        add_expr = exp.Add(this=date_expr, expression=interval_expr)
-
-        return self.sql(exp.cast(add_expr, exp.DType.DATE))
-
-    unit = expression.text("unit")
-
-    if not unit or unit.upper() == "MONTH":
-        # Default behavior - use DuckDB's native LAST_DAY
-        return self.func("LAST_DAY", date_expr)
-
-    if unit.upper() == "YEAR":
-        # Last day of year: December 31st of the same year
-        year_expr = exp.func("EXTRACT", "YEAR", date_expr)
-        make_date_expr = exp.func(
-            "MAKE_DATE", year_expr, exp.Literal.number(12), exp.Literal.number(31)
-        )
-        return self.sql(make_date_expr)
-
-    if unit.upper() == "QUARTER":
-        # Last day of quarter
-        year_expr = exp.func("EXTRACT", "YEAR", date_expr)
-        quarter_expr = exp.func("EXTRACT", "QUARTER", date_expr)
-
-        # Calculate last month of quarter: quarter * 3. Quarter can be 1 to 4
-        last_month_expr = exp.Mul(this=quarter_expr, expression=exp.Literal.number(3))
-        first_day_last_month_expr = exp.func(
-            "MAKE_DATE", year_expr, last_month_expr, exp.Literal.number(1)
-        )
-
-        # Last day of the last month of the quarter
-        last_day_expr = exp.func("LAST_DAY", first_day_last_month_expr)
-        return self.sql(last_day_expr)
-
-    self.unsupported(f"Unsupported date part '{unit}' in LAST_DAY function")
-    return self.function_fallback_sql(expression)
-
-
 def _is_nanosecond_unit(unit: exp.Expr | None) -> bool:
     return isinstance(unit, (exp.Var, exp.Literal)) and unit.name.upper() == "NANOSECOND"
 
@@ -1869,7 +1812,6 @@ class DuckDBGenerator(generator.Generator):
         exp.JSONObject: _json_constructor_sql,
         exp.JSONBObjectAgg: rename_func("JSON_GROUP_OBJECT"),
         exp.DateBin: rename_func("TIME_BUCKET"),
-        exp.LastDay: _last_day_sql,
     }
 
     SUPPORTED_JSON_PATH_PARTS = {
@@ -5276,3 +5218,54 @@ class DuckDBGenerator(generator.Generator):
             return self.sql(result)
 
         return super().uuid_sql(expression)
+
+    def lastday_sql(self, expression: exp.LastDay) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+
+        date_expr = _implicit_datetime_cast(expression.this.copy())
+        if not date_expr:
+            return self.function_fallback_sql(expression)
+        unit_expr = expression.args.get("unit")
+
+        week_start = week_unit_to_dow(unit_expr)
+        if week_start:
+            # The week's last day precedes its start day; DuckDB DAYOFWEEK: Sunday=0, ..., Saturday=6
+            last_dow = week_start - 1
+            dow = exp.func("EXTRACT", "DAYOFWEEK", date_expr.copy())
+
+            days_to_last_expr = exp.Mod(
+                this=exp.Paren(this=exp.Sub(this=exp.Literal.number(last_dow + 7), expression=dow)),
+                expression=exp.Literal.number(7),
+            )
+            interval_expr = exp.Interval(this=days_to_last_expr, unit=exp.var("DAY"))
+            add_expr = exp.Add(this=date_expr, expression=interval_expr)
+
+            return self.sql(exp.cast(add_expr, exp.DType.DATE))
+
+        if not unit_expr or (
+            isinstance(unit_expr, (exp.Var, exp.Literal)) and unit_expr.name.upper() == "MONTH"
+        ):
+            return self.func("LAST_DAY", date_expr)
+
+        if isinstance(unit_expr, (exp.Var, exp.Literal)):
+            unit = unit_expr.name.upper()
+            if unit == "YEAR":
+                year_expr = exp.func("EXTRACT", "YEAR", date_expr)
+                make_date_expr = exp.func(
+                    "MAKE_DATE", year_expr, exp.Literal.number(12), exp.Literal.number(31)
+                )
+                return self.sql(make_date_expr)
+
+            if unit == "QUARTER":
+                year_expr = exp.func("EXTRACT", "YEAR", date_expr.copy())
+                quarter_expr = exp.func("EXTRACT", "QUARTER", date_expr)
+                last_month_expr = exp.Mul(this=quarter_expr, expression=exp.Literal.number(3))
+                first_day_last_month_expr = exp.func(
+                    "MAKE_DATE", year_expr, last_month_expr, exp.Literal.number(1)
+                )
+                last_day_expr = exp.func("LAST_DAY", first_day_last_month_expr)
+                return self.sql(last_day_expr)
+
+        self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
+        return self.function_fallback_sql(expression)

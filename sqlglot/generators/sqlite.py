@@ -918,6 +918,71 @@ class SQLiteGenerator(generator.Generator):
             exp.Literal.string("unixepoch"),
         )
 
+    def lastday_sql(self, expression: exp.LastDay) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+
+        date_expr = expression.this.copy()
+        unit_expr = expression.args.get("unit")
+        dow = week_unit_to_dow(unit_expr)
+        if dow is not None:
+            sqlite_last_dow = (dow - 1) % 7
+            return self.func("DATE", date_expr, exp.Literal.string(f"weekday {sqlite_last_dow}"))
+
+        if not unit_expr or (
+            isinstance(unit_expr, (exp.Var, exp.Literal)) and unit_expr.name.upper() == "MONTH"
+        ):
+            return self.func(
+                "DATE",
+                date_expr,
+                exp.Literal.string("start of month"),
+                exp.Literal.string("+1 month"),
+                exp.Literal.string("-1 day"),
+            )
+
+        if isinstance(unit_expr, (exp.Var, exp.Literal)):
+            unit = unit_expr.name.upper()
+            if unit == "YEAR":
+                return self.func(
+                    "DATE",
+                    date_expr,
+                    exp.Literal.string("start of year"),
+                    exp.Literal.string("+1 year"),
+                    exp.Literal.string("-1 day"),
+                )
+            if unit == "QUARTER":
+                month_int = exp.cast(
+                    exp.func("STRFTIME", exp.Literal.string("%m"), date_expr.copy()),
+                    exp.DType.INT,
+                )
+                q_months = exp.paren(
+                    exp.paren(
+                        exp.Div(
+                            this=exp.paren(month_int - 1, copy=False),
+                            expression=exp.Literal.number(3),
+                            typed=True,
+                        )
+                        + 1,
+                        copy=False,
+                    )
+                    * 3,
+                    copy=False,
+                )
+                offset = exp.DPipe(
+                    this=exp.DPipe(this=exp.Literal.string("+"), expression=q_months),
+                    expression=exp.Literal.string(" months"),
+                )
+                return self.func(
+                    "DATE",
+                    date_expr,
+                    exp.Literal.string("start of year"),
+                    offset,
+                    exp.Literal.string("-1 day"),
+                )
+
+        self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
+        return self.function_fallback_sql(expression)
+
     @unsupported_args("this")
     def currentschema_sql(self, expression: exp.CurrentSchema) -> str:
         return "'main'"

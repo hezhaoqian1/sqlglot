@@ -391,7 +391,6 @@ class PrestoGenerator(generator.Generator):
         exp.ILike: no_ilike_sql,
         exp.Initcap: _initcap_sql,
         exp.Last: _first_last_sql,
-        exp.LastDay: lambda self, e: self.func("LAST_DAY_OF_MONTH", e.this),
         exp.Lateral: _explode_to_unnest_sql,
         exp.Left: left_to_substring_sql,
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
@@ -819,3 +818,72 @@ class PrestoGenerator(generator.Generator):
         if not expression.expression and is_json_expr(expression.this, include_variant=True):
             return self.func("JSON_ARRAY_LENGTH", expression.this)
         return super().arraysize_sql(expression)
+
+    def lastday_sql(self, expression: exp.LastDay) -> str:
+        unit_expr = expression.args.get("unit")
+        if not unit_expr or (
+            isinstance(unit_expr, (exp.Var, exp.Literal)) and unit_expr.name.upper() == "MONTH"
+        ):
+            return self.func("LAST_DAY_OF_MONTH", expression.this)
+
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+
+        date_expr = expression.this.copy()
+        dow = week_unit_to_dow(unit_expr)
+        if dow is not None:
+            shift = (8 - dow) % 7
+            add_back = 6 - shift
+            shifted: exp.Expr = (
+                exp.DateAdd(
+                    this=date_expr,
+                    expression=exp.Literal.number(shift),
+                    unit=exp.Literal.string("DAY"),
+                )
+                if shift
+                else date_expr
+            )
+            trunc = exp.TimestampTrunc(this=shifted, unit=exp.Literal.string("WEEK"))
+            res: exp.Expr = (
+                exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(add_back),
+                    unit=exp.Literal.string("DAY"),
+                )
+                if add_back
+                else trunc
+            )
+            return self.sql(exp.cast(res, exp.DType.DATE))
+
+        if isinstance(unit_expr, (exp.Var, exp.Literal)):
+            unit = unit_expr.name.upper()
+            if unit == "YEAR":
+                trunc = exp.TimestampTrunc(this=date_expr, unit=exp.Literal.string("YEAR"))
+                plus_one = exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(1),
+                    unit=exp.Literal.string("YEAR"),
+                )
+                minus_one = exp.DateAdd(
+                    this=plus_one,
+                    expression=exp.Literal.number(-1),
+                    unit=exp.Literal.string("DAY"),
+                )
+                return self.sql(exp.cast(minus_one, exp.DType.DATE))
+
+            if unit == "QUARTER":
+                trunc = exp.TimestampTrunc(this=date_expr, unit=exp.Literal.string("QUARTER"))
+                plus_three = exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(3),
+                    unit=exp.Literal.string("MONTH"),
+                )
+                minus_one = exp.DateAdd(
+                    this=plus_three,
+                    expression=exp.Literal.number(-1),
+                    unit=exp.Literal.string("DAY"),
+                )
+                return self.sql(exp.cast(minus_one, exp.DType.DATE))
+
+        self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
+        return self.function_fallback_sql(expression)

@@ -17,6 +17,7 @@ from sqlglot.dialects.dialect import (
     timestrtotime_sql,
     trim_sql,
     unit_to_var,
+    week_unit_to_dow,
 )
 from sqlglot.helper import seq_get
 from sqlglot.parsers.tsql import OPTIONS_THAT_REQUIRE_EQUAL
@@ -239,7 +240,6 @@ class TSQLGenerator(generator.Generator):
         exp.If: rename_func("IIF"),
         exp.JSONExtract: _json_extract_sql,
         exp.JSONExtractScalar: _json_extract_sql,
-        exp.LastDay: lambda self, e: self.func("EOMONTH", e.this),
         exp.Ln: rename_func("LOG"),
         exp.Max: max_or_greatest,
         exp.MD5: lambda self, e: self.func("HASHBYTES", exp.Literal.string("MD5"), e.this),
@@ -808,3 +808,72 @@ class TSQLGenerator(generator.Generator):
 
     def executesql_sql(self, expression: exp.ExecuteSql) -> str:
         return self.execute_sql(expression)
+
+    def lastday_sql(self, expression: exp.LastDay) -> str:
+        unit_expr = expression.args.get("unit")
+        if not unit_expr or (
+            isinstance(unit_expr, (exp.Var, exp.Literal)) and unit_expr.name.upper() == "MONTH"
+        ):
+            return self.func("EOMONTH", expression.this)
+
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+
+        date_expr = expression.this.copy()
+        dow = week_unit_to_dow(unit_expr)
+        if dow is not None:
+            shift = (8 - dow) % 7
+            add_back = 6 - shift
+            shifted: exp.Expr = (
+                exp.DateAdd(
+                    this=date_expr,
+                    expression=exp.Literal.number(shift),
+                    unit=exp.var("DAY"),
+                )
+                if shift
+                else date_expr
+            )
+            trunc = exp.TimestampTrunc(this=shifted, unit=exp.var("ISO_WEEK"))
+            res: exp.Expr = (
+                exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(add_back),
+                    unit=exp.var("DAY"),
+                )
+                if add_back
+                else trunc
+            )
+            return self.sql(exp.cast(res, exp.DType.DATE))
+
+        if isinstance(unit_expr, (exp.Var, exp.Literal)):
+            unit = unit_expr.name.upper()
+            if unit == "YEAR":
+                trunc = exp.TimestampTrunc(this=date_expr, unit=exp.var("YEAR"))
+                plus_one = exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(1),
+                    unit=exp.var("YEAR"),
+                )
+                minus_one = exp.DateAdd(
+                    this=plus_one,
+                    expression=exp.Literal.number(-1),
+                    unit=exp.var("DAY"),
+                )
+                return self.sql(exp.cast(minus_one, exp.DType.DATE))
+
+            if unit == "QUARTER":
+                trunc = exp.TimestampTrunc(this=date_expr, unit=exp.var("QUARTER"))
+                plus_three = exp.DateAdd(
+                    this=trunc,
+                    expression=exp.Literal.number(3),
+                    unit=exp.var("MONTH"),
+                )
+                minus_one = exp.DateAdd(
+                    this=plus_three,
+                    expression=exp.Literal.number(-1),
+                    unit=exp.var("DAY"),
+                )
+                return self.sql(exp.cast(minus_one, exp.DType.DATE))
+
+        self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
+        return self.function_fallback_sql(expression)

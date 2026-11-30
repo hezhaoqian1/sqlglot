@@ -2828,11 +2828,44 @@ def map_date_part(part, dialect: DialectType = Dialect, *, mapping: dict[str, st
 
 
 def no_last_day_sql(self: Generator, expression: exp.LastDay) -> str:
-    trunc_curr_date = exp.func("date_trunc", "month", expression.this)
-    plus_one_month = exp.func("date_add", trunc_curr_date, 1, "month")
-    minus_one_day = exp.func("date_sub", plus_one_month, 1, "day")
+    if not expression.this:
+        return self.function_fallback_sql(expression)
 
-    return self.sql(exp.cast(minus_one_day, exp.DType.DATE))
+    date_expr = expression.this.copy()
+    unit_expr = expression.args.get("unit")
+    dow = week_unit_to_dow(unit_expr)
+    if dow is not None:
+        shift = (8 - dow) % 7
+        add_back = 6 - shift
+        shifted = exp.func("date_add", date_expr, shift, "day") if shift else date_expr
+        trunc = exp.func("date_trunc", "week", shifted)
+        res = exp.func("date_add", trunc, add_back, "day") if add_back else trunc
+        return self.sql(exp.cast(res, exp.DType.DATE))
+
+    if not unit_expr or (
+        isinstance(unit_expr, (exp.Var, exp.Literal)) and unit_expr.name.upper() == "MONTH"
+    ):
+        trunc_curr_date = exp.func("date_trunc", "month", date_expr)
+        plus_one_month = exp.func("date_add", trunc_curr_date, 1, "month")
+        minus_one_day = exp.func("date_sub", plus_one_month, 1, "day")
+        return self.sql(exp.cast(minus_one_day, exp.DType.DATE))
+
+    if isinstance(unit_expr, (exp.Var, exp.Literal)):
+        unit = unit_expr.name.upper()
+        if unit == "YEAR":
+            trunc = exp.func("date_trunc", "year", date_expr)
+            plus_one_year = exp.func("date_add", trunc, 1, "year")
+            minus_one_day = exp.func("date_sub", plus_one_year, 1, "day")
+            return self.sql(exp.cast(minus_one_day, exp.DType.DATE))
+
+        if unit == "QUARTER":
+            trunc = exp.func("date_trunc", "quarter", date_expr)
+            plus_three_months = exp.func("date_add", trunc, 3, "month")
+            minus_one_day = exp.func("date_sub", plus_three_months, 1, "day")
+            return self.sql(exp.cast(minus_one_day, exp.DType.DATE))
+
+    self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
+    return self.function_fallback_sql(expression)
 
 
 def merge_without_target_sql(self: Generator, expression: exp.Merge) -> str:
