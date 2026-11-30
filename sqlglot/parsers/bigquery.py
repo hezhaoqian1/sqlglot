@@ -277,6 +277,9 @@ class BigQueryParser(parser.Parser):
         "JSON_QUERY": parser.build_extract_json_with_path(exp.JSONExtract),
         "JSON_QUERY_ARRAY": _build_extract_json_with_default_path(exp.JSONExtractArray),
         "JSON_STRIP_NULLS": _build_json_strip_nulls,
+        "JSON_TYPE": lambda args: exp.JSONType(
+            this=seq_get(args, 0), expression=seq_get(args, 1), standard=True
+        ),
         "JSON_VALUE": _build_extract_json_with_default_path(exp.JSONExtractScalar),
         "JSON_VALUE_ARRAY": _build_extract_json_with_default_path(exp.JSONValueArray),
         "LAST_DAY": lambda args: _normalize_bare_week(exp.LastDay.from_arg_list(args)),

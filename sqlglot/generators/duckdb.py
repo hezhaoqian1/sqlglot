@@ -5110,6 +5110,42 @@ class DuckDBGenerator(generator.Generator):
             return self.sql(extract)
         return super().string_sql(expression)
 
+    def jsontype_sql(self, expression: exp.JSONType) -> str:
+        if expression.args.get("standard") is True and expression.this:
+            raw = exp.JSONType(
+                this=expression.this.copy(),
+                expression=expression.expression.copy() if expression.expression else None,
+            )
+            return self.sql(
+                exp.case(raw)
+                .when(exp.Literal.string("OBJECT"), exp.Literal.string("object"))
+                .when(exp.Literal.string("ARRAY"), exp.Literal.string("array"))
+                .when(exp.Literal.string("VARCHAR"), exp.Literal.string("string"))
+                .when(exp.Literal.string("UBIGINT"), exp.Literal.string("number"))
+                .when(exp.Literal.string("BIGINT"), exp.Literal.string("number"))
+                .when(exp.Literal.string("DOUBLE"), exp.Literal.string("number"))
+                .when(exp.Literal.string("BOOLEAN"), exp.Literal.string("boolean"))
+                .when(exp.Literal.string("NULL"), exp.Literal.string("null"))
+            )
+        return self.function_fallback_sql(expression)
+
+    def typeof_sql(self, expression: exp.Typeof) -> str:
+        if expression.args.get("variant") is True and is_json_expr(
+            expression.this, include_variant=True
+        ):
+            return self.sql(
+                exp.case(exp.JSONType(this=expression.this.copy()))
+                .when(exp.Literal.string("OBJECT"), exp.Literal.string("OBJECT"))
+                .when(exp.Literal.string("ARRAY"), exp.Literal.string("ARRAY"))
+                .when(exp.Literal.string("VARCHAR"), exp.Literal.string("VARCHAR"))
+                .when(exp.Literal.string("UBIGINT"), exp.Literal.string("INTEGER"))
+                .when(exp.Literal.string("BIGINT"), exp.Literal.string("INTEGER"))
+                .when(exp.Literal.string("DOUBLE"), exp.Literal.string("DOUBLE"))
+                .when(exp.Literal.string("BOOLEAN"), exp.Literal.string("BOOLEAN"))
+                .when(exp.Literal.string("NULL"), exp.Literal.string("NULL_VALUE"))
+            )
+        return self.function_fallback_sql(expression)
+
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
         this = expression.this
 

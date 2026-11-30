@@ -16,6 +16,7 @@ from sqlglot.dialects.dialect import (
     generate_series_sql,
     if_sql,
     inline_array_unless_query,
+    is_json_expr,
     max_or_greatest,
     min_or_least,
     no_filter_sql,
@@ -1081,6 +1082,17 @@ class BigQueryGenerator(generator.Generator):
         return super().parsejson_sql(expression)
 
     def float64_sql(self, expression: exp.Float64) -> str:
+        return self.function_fallback_sql(expression)
+
+    @unsupported_args("expression")
+    def jsontype_sql(self, expression: exp.JSONType) -> str:
+        return self.func("JSON_TYPE", expression.this)
+
+    def typeof_sql(self, expression: exp.Typeof) -> str:
+        if expression.args.get("variant") is True and is_json_expr(
+            expression.this, include_variant=True
+        ):
+            return self.func("JSON_TYPE", expression.this)
         return self.function_fallback_sql(expression)
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:

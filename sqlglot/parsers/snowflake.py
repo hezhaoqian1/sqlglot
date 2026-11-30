@@ -698,6 +698,7 @@ class SnowflakeParser(parser.Parser):
         "TRY_TO_FILE": lambda args: exp.ToFile(
             this=seq_get(args, 0), path=seq_get(args, 1), safe=True
         ),
+        "TYPEOF": lambda args: exp.Typeof(this=seq_get(args, 0), variant=True),
         "TRY_TO_TIME": _build_datetime("TRY_TO_TIME", exp.DType.TIME, safe=True),
         "TRY_TO_TIMESTAMP": _build_datetime("TRY_TO_TIMESTAMP", exp.DType.TIMESTAMP, safe=True),
         "TRY_TO_TIMESTAMP_LTZ": _build_datetime(

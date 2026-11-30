@@ -220,7 +220,7 @@ class JSONTable(Expression, Func):
 
 
 class JSONType(Expression, Func):
-    arg_types = {"this": True, "expression": False}
+    arg_types = {"this": True, "expression": False, "standard": False, "jsonb": False}
     _sql_names = ["JSON_TYPE"]
 
 

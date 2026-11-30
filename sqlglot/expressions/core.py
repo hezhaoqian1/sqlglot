@@ -2017,7 +2017,7 @@ class SafeFunc(Expression, Func):
 
 
 class Typeof(Expression, Func):
-    pass
+    arg_types = {"this": True, "variant": False}
 
 
 class ParameterizedAgg(Expression, AggFunc):

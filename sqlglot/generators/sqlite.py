@@ -376,6 +376,42 @@ class SQLiteGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
         return self.sql(exp.cast(self._json_scalar_extract(expression.this), exp.DType.BOOLEAN))
 
+    def jsontype_sql(self, expression: exp.JSONType) -> str:
+        if expression.args.get("standard") is True and expression.this:
+            raw = exp.JSONType(
+                this=expression.this.copy(),
+                expression=expression.expression.copy() if expression.expression else None,
+            )
+            return self.sql(
+                exp.case(raw)
+                .when(exp.Literal.string("object"), exp.Literal.string("object"))
+                .when(exp.Literal.string("array"), exp.Literal.string("array"))
+                .when(exp.Literal.string("text"), exp.Literal.string("string"))
+                .when(exp.Literal.string("integer"), exp.Literal.string("number"))
+                .when(exp.Literal.string("real"), exp.Literal.string("number"))
+                .when(exp.Literal.string("true"), exp.Literal.string("boolean"))
+                .when(exp.Literal.string("false"), exp.Literal.string("boolean"))
+                .when(exp.Literal.string("null"), exp.Literal.string("null"))
+            )
+        return self.function_fallback_sql(expression)
+
+    def typeof_sql(self, expression: exp.Typeof) -> str:
+        if expression.args.get("variant") is True and is_json_expr(
+            expression.this, include_variant=True
+        ):
+            return self.sql(
+                exp.case(exp.JSONType(this=expression.this.copy()))
+                .when(exp.Literal.string("object"), exp.Literal.string("OBJECT"))
+                .when(exp.Literal.string("array"), exp.Literal.string("ARRAY"))
+                .when(exp.Literal.string("text"), exp.Literal.string("VARCHAR"))
+                .when(exp.Literal.string("integer"), exp.Literal.string("INTEGER"))
+                .when(exp.Literal.string("real"), exp.Literal.string("DOUBLE"))
+                .when(exp.Literal.string("true"), exp.Literal.string("BOOLEAN"))
+                .when(exp.Literal.string("false"), exp.Literal.string("BOOLEAN"))
+                .when(exp.Literal.string("null"), exp.Literal.string("NULL_VALUE"))
+            )
+        return self.function_fallback_sql(expression)
+
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         if expression == SQLITE_NOW:
             # SQLite date functions accept 'now' directly and retain its milliseconds.

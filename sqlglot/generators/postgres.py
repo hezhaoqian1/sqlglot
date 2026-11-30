@@ -348,6 +348,7 @@ class PostgresGenerator(generator.Generator):
     SUPPORTS_MEDIAN = False
     ARRAY_SIZE_DIM_REQUIRED: bool | None = True
     SUPPORTS_BETWEEN_FLAGS = True
+    SUPPORTS_JSONB = True
     INOUT_SEPARATOR = ""  # PostgreSQL uses "INOUT" (no space)
 
     SUPPORTED_JSON_PATH_PARTS = {
@@ -600,20 +601,23 @@ class PostgresGenerator(generator.Generator):
     def join_sql(self, expression: exp.Join, join_op: str | None = None) -> str:
         return super().join_sql(add_unnest_join_on_true(expression), join_op=join_op)
 
-    def _json_scalar_text(self, expression: exp.Expr | None) -> exp.Expr | None:
-        if not expression:
-            return None
+    def _is_jsonb_expr(self, expression: exp.Expr | None) -> bool:
+        if not self.SUPPORTS_JSONB or not expression:
+            return False
         cur: exp.Expr | None = expression.unnest()
-        is_jsonb = False
         while cur is not None:
             if isinstance(cur, exp.JSONBExtract) or cur.is_type(exp.DType.JSONB):
-                is_jsonb = True
-                break
+                return True
             if isinstance(cur, exp.JSONExtract):
                 cur = cur.this.unnest() if cur.this else None
             else:
                 break
-        if is_jsonb:
+        return False
+
+    def _json_scalar_text(self, expression: exp.Expr | None) -> exp.Expr | None:
+        if not expression:
+            return None
+        if self._is_jsonb_expr(expression):
             this = expression.copy()
             if not isinstance(this, exp.Paren) and isinstance(this, (exp.Binary, exp.Unary)):
                 this = exp.paren(this, copy=False)
@@ -654,6 +658,24 @@ class PostgresGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
         this = self._json_scalar_text(expression.this) or expression.this
         return self.sql(exp.cast(this, exp.DType.BOOLEAN))
+
+    @unsupported_args("expression")
+    def jsontype_sql(self, expression: exp.JSONType) -> str:
+        func_name = (
+            "JSONB_TYPEOF"
+            if self.SUPPORTS_JSONB
+            and (expression.args.get("jsonb") is True or self._is_jsonb_expr(expression.this))
+            else "JSON_TYPEOF"
+        )
+        return self.func(func_name, expression.this)
+
+    def typeof_sql(self, expression: exp.Typeof) -> str:
+        if expression.args.get("variant") is True and is_json_expr(
+            expression.this, include_variant=True
+        ):
+            func_name = "JSONB_TYPEOF" if self._is_jsonb_expr(expression.this) else "JSON_TYPEOF"
+            return self.func(func_name, expression.this)
+        return self.func("PG_TYPEOF", expression.this)
 
     def unnest_sql(self, expression: exp.Unnest) -> str:
         if len(expression.expressions) == 1:

@@ -40,6 +40,7 @@ class RedshiftGenerator(PostgresGenerator):
     ALTER_SET_TYPE = "TYPE"
     SUPPORTS_DECODE_CASE = True
     SUPPORTS_BETWEEN_FLAGS = False
+    SUPPORTS_JSONB = False
     LIMIT_FETCH = "LIMIT"
     STAR_EXCEPT = "EXCLUDE"
     STAR_EXCLUDE_REQUIRES_DERIVED_TABLE = False

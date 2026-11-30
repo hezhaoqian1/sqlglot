@@ -2503,14 +2503,19 @@ def is_parse_json(expression: exp.Expr) -> bool:
     )
 
 
-def is_json_expr(expression: exp.Expr | None) -> bool:
+def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> bool:
     if not expression:
         return False
     expr = expression.unnest()
+    types = (
+        (exp.DType.JSON, exp.DType.JSONB, exp.DType.VARIANT)
+        if include_variant
+        else (exp.DType.JSON, exp.DType.JSONB)
+    )
     return (
         isinstance(expr, (exp.ParseJSON, exp.JSONExtract, exp.JSONBExtract))
         or (isinstance(expr, exp.JSONFormat) and bool(expr.args.get("to_json")))
-        or expr.is_type(exp.DType.JSON, exp.DType.JSONB)
+        or expr.is_type(*types)
     )
 
 

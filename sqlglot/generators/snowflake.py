@@ -1069,6 +1069,26 @@ class SnowflakeGenerator(generator.Generator):
 
         return expr_sql
 
+    @unsupported_args("expression")
+    def jsontype_sql(self, expression: exp.JSONType) -> str:
+        if not expression.this:
+            return self.func("TYPEOF")
+        typeof = exp.Typeof(this=expression.this.copy())
+        if expression.args.get("standard") is True:
+            return self.sql(
+                exp.case(typeof)
+                .when(exp.Literal.string("OBJECT"), exp.Literal.string("object"))
+                .when(exp.Literal.string("ARRAY"), exp.Literal.string("array"))
+                .when(exp.Literal.string("VARCHAR"), exp.Literal.string("string"))
+                .when(exp.Literal.string("INTEGER"), exp.Literal.string("number"))
+                .when(exp.Literal.string("DECIMAL"), exp.Literal.string("number"))
+                .when(exp.Literal.string("DOUBLE"), exp.Literal.string("number"))
+                .when(exp.Literal.string("FIXED"), exp.Literal.string("number"))
+                .when(exp.Literal.string("BOOLEAN"), exp.Literal.string("boolean"))
+                .when(exp.Literal.string("NULL_VALUE"), exp.Literal.string("null"))
+            )
+        return self.sql(typeof)
+
     def arraydistinct_sql(self, expression: exp.ArrayDistinct) -> str:
         if expression.args.get("check_null"):
             return self.func("ARRAY_DISTINCT", expression.this)
