@@ -15,6 +15,7 @@ from sqlglot.dialects.dialect import (
     array_append_sql,
     array_compact_sql,
     array_concat_sql,
+    array_position_sql,
     count_if_to_sum,
     date_delta_to_binary_interval_op,
     datestrtodate_sql,
@@ -1677,16 +1678,7 @@ class DuckDBGenerator(generator.Generator):
         exp.ArrayOverlaps: _array_overlaps_sql,
         exp.ArrayFilter: rename_func("LIST_FILTER"),
         exp.ArrayInsert: _array_insert_sql,
-        exp.ArrayPosition: lambda self, e: (
-            self.sql(
-                exp.Sub(
-                    this=exp.ArrayPosition(this=e.this, expression=e.expression),
-                    expression=exp.Literal.number(1),
-                )
-            )
-            if e.args.get("zero_based")
-            else self.func("ARRAY_POSITION", e.this, e.expression)
-        ),
+        exp.ArrayPosition: array_position_sql(),
         exp.ArrayRemoveAt: _array_remove_at_sql,
         exp.ArrayRemove: remove_from_array_using_filter,
         exp.ArraySort: _array_sort_sql,

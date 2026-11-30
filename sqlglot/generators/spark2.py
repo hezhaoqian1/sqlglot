@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp, transforms
 from sqlglot.dialects.dialect import (
+    array_position_sql,
     array_sort_order,
     array_slice_to_slice_sql,
     bracket_to_element_at_sql,
@@ -158,6 +159,8 @@ class Spark2Generator(HiveGenerator):
         k: v
         for k, v in {
             **HiveGenerator.TRANSFORMS,
+            exp.ArrayOverlaps: rename_func("ARRAYS_OVERLAP"),
+            exp.ArrayPosition: array_position_sql(zero_on_miss=True),
             exp.ArraySort: _array_sort_sql,
             exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),
             exp.ArraySum: lambda self, e: (

@@ -1483,6 +1483,33 @@ def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
     )
 
 
+def array_position_sql(
+    zero_on_miss: bool = False,
+) -> t.Callable[[Generator, exp.ArrayPosition], str]:
+    def _array_position_sql(self: Generator, expression: exp.ArrayPosition) -> str:
+        # Check `is not True` (not truthiness): 3-arg Postgres/Presto ARRAY_POSITION(arr, val, n)
+        # stores the 3rd SQL argument (an Expr) in args["zero_based"] via from_arg_list.
+        if expression.args.get("zero_based") is not True:
+            return self.function_fallback_sql(expression)
+
+        pos: exp.Expr = exp.ArrayPosition(
+            this=expression.this.copy() if expression.this else None,
+            expression=expression.expression.copy() if expression.expression else None,
+        )
+        if zero_on_miss:
+            pos = exp.Nullif(this=pos, expression=exp.Literal.number(0))
+
+        result: exp.Expr = exp.Sub(this=pos, expression=exp.Literal.number(1))
+        parent = expression.parent
+        if isinstance(parent, (exp.Binary, exp.Unary)) and not isinstance(
+            parent, (exp.Paren, exp.Predicate)
+        ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    return _array_position_sql
+
+
 def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:
     start = expression.args.get("start")
     end = expression.args.get("end")

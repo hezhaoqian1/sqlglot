@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    array_position_sql,
     array_sort_order,
     array_slice_to_slice_sql,
     bool_xor_sql,
@@ -344,6 +345,8 @@ class PrestoGenerator(generator.Generator):
         exp.ArrayAny: rename_func("ANY_MATCH"),
         exp.ArrayConcat: rename_func("CONCAT"),
         exp.ArrayContains: rename_func("CONTAINS"),
+        exp.ArrayOverlaps: rename_func("ARRAYS_OVERLAP"),
+        exp.ArrayPosition: array_position_sql(zero_on_miss=True),
         exp.ArraySort: _array_sort_sql,
         exp.ArrayToString: rename_func("ARRAY_JOIN"),
         exp.ArrayUniqueAgg: rename_func("SET_AGG"),
