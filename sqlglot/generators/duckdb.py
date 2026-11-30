@@ -267,9 +267,45 @@ def _unwrap_naive_timestamptz_literal(node: exp.Expr) -> tuple[exp.Literal, bool
     return None
 
 
+def _wrap_at_tz_target(node: exp.Expr) -> exp.Expr:
+    if isinstance(node, exp.Binary) or (
+        isinstance(node, exp.TimestampTrunc)
+        and not node.args.get("zone")
+        and _week_trunc_start_dow(node.args.get("unit"))
+    ):
+        return exp.Paren(this=node)
+    return node
+
+
+def _is_explicit_timestamptz(node: exp.Expr) -> bool:
+    cur = node.unnest()
+    if isinstance(
+        cur,
+        (
+            exp.TimestampAdd,
+            exp.TimestampSub,
+            exp.TimestampTrunc,
+            exp.DateAdd,
+            exp.DateSub,
+            exp.Add,
+            exp.Sub,
+        ),
+    ):
+        return bool(cur.this) and _is_explicit_timestamptz(cur.this)
+    if isinstance(cur, exp.UnixToTime):
+        target_type = cur.args.get("target_type")
+        return cur.args.get("scale") not in (
+            exp.UnixToTime.MILLIS,
+            exp.UnixToTime.MICROS,
+        ) and not (target_type and target_type.is_type(exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ))
+    return cur.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ) or (
+        isinstance(cur, exp.Timestamp) and bool(cur.args.get("with_tz"))
+    )
+
+
 def _is_duckdb_timestamptz(self: DuckDBGenerator, node: exp.Expr) -> bool:
     cur = node.unnest()
-    if isinstance(cur, (exp.TimestampAdd, exp.TimestampSub)) and cur.this:
+    if isinstance(cur, (exp.TimestampAdd, exp.TimestampSub, exp.TimestampTrunc)) and cur.this:
         return _is_duckdb_timestamptz(self, cur.this)
 
     typed: exp.Expr = cur
@@ -306,8 +342,7 @@ def _project_to_wall_time(self: DuckDBGenerator, node: exp.Expr, zone: exp.Expr)
         return exp.AtTimeZone(this=exp.cast(copied, exp.DType.TIMESTAMPTZ), zone=zone_expr)
 
     if _is_duckdb_timestamptz(self, copied):
-        target = exp.Paren(this=copied) if isinstance(copied, exp.Binary) else copied
-        return exp.AtTimeZone(this=target, zone=zone_expr)
+        return exp.AtTimeZone(this=_wrap_at_tz_target(copied), zone=zone_expr)
 
     typed: exp.Expr = copied
     if not typed.type:
@@ -1834,7 +1869,6 @@ class DuckDBGenerator(generator.Generator):
         exp.TimeStrToUnix: lambda self, e: self.func(
             "EPOCH", exp.cast(e.this, exp.DType.TIMESTAMP)
         ),
-        exp.TimeToStr: lambda self, e: self.func("STRFTIME", e.this, self.format_time(e)),
         exp.ToBoolean: _to_boolean_sql,
         exp.ToVariant: lambda self, e: self.sql(
             exp.cast(e.this, exp.DataType.from_str("VARIANT", dialect="duckdb"))
@@ -5364,12 +5398,47 @@ class DuckDBGenerator(generator.Generator):
             )
 
         if _is_duckdb_timestamptz(self, this):
-            copied = this.copy()
-            target = exp.Paren(this=copied) if isinstance(copied, exp.Binary) else copied
             return self.sql(
                 exp.cast(
-                    exp.AtTimeZone(this=target, zone=exp.Literal.string("UTC")), exp.DType.DATE
+                    exp.AtTimeZone(
+                        this=_wrap_at_tz_target(this.copy()), zone=exp.Literal.string("UTC")
+                    ),
+                    exp.DType.DATE,
                 )
             )
 
         return self.sql(exp.cast(this.copy(), exp.DType.DATE))
+
+    def timetostr_sql(self, expression: exp.TimeToStr) -> str:
+        this = expression.this
+        fmt = self.format_time(expression)
+        if not this:
+            return self.func("STRFTIME", this, fmt)
+
+        zone = expression.args.get("zone")
+        if zone is not None:
+            inner = this.this if isinstance(this, exp.TsOrDsToTimestamp) and this.this else this
+            return self.func("STRFTIME", _project_to_wall_time(self, inner, zone), fmt)
+
+        if isinstance(this, exp.TsOrDsToTimestamp) and this.this is not None:
+            inner = this.this
+            unwrapped = _unwrap_naive_timestamptz_literal(inner)
+            if unwrapped is not None:
+                naive_lit, is_try = unwrapped
+                cast_ts = exp.TryCast if is_try else exp.Cast
+                return self.func(
+                    "STRFTIME",
+                    cast_ts(this=naive_lit, to=exp.DataType.build(exp.DType.TIMESTAMP)),
+                    fmt,
+                )
+
+            if _is_explicit_timestamptz(inner):
+                return self.func(
+                    "STRFTIME",
+                    exp.AtTimeZone(
+                        this=_wrap_at_tz_target(inner.copy()), zone=exp.Literal.string("UTC")
+                    ),
+                    fmt,
+                )
+
+        return self.func("STRFTIME", this, fmt)
