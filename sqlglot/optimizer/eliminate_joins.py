@@ -141,7 +141,9 @@ def eliminate_joins(
                 continue
 
             alias = join.alias_or_name
-            if _should_eliminate_join(scope, join, alias, maybe_annotate, annotate_key):
+            if _should_eliminate_join(
+                scope, join, alias, maybe_annotate, annotate_key, ensured_schema.empty
+            ):
                 join.pop()
                 scope.remove_source(alias)
 
@@ -154,6 +156,7 @@ def _should_eliminate_join(
     alias: str,
     maybe_annotate: t.Callable[[], TypeAnnotator],
     annotate_key: t.Callable[[exp.Expr, Scope], None],
+    has_empty_schema: bool,
 ) -> bool:
     inner_source = scope.sources.get(alias)
     if not isinstance(inner_source, Scope):
@@ -172,7 +175,7 @@ def _should_eliminate_join(
             and not join.method
             and not join.args.get("expressions")
             and _is_joined_on_all_unique_outputs(
-                scope, inner_source, join, maybe_annotate, annotate_key
+                scope, inner_source, join, maybe_annotate, annotate_key, has_empty_schema
             )
         )
         or (
@@ -531,6 +534,14 @@ def _scope_column_has_collate(
     return _scope_index_has_collate(source, idx, visiting)
 
 
+def _find_subquery_scope(scope: Scope, query: exp.Expr) -> Scope | None:
+    inner = query.unnest()
+    for sub_scope in scope.subquery_scopes:
+        if sub_scope.expression is inner or sub_scope.expression == inner:
+            return sub_scope
+    return None
+
+
 def _has_collate(
     scope: Scope, expr: exp.Expr, visiting: set[tuple[int, int]] | None = None
 ) -> bool:
@@ -539,6 +550,11 @@ def _has_collate(
 
     if visiting is None:
         visiting = set()
+
+    for query_node in expr.find_all(exp.Subquery, *exp.UNWRAPPED_QUERIES):
+        sub_scope = _find_subquery_scope(scope, query_node)
+        if sub_scope is not None and _scope_index_has_collate(sub_scope, 0, visiting):
+            return True
 
     for col in expr.find_all(exp.Column):
         if not col.table:
@@ -694,6 +710,11 @@ def _resolve_expr_types(
         if expr.this is not None:
             for dt in _resolve_expr_types(scope, expr.this, visiting, memo):
                 add_type(dt)
+    elif isinstance(expr, (exp.Subquery, exp.Query)):
+        sub_scope = _find_subquery_scope(scope, expr)
+        if sub_scope is not None:
+            for dt in _scope_index_types(sub_scope, 0, visiting, memo):
+                add_type(dt)
     elif isinstance(expr, exp.Column) and expr.table:
         selected = _find_selected_source(scope, expr.table)
         if selected:
@@ -710,6 +731,7 @@ def _is_joined_on_all_unique_outputs(
     join: exp.Join,
     maybe_annotate: t.Callable[[], TypeAnnotator],
     annotate_key: t.Callable[[exp.Expr, Scope], None],
+    has_empty_schema: bool,
 ) -> bool:
     unique_outputs = _unique_outputs(scope, join)
     if not unique_outputs:
@@ -736,13 +758,10 @@ def _is_joined_on_all_unique_outputs(
         for dt in _scope_column_types(scope, join_key.name.lower(), join.this, set(), type_memo):
             if dt not in join_types:
                 join_types.append(dt)
-        if (
-            source_types
-            and join_types
-            and not all(
-                _types_allow_injective_eq(st, jt) for st in source_types for jt in join_types
-            )
-        ):
+        if not source_types or not join_types:
+            if not has_empty_schema:
+                continue
+        elif not all(_types_allow_injective_eq(st, jt) for st in source_types for jt in join_types):
             continue
         covered_unique_outputs.add(join_key.name)
 

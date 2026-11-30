@@ -317,7 +317,7 @@ class TypeAnnotator:
                     parent_source = scope.cte_sources.get(parent.name)
 
                 if isinstance(parent_source, Scope):
-                    src_types = self._get_source_scope_selects(parent_source)
+                    src_types = self._get_source_scope_selects(parent_source, ref_node=parent)
                 elif isinstance(parent, exp.Table) and isinstance(self.schema, MappingSchema):
                     src_types = (
                         self.schema.find(parent, raise_on_missing=False, ensure_data_types=True)
