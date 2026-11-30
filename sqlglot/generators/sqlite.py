@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    DATETIME_LITERAL_RE,
     any_value_to_max_sql,
     arrow_json_extract_sql,
     count_if_to_sum,
@@ -406,6 +407,7 @@ class SQLiteGenerator(generator.Generator):
             or unit_name in ("HOUR", "MINUTE", "SECOND")
             or isinstance(base, exp.CurrentTimestamp)
             or base.is_type(*DATETIME_TYPES)
+            or (base.is_string and bool(DATETIME_LITERAL_RE.search(base.name)))
         ):
             func = "DATETIME"
         else:

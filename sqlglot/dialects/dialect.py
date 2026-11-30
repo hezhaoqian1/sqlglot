@@ -2507,6 +2507,9 @@ def date_delta_to_binary_sql(self: Generator, expression: exp.Expr, binary: exp.
     return self.sql(binary)
 
 
+DATETIME_LITERAL_RE = re.compile(r"\S(?:\s+|[Tt])\d{1,2}:\d{2}")
+
+
 def date_delta_to_binary_interval_op(
     cast: bool = True,
 ) -> t.Callable[[Generator, DATETIME_DELTA], str]:
@@ -2520,19 +2523,20 @@ def date_delta_to_binary_interval_op(
                 to_type = expression.return_type
             elif this.is_string:
                 # Cast string literals (i.e function parameters) to the appropriate type for +/- interval to work
-                to_type = (
-                    exp.DType.DATETIME
-                    if isinstance(
-                        expression,
-                        (
-                            exp.DatetimeAdd,
-                            exp.DatetimeSub,
-                            exp.TimestampAdd,
-                            exp.TimestampSub,
-                        ),
-                    )
-                    else exp.DType.DATE
-                )
+                if isinstance(expression, (exp.TimeAdd, exp.TimeSub)):
+                    to_type = exp.DType.TIME
+                elif isinstance(
+                    expression,
+                    (
+                        exp.DatetimeAdd,
+                        exp.DatetimeSub,
+                        exp.TimestampAdd,
+                        exp.TimestampSub,
+                    ),
+                ) or DATETIME_LITERAL_RE.search(this.name):
+                    to_type = exp.DType.DATETIME
+                else:
+                    to_type = exp.DType.DATE
 
         this = exp.cast(this, to_type) if to_type else this
 
