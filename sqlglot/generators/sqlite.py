@@ -333,9 +333,30 @@ class SQLiteGenerator(generator.Generator):
             # json_extract() keeps the JSON subtype on object/array results;
             # ->> strips it, observable when the result feeds another JSON function
             return self.func("JSON_EXTRACT", expression.this, expression.expression)
+        if (
+            expression.args.get("scalar_only") is True
+            and expression.this
+            and expression.expression
+            and not expression.expressions
+        ):
+            json_type = exp.JSONType(
+                this=expression.this.copy(), expression=expression.expression.copy()
+            )
+            extract = self._json_scalar_extract(expression.this, expression.expression)
+            as_text = exp.cast(extract.copy(), exp.DType.TEXT)
+            return self.sql(
+                exp.case(json_type)
+                .when(exp.Literal.string("text"), extract)
+                .when(exp.Literal.string("integer"), as_text)
+                .when(exp.Literal.string("real"), as_text.copy())
+                .when(exp.Literal.string("true"), exp.Literal.string("true"))
+                .when(exp.Literal.string("false"), exp.Literal.string("false"))
+            )
         return arrow_json_extract_sql(self, expression)
 
-    def _json_scalar_extract(self, expression: exp.Expr) -> exp.JSONExtractScalar:
+    def _json_scalar_extract(
+        self, expression: exp.Expr, path: exp.Expr | None = None
+    ) -> exp.JSONExtractScalar:
         this = expression.copy()
         if not isinstance(this, exp.Paren):
             unwrapped: exp.Expr | None = this
@@ -347,7 +368,7 @@ class SQLiteGenerator(generator.Generator):
                 this = exp.paren(this, copy=False)
         return exp.JSONExtractScalar(
             this=this,
-            expression=exp.JSONPath(expressions=[exp.JSONPathRoot()]),
+            expression=path.copy() if path else exp.JSONPath(expressions=[exp.JSONPathRoot()]),
         )
 
     def string_sql(self, expression: exp.String) -> str:
