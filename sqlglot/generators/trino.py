@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from sqlglot import exp, transforms
 from sqlglot.dialects.dialect import (
+    add_unnest_join_on_true,
     merge_without_target_sql,
     trim_sql,
     timestrtotime_sql,
@@ -89,14 +90,8 @@ class TrinoGenerator(PrestoGenerator):
         exp.JSONPathSubscript,
     }
 
-    def unnest_sql(self, expression: exp.Unnest) -> str:
-        if query := transforms.unnest_with_offset(
-            expression, input_columns=("_value", "_ordinality")
-        ):
-            if isinstance(expression.parent, exp.Join):
-                return self.sql(exp.Lateral(this=query))
-            return self.sql(query)
-        return super().unnest_sql(expression)
+    def join_sql(self, expression: exp.Join, join_op: str | None = None) -> str:
+        return super().join_sql(add_unnest_join_on_true(expression), join_op=join_op)
 
     @unsupported_args("this")
     def currentschema_sql(self, expression: exp.CurrentSchema) -> str:

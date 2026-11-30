@@ -6,6 +6,7 @@ from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     DATE_ADD_OR_SUB,
     JSON_EXTRACT_TYPE,
+    add_unnest_join_on_true,
     any_value_to_max_sql,
     arrow_json_extract_sql,
     array_append_sql,
@@ -594,6 +595,9 @@ class PostgresGenerator(generator.Generator):
             return f"{mode_sql} {base_sql}"
 
         return super().columndef_sql(expression, sep)
+
+    def join_sql(self, expression: exp.Join, join_op: str | None = None) -> str:
+        return super().join_sql(add_unnest_join_on_true(expression), join_op=join_op)
 
     def unnest_sql(self, expression: exp.Unnest) -> str:
         if len(expression.expressions) == 1:

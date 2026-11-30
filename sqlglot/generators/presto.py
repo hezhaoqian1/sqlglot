@@ -790,3 +790,12 @@ class PrestoGenerator(generator.Generator):
             self.func("ARRAY_AGG", this),
             expression.args.get("separator"),
         )
+
+    def unnest_sql(self, expression: exp.Unnest) -> str:
+        if query := transforms.unnest_with_offset(
+            expression, input_columns=("_value", "_ordinality")
+        ):
+            if isinstance(expression.parent, exp.Join):
+                return self.sql(exp.Lateral(this=query))
+            return self.sql(query)
+        return super().unnest_sql(expression)

@@ -304,16 +304,20 @@ def unnest_with_offset(
         and len(expression.expressions) == 1
         and not expression.args.get("explode_array")
     ):
-        unnest: exp.Expr = exp.Unnest(expressions=expression.expressions, offset=True)
+        unnest: exp.Expr = exp.Unnest(
+            expressions=[e.copy() for e in expression.expressions], offset=True
+        )
         if input_columns:
             unnest = unnest.as_("_u", table=input_columns, copy=False)
         value_name, ordinality_name = input_columns or ("unnest", "ordinality")
-        value = exp.column(value_name).as_(alias.columns[0])
+        value = exp.column(value_name).as_(alias.columns[0].copy())
         value.add_comments(alias.comments)
-        query = exp.select(value, (exp.column(ordinality_name) - 1).as_(offset)).from_(
+        query = exp.select(value, (exp.column(ordinality_name) - 1).as_(offset.copy())).from_(
             unnest, copy=False
         )
         table_alias = alias.this or (alias.columns[0] if require_alias else None)
+        if isinstance(table_alias, exp.Expr):
+            table_alias = table_alias.copy()
         return query.subquery(table_alias, copy=False)
 
     return None
@@ -405,6 +409,23 @@ def unnest_to_explode(
                         "CROSS JOIN UNNEST to LATERAL VIEW EXPLODE transformation requires an alias"
                     )
 
+                if (
+                    join.side in ("RIGHT", "FULL")
+                    or join.kind not in ("", "INNER", "OUTER", "CROSS")
+                    or join.method
+                    or join.args.get("nearest")
+                ):
+                    raise UnsupportedError(f"Cannot transpile {join.sql()} to LATERAL VIEW EXPLODE")
+
+                on = join.args.get("on")
+                on_expr = on.unnest() if on else None
+                if join.args.get("using") or (
+                    on_expr and not (isinstance(on_expr, exp.Boolean) and on_expr.this)
+                ):
+                    raise UnsupportedError(
+                        "Cannot transpile JOIN UNNEST with an ON/USING condition to LATERAL VIEW EXPLODE"
+                    )
+
                 exprs = unnest.expressions
                 # The number of unnest.expressions will be changed by _unnest_zip_exprs, we need to record it here
                 has_multi_expr = len(exprs) > 1
@@ -436,6 +457,7 @@ def unnest_to_explode(
                         exp.Lateral(
                             this=_udtf_type(unnest, has_multi_expr)(this=e),
                             view=True,
+                            outer=join.side == "LEFT",
                             alias=exp.TableAlias(this=alias.this, columns=alias_cols),
                         ),
                     )

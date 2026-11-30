@@ -1483,6 +1483,26 @@ def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
     )
 
 
+def add_unnest_join_on_true(expression: exp.Join) -> exp.Join:
+    if (
+        not expression.args.get("using")
+        and not expression.args.get("on")
+        and not expression.args.get("nearest")
+        and not expression.method
+        and expression.kind in ("", "INNER", "OUTER")
+        and (expression.side == "LEFT" or expression.kind == "INNER")
+        and (
+            isinstance(expression.this, exp.Unnest)
+            or (
+                isinstance(expression.this, exp.Lateral)
+                and isinstance(expression.this.this, exp.Unnest)
+            )
+        )
+    ):
+        return expression.on(exp.true())
+    return expression
+
+
 def array_position_sql(
     zero_on_miss: bool = False,
 ) -> t.Callable[[Generator, exp.ArrayPosition], str]:

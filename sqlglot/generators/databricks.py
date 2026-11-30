@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from sqlglot import exp, transforms
 from sqlglot.dialects.dialect import (
+    add_unnest_join_on_true,
     date_delta_sql,
     timestamptrunc_sql,
 )
@@ -98,22 +99,26 @@ class DatabricksGenerator(SparkGenerator):
         exp.DType.NULL: "VOID",
     }
 
+    def join_sql(self, expression: exp.Join, join_op: str | None = None) -> str:
+        return super().join_sql(add_unnest_join_on_true(expression), join_op=join_op)
+
     def unnest_sql(self, expression: exp.Unnest) -> str:
         alias = expression.args.get("alias")
+        if alias:
+            alias = alias.copy()
         offset = expression.args.get("offset")
-        multiple = len(expression.expressions) > 1
-        this = (
-            exp.ArraysZip(expressions=expression.expressions)
-            if multiple
-            else seq_get(expression.expressions, 0)
-        )
+        exprs = [e.copy() for e in expression.expressions]
+        multiple = len(exprs) > 1
+        this = exp.ArraysZip(expressions=exprs) if multiple else seq_get(exprs, 0)
         if isinstance(this, exp.ExplodingGenerateSeries):
             this = exp.GenerateSeries(**this.args)
 
         table: exp.Expr
         if offset:
             offset = (
-                offset if isinstance(offset, exp.Identifier) else exp.to_identifier("ordinality")
+                offset.copy()
+                if isinstance(offset, exp.Identifier)
+                else exp.to_identifier("ordinality")
             )
             position: exp.Expr = exp.column("pos")
             if expression.args.get("offset_base") != 0:
@@ -130,7 +135,7 @@ class DatabricksGenerator(SparkGenerator):
                 .subquery()
             )
             if alias and alias.columns:
-                alias.append("columns", offset)
+                alias.append("columns", offset.copy())
         else:
             table = exp.Table(this=(exp.Inline if multiple else exp.Explode)(this=this))
 
@@ -145,8 +150,10 @@ class DatabricksGenerator(SparkGenerator):
         return self.sql(table)
 
     def lateral_sql(self, expression: exp.Lateral) -> str:
-        if isinstance(expression.this, exp.Unnest):
-            expression.this.set("alias", expression.args.pop("alias", None))
+        if isinstance(expression.this, exp.Unnest) and expression.args.get("alias"):
+            lateral = expression.copy()
+            lateral.this.set("alias", lateral.args.pop("alias", None))
+            return super().lateral_sql(lateral)
 
         return super().lateral_sql(expression)
 
