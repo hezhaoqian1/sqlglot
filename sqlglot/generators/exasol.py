@@ -29,7 +29,12 @@ def _sha2_sql(self: ExasolGenerator, expression: exp.SHA2) -> str:
 
 
 def _date_diff_sql(self: ExasolGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
-    unit = expression.text("unit").upper() or "DAY"
+    raw_unit = expression.args.get("unit")
+    unit = (
+        self.weekstart_name(raw_unit)
+        if isinstance(raw_unit, exp.WeekStart)
+        else (expression.text("unit").upper() or "DAY")
+    )
 
     if unit not in DATE_UNITS:
         self.unsupported(f"'{unit}' is not supported in Exasol.")

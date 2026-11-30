@@ -286,7 +286,7 @@ class RedshiftGenerator(PostgresGenerator):
 
     def _date_delta_sql(self, expression: DATE_ADD_OR_DIFF, name: str) -> str:
         unit = unit_to_var(expression)
-        if unit and not isinstance(unit, exp.Var):
+        if unit and not isinstance(unit, (exp.Var, exp.WeekStart)):
             # The underscored functions accept date-part expressions instead of keywords.
             name = name.replace("DATE", "DATE_")
         return self.func(name, unit, expression.expression, expression.this)

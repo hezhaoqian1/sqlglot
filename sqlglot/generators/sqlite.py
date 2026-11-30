@@ -15,6 +15,7 @@ from sqlglot.dialects.dialect import (
     no_trycast_sql,
     rename_func,
     strposition_sql,
+    week_unit_to_dow,
 )
 from sqlglot.generator import unsupported_args
 from sqlglot.optimizer.helpers import projection_has_aggregate
@@ -514,19 +515,39 @@ class SQLiteGenerator(generator.Generator):
         return sql
 
     def datediff_sql(self, expression: exp.DateDiff) -> str:
-        unit = expression.args.get("unit")
-        unit = unit.name.upper() if unit else "DAY"
+        raw_unit = expression.args.get("unit")
+        dow: int | None = None
 
-        modifier = (
-            exp.Literal.string("start of day")
-            if unit == "DAY" and expression.args.get("date_part_boundary")
-            else None
-        )
-        end = self.func("JULIANDAY", expression.this, modifier)
-        start = self.func("JULIANDAY", expression.expression, modifier)
+        if isinstance(raw_unit, exp.WeekStart):
+            dow = week_unit_to_dow(raw_unit)
+            unit = (
+                "WEEK"
+                if expression.args.get("date_part_boundary") and dow is not None
+                else self.weekstart_name(raw_unit)
+            )
+        else:
+            unit = raw_unit.name.upper() if raw_unit else "DAY"
+            if unit == "ISOWEEK":
+                dow = 1
+                unit = "WEEK"
+
+        if unit == "WEEK" and expression.args.get("date_part_boundary") and dow is not None:
+            modifiers: tuple[exp.Expr, ...] = (
+                exp.Literal.string("start of day"),
+                exp.Literal.string(f"weekday {(dow - 1) % 7}"),
+            )
+        elif unit == "DAY" and expression.args.get("date_part_boundary"):
+            modifiers = (exp.Literal.string("start of day"),)
+        else:
+            modifiers = ()
+
+        end = self.func("JULIANDAY", expression.this, *modifiers)
+        start = self.func("JULIANDAY", expression.expression, *modifiers)
         sql = f"({end} - {start})"
 
-        if unit == "MONTH":
+        if unit == "WEEK":
+            sql = f"{sql} / 7.0"
+        elif unit == "MONTH":
             sql = f"{sql} / 30.0"
         elif unit == "YEAR":
             sql = f"{sql} / 365.0"

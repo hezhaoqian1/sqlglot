@@ -138,7 +138,12 @@ def _add_date_sql(self: HiveGenerator, expression: DATE_ADD_OR_SUB) -> str:
 
 
 def _date_diff_sql(self: HiveGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
-    unit = expression.text("unit").upper()
+    raw_unit = expression.args.get("unit")
+    unit = (
+        self.weekstart_name(raw_unit)
+        if isinstance(raw_unit, exp.WeekStart)
+        else expression.text("unit").upper()
+    )
 
     factor = TIME_DIFF_FACTOR.get(unit)
     if factor is not None:

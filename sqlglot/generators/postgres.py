@@ -39,6 +39,7 @@ from sqlglot.dialects.dialect import (
     timestrtotime_sql,
     trim_sql,
     ts_or_ds_add_cast,
+    week_unit_to_dow,
 )
 from sqlglot.generator import unsupported_args
 from sqlglot.helper import ensure_list, to_int
@@ -105,7 +106,21 @@ def _day_month_year_sql(self: PostgresGenerator, expression: exp.Day | exp.Month
 
 
 def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
-    unit = expression.text("unit").upper() or "DAY"
+    raw_unit = expression.args.get("unit")
+    dow: int | None = None
+
+    if isinstance(raw_unit, exp.WeekStart):
+        dow = week_unit_to_dow(raw_unit)
+        unit = (
+            "WEEK"
+            if expression.args.get("date_part_boundary") and dow is not None
+            else self.weekstart_name(raw_unit)
+        )
+    else:
+        unit = expression.text("unit").upper() or "DAY"
+        if unit == "ISOWEEK":
+            dow = 1
+            unit = "WEEK"
 
     # Dialects like MySQL count crossed day boundaries, which maps to DATE subtraction
     if unit == "DAY" and expression.args.get("date_part_boundary"):
@@ -120,10 +135,21 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
 
     # The arithmetic below counts complete units between the operands, whereas dialects that set
     # date_part_boundary count unit boundary crossings, so the operands are truncated down to the
-    # unit to make the two coincide. WEEK is left out: its start day differs across dialects
-    if expression.args.get("date_part_boundary") and unit in DATE_DIFF_BOUNDARY_UNITS:
-        end = self.func("DATE_TRUNC", exp.Literal.string(unit), end)
-        start = self.func("DATE_TRUNC", exp.Literal.string(unit), start)
+    # unit to make the two coincide. Plain WEEK is left out since its start day differs across dialects
+    if expression.args.get("date_part_boundary"):
+        if dow is not None and expression.this and expression.expression:
+            end_ts: exp.Expr = exp.cast(expression.this, exp.DType.TIMESTAMP)
+            start_ts: exp.Expr = exp.cast(expression.expression, exp.DType.TIMESTAMP)
+            shift_days = 1 if dow == 7 else 1 - dow
+            if shift_days:
+                delta = exp.Interval(this=exp.Literal.string(str(shift_days)), unit=exp.var("DAY"))
+                end_ts = exp.Add(this=end_ts, expression=delta)
+                start_ts = exp.Add(this=start_ts, expression=delta.copy())
+            end = self.func("DATE_TRUNC", exp.Literal.string("WEEK"), end_ts)
+            start = self.func("DATE_TRUNC", exp.Literal.string("WEEK"), start_ts)
+        elif unit in DATE_DIFF_BOUNDARY_UNITS:
+            end = self.func("DATE_TRUNC", exp.Literal.string(unit), end)
+            start = self.func("DATE_TRUNC", exp.Literal.string(unit), start)
 
     if factor is not None:
         return f"CAST(EXTRACT(epoch FROM {end} - {start}){factor} AS BIGINT)"

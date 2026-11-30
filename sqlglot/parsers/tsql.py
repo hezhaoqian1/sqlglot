@@ -273,20 +273,34 @@ def _build_date_delta(
     def _builder(args: list) -> E:
         unit = seq_get(args, 0)
         if unit and unit_mapping and (unit_name := unit_mapping.get(unit.name.lower(), unit.name)):
-            unit = exp.var(unit_name)
+            unit_comments = unit.pop_comments()
+            if unit_name.lower() == "week":
+                # DATEDIFF always uses Sunday week boundaries regardless of SET DATEFIRST
+                unit = exp.WeekStart(this=exp.var("SUNDAY"))
+            else:
+                unit = exp.var(unit_name)
+            if unit_comments:
+                unit.add_comments(unit_comments)
 
         start_date, start_unconverted = _parse_int_datetime(seq_get(args, 1))
         end_date, end_unconverted = _parse_int_datetime(seq_get(args, 2))
         if start_unconverted or end_unconverted:
             # We currently don't handle float or out-of-range integer values, i.e. they're not converted to equivalent DATETIMEs.
             # This is not a problem when generating T-SQL code, it is when transpiling to other dialects.
-            return exp_class(this=end_date, expression=start_date, unit=unit, big_int=big_int)
+            return exp_class(
+                this=end_date,
+                expression=start_date,
+                unit=unit,
+                big_int=big_int,
+                date_part_boundary=True,
+            )
 
         return exp_class(
             this=exp.TimeStrToTime(this=end_date) if end_date else None,
             expression=exp.TimeStrToTime(this=start_date) if start_date else None,
             unit=unit,
             big_int=big_int,
+            date_part_boundary=True,
         )
 
     return _builder
