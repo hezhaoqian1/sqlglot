@@ -564,28 +564,48 @@ class SQLiteGenerator(generator.Generator):
     def dateadd_sql(self, expression: exp.DateAdd) -> str:
         return self._date_delta_sql(expression, expression.this, expression.expression)
 
-    def _date_delta_sql(self, expression: exp.Expr, base: exp.Expr, modifier: exp.Expr) -> str:
-        unit = expression.args.get("unit")
+    def _build_date_delta(
+        self,
+        expression: exp.Expr,
+        base: exp.Expr,
+        modifier: exp.Expr,
+        *,
+        unit: exp.Expr | None = None,
+    ) -> tuple[str, exp.Expr, exp.Expr, str | None]:
+        unit = unit or expression.args.get("unit")
+        modifier = modifier.copy()
         # An INTERVAL amount carries its own unit, e.g. DATE_ADD(d, INTERVAL 1 DAY);
         # unwrap it so the unit is not left inside the quoted modifier string.
         if isinstance(modifier, exp.Interval):
             unit = unit or modifier.unit
-            modifier = modifier.this
+            if modifier.this is not None:
+                modifier = modifier.this
 
-        if isinstance(expression, (exp.Sub, exp.DateSub)):
+        if unit is None and isinstance(expression, exp.TsOrDsAdd):
+            unit = exp.var("DAY")
+
+        if isinstance(expression, (exp.Sub, exp.DateSub, exp.DatetimeSub, exp.TimestampSub)):
             modifier = self._negate_date_modifier(modifier)
 
         # Plural units (e.g. Postgres INTERVAL '2 hours') are valid SQLite modifiers
         unit_name = unit.name.upper().removesuffix("S") if unit else ""
         if unit_name == "WEEK":
+            if isinstance(modifier, exp.Binary):
+                modifier = exp.paren(modifier, copy=False)
             modifier = modifier * 7
             unit = exp.var("DAY")
+            unit_name = "DAY"
         elif unit_name == "QUARTER":
+            if isinstance(modifier, exp.Binary):
+                modifier = exp.paren(modifier, copy=False)
             modifier = modifier * 3
             unit = exp.var("MONTH")
+            unit_name = "MONTH"
+        elif unit_name and unit_name not in {"YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"}:
+            self.unsupported(f"SQLite does not support '{unit_name}' in date arithmetic.")
 
         floor = None
-        if unit_name in ("MONTH", "QUARTER", "YEAR"):
+        if unit_name in ("MONTH", "YEAR"):
             # SQLite otherwise rolls overflowing days into the following month.
             if self.dialect.version >= (3, 46):
                 floor = "'floor'"
@@ -593,12 +613,22 @@ class SQLiteGenerator(generator.Generator):
                 self.unsupported("Clamping month-end interval arithmetic requires SQLite 3.46+")
 
         # DATE + INTERVAL can return DATE or TIMESTAMP depending on the source dialect.
-        if expression.is_type(exp.DType.DATE, exp.DType.DATE32):
+        return_type = expression.args.get("return_type")
+        if (
+            isinstance(expression, exp.TsOrDsAdd)
+            and not (return_type and return_type.is_type(*DATETIME_TYPES))
+            and unit_name not in ("HOUR", "MINUTE", "SECOND")
+        ) or expression.is_type(exp.DType.DATE, exp.DType.DATE32):
             func = "DATE"
         elif expression.is_type(exp.DType.TIME, exp.DType.TIMETZ):
             func = "TIME"
         elif (
-            expression.is_type(*exp.DataType.TEMPORAL_TYPES)
+            isinstance(
+                expression,
+                (exp.TimestampAdd, exp.TimestampSub, exp.DatetimeAdd, exp.DatetimeSub),
+            )
+            or (return_type is not None and return_type.is_type(*DATETIME_TYPES))
+            or expression.is_type(*exp.DataType.TEMPORAL_TYPES)
             or unit_name in ("HOUR", "MINUTE", "SECOND")
             or isinstance(base, exp.CurrentTimestamp)
             or base.is_type(*DATETIME_TYPES)
@@ -606,8 +636,10 @@ class SQLiteGenerator(generator.Generator):
         ):
             func = "DATETIME"
         else:
-            if unit_name in ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR") and (
-                not base.type or base.is_type(exp.DType.UNKNOWN, *exp.DataType.TEXT_TYPES)
+            if (
+                unit_name in ("DAY", "MONTH", "YEAR")
+                and not isinstance(base, (exp.DateStrToDate, exp.TsOrDsToDate))
+                and (not base.type or base.is_type(exp.DType.UNKNOWN, *exp.DataType.TEXT_TYPES))
             ):
                 self.unsupported(
                     "SQLite DATE() may discard the time in interval arithmetic. Cast text operands "
@@ -622,14 +654,101 @@ class SQLiteGenerator(generator.Generator):
             and not isinstance(modifier, exp.Literal)
             and not (isinstance(modifier, exp.Neg) and modifier.this.is_number)
         ):
-            modifier = exp.DPipe(
-                this=exp.paren(modifier),
+            modifier_expr: exp.Expr = exp.DPipe(
+                this=exp.paren(modifier, copy=False),
                 expression=exp.Literal.string(f" {unit.name}"),
             )
         else:
             value = modifier.name if modifier.is_string else self.sql(modifier)
-            modifier = exp.Literal.string(f"{value} {unit.name}" if unit else value)
-        return self.func(func, base, modifier, floor)
+            modifier_expr = exp.Literal.string(f"{value} {unit.name}" if unit else value)
+        return func, base, modifier_expr, floor
+
+    def _date_delta_sql(
+        self,
+        expression: exp.Expr,
+        base: exp.Expr | None,
+        modifier: exp.Expr | None,
+        *,
+        unit: exp.Expr | None = None,
+    ) -> str:
+        if (
+            not base
+            or not modifier
+            or (isinstance(modifier, exp.Interval) and modifier.this is None)
+        ):
+            if isinstance(expression, exp.Func):
+                return self.function_fallback_sql(expression)
+            return ""
+        func, base_expr, modifier_expr, floor = self._build_date_delta(
+            expression, base, modifier, unit=unit
+        )
+        return self.func(func, base_expr, modifier_expr, floor)
+
+    def tsordsadd_sql(self, expression: exp.TsOrDsAdd) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def timestampadd_sql(self, expression: exp.TimestampAdd) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def timestampsub_sql(self, expression: exp.TimestampSub) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def datetimeadd_sql(self, expression: exp.DatetimeAdd) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def datetimesub_sql(self, expression: exp.DatetimeSub) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def addmonths_sql(self, expression: exp.AddMonths) -> str:
+        if not expression.this or not expression.expression:
+            return self.function_fallback_sql(expression)
+
+        if not expression.args.get("preserve_end_of_month"):
+            return self._date_delta_sql(
+                expression, expression.this, expression.expression, unit=exp.var("MONTH")
+            )
+
+        func, base_expr, modifier_expr, floor = self._build_date_delta(
+            expression, expression.this, expression.expression, unit=exp.var("MONTH")
+        )
+        added_args: list[exp.Expr] = [base_expr.copy(), modifier_expr]
+        if floor is not None:
+            added_args.append(exp.Literal.string("floor"))
+        added_expr = exp.Anonymous(this=func, expressions=added_args)
+
+        is_eom = exp.EQ(
+            this=exp.Date(
+                this=base_expr.copy(),
+                expressions=[
+                    exp.Literal.string("start of month"),
+                    exp.Literal.string("+1 month"),
+                    exp.Literal.string("-1 day"),
+                ],
+            ),
+            expression=exp.Date(this=base_expr.copy()),
+        )
+        eom_date = exp.Date(
+            this=added_expr.copy(),
+            expressions=[
+                exp.Literal.string("start of month"),
+                exp.Literal.string("+1 month"),
+                exp.Literal.string("-1 day"),
+            ],
+        )
+        eom_result: exp.Expr = (
+            exp.Anonymous(
+                this="DATETIME",
+                expressions=[
+                    exp.DPipe(
+                        this=exp.DPipe(this=eom_date, expression=exp.Literal.string(" ")),
+                        expression=exp.Time(this=base_expr.copy()),
+                    )
+                ],
+            )
+            if func == "DATETIME"
+            else eom_date
+        )
+        return self.sql(exp.case().when(is_eom, eom_result).else_(added_expr))
 
     # SQLite has no INTERVAL type, so `x +/- INTERVAL n unit` uses date modifiers.
     # Intervals without a unit (e.g. Postgres INTERVAL '1 day 2 hours') are left as is.
