@@ -246,19 +246,19 @@ class TestSFS4bObjectAggAndJSONFormat(unittest.TestCase):
         # Redshift does not support Postgres JSON_OBJECT_AGG / FILTER
         self.assertEqual(sf_agg.copy().sql("redshift"), "SELECT OBJECT_AGG(k, v) FROM t")
 
-        # Outer FILTER / Window must NOT emit double-FILTER or COALESCE(...) FILTER
+        # Outer FILTER merges NOT NULL predicate instead of emitting double-FILTER or dropping NULL checks
         filtered = parse_one("SELECT OBJECT_AGG(k, v) FILTER (WHERE z > 0) FROM t")
         self.assertEqual(
             filtered.copy().sql("sqlite"),
-            "SELECT JSON_GROUP_OBJECT(k, v) FILTER(WHERE z > 0) FROM t",
+            "SELECT JSON_GROUP_OBJECT(k, v) FILTER(WHERE z > 0 AND NOT k IS NULL AND NOT v IS NULL) FROM t",
         )
         self.assertEqual(
             filtered.copy().sql("postgres"),
-            "SELECT JSON_OBJECT_AGG(k, v) FILTER(WHERE z > 0) FROM t",
+            "SELECT COALESCE(JSON_OBJECT_AGG(k, v) FILTER(WHERE z > 0 AND NOT k IS NULL AND NOT v IS NULL), CAST('{}' AS JSON)) FROM t",
         )
         self.assertEqual(
             filtered.copy().sql("duckdb"),
-            "SELECT OBJECT_AGG(k, v) FILTER(WHERE z > 0) FROM t",
+            "SELECT COALESCE(TO_JSON(MAP(ARRAY_AGG(k) FILTER(WHERE z > 0 AND NOT k IS NULL AND NOT v IS NULL), ARRAY_AGG(v) FILTER(WHERE z > 0 AND NOT k IS NULL AND NOT v IS NULL))), CAST('{}' AS JSON)) FROM t",
         )
 
         # WITHIN GROUP must NOT emit invalid COALESCE(...) WITHIN GROUP or FILTER(...) WITHIN GROUP

@@ -449,11 +449,7 @@ class SQLiteGenerator(generator.Generator):
             return self.func("JSON_ARRAY_LENGTH", expression.this)
         return super().arraysize_sql(expression)
 
-    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
-        key, value = expression.this, expression.expression
-        if not key or not value or (isinstance(value, exp.Order) and not value.this):
-            return self.function_fallback_sql(expression)
-
+    def _objectagg_val_arg(self, value: exp.Expr) -> exp.Expr:
         val_expr = value.this if isinstance(value, exp.Order) else value
         val_arg: exp.Expr = value.copy()
         if (
@@ -468,15 +464,46 @@ class SQLiteGenerator(generator.Generator):
                 val_arg.set("this", wrapped)
             else:
                 val_arg = wrapped
+        return val_arg
 
-        if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
-            return self.func("JSON_GROUP_OBJECT", key, val_arg)
+    def _objectagg_sql(
+        self, expression: exp.ObjectAgg, filter_condition: exp.Expr | None = None
+    ) -> str | None:
+        key, value = expression.this, expression.expression
+        if not key or not value or (isinstance(value, exp.Order) and not value.this):
+            return None
+
+        val_arg = self._objectagg_val_arg(value)
         return self.sql(
             exp.Filter(
                 this=exp.JSONObjectAgg(expressions=[key.copy(), val_arg]),
-                expression=exp.Where(this=object_agg_not_null_filter(key, value)),
+                expression=exp.Where(
+                    this=object_agg_not_null_filter(key, value, extra=filter_condition)
+                ),
             )
         )
+
+    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+        key, value = expression.this, expression.expression
+        if not key or not value or (isinstance(value, exp.Order) and not value.this):
+            return self.function_fallback_sql(expression)
+
+        if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
+            return self.func("JSON_GROUP_OBJECT", key, self._objectagg_val_arg(value))
+        sql = self._objectagg_sql(expression)
+        return sql if sql is not None else self.function_fallback_sql(expression)
+
+    def filter_sql(self, expression: exp.Filter) -> str:
+        if (
+            isinstance(expression.this, exp.ObjectAgg)
+            and not isinstance(expression.parent, (exp.Filter, exp.WithinGroup))
+            and isinstance(where := expression.expression, exp.Where)
+            and where.this is not None
+        ):
+            sql = self._objectagg_sql(expression.this, filter_condition=where.this)
+            if sql is not None:
+                return sql
+        return super().filter_sql(expression)
 
     @unsupported_args("options")
     def jsonformat_sql(self, expression: exp.JSONFormat) -> str:
@@ -486,7 +513,16 @@ class SQLiteGenerator(generator.Generator):
             expression.this, include_variant=True
         ):
             return self.func("JSON", expression.this)
-        return self.func("JSON_QUOTE", expression.this)
+        if expression.args.get("to_json") is True:
+            return self.func("JSON_QUOTE", expression.this)
+        cond: exp.Expr = expression.this.copy()
+        if isinstance(cond, (exp.Connector, exp.Predicate, exp.Not)):
+            cond = exp.paren(cond, copy=False)
+        return self.sql(
+            exp.case()
+            .when(cond.is_(exp.null()), exp.null())
+            .else_(exp.func("JSON_QUOTE", expression.this.copy()))
+        )
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         if expression == SQLITE_NOW:

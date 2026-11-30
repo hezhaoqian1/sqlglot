@@ -2557,7 +2557,7 @@ def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> 
         else (exp.DType.JSON, exp.DType.JSONB)
     )
     while (
-        isinstance(expr, exp.Bracket)
+        isinstance(expr, (exp.Bracket, exp.Filter))
         or (isinstance(expr, exp.Dot) and not isinstance(expr.expression, exp.Func))
     ) and expr.this is not None:
         if expr.is_type(*types):
@@ -2570,14 +2570,19 @@ def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> 
     )
 
 
-def object_agg_not_null_filter(key: exp.Expr, value: exp.Expr) -> exp.Expr:
+def object_agg_not_null_filter(
+    key: exp.Expr, value: exp.Expr, extra: exp.Expr | None = None
+) -> exp.Expr:
     def _not_null(arg: exp.Expr) -> exp.Expr:
         expr = (arg.this if isinstance(arg, exp.Order) and arg.this is not None else arg).copy()
         if isinstance(expr, (exp.Connector, exp.Predicate, exp.Not)):
             expr = exp.paren(expr, copy=False)
         return expr.is_(exp.null()).not_()
 
-    return exp.and_(_not_null(key), _not_null(value))
+    conditions: list[exp.Expr] = [_not_null(key), _not_null(value)]
+    if extra is not None:
+        conditions.insert(0, extra.copy())
+    return exp.and_(*conditions)
 
 
 def isnull_to_is_null(args: BuilderArgs) -> exp.Expr:

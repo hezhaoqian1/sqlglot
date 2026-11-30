@@ -2997,17 +2997,14 @@ class DuckDBGenerator(generator.Generator):
             return self.func("JSON_ARRAY_LENGTH", expression.this)
         return super().arraysize_sql(expression)
 
-    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+    def _objectagg_sql(
+        self, expression: exp.ObjectAgg, filter_condition: exp.Expr | None = None
+    ) -> str | None:
         key, value = expression.this, expression.expression
-        if (
-            not key
-            or not value
-            or (isinstance(value, exp.Order) and not value.this)
-            or isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup))
-        ):
-            return self.function_fallback_sql(expression)
+        if not key or not value or (isinstance(value, exp.Order) and not value.this):
+            return None
 
-        not_null = object_agg_not_null_filter(key, value)
+        not_null = object_agg_not_null_filter(key, value, extra=filter_condition)
         key_arg: exp.Expr = key.copy()
         if isinstance(value, exp.Order) and value.expressions:
             key_arg = exp.Order(this=key_arg, expressions=[e.copy() for e in value.expressions])
@@ -3025,6 +3022,12 @@ class DuckDBGenerator(generator.Generator):
                 expressions=[exp.cast(exp.Literal.string("{}"), exp.DType.JSON)],
             )
         )
+
+    def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+        if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
+            return self.function_fallback_sql(expression)
+        sql = self._objectagg_sql(expression)
+        return sql if sql is not None else self.function_fallback_sql(expression)
 
     def unicode_sql(self, expression: exp.Unicode) -> str:
         if expression.args.get("empty_is_null"):
@@ -5210,6 +5213,15 @@ class DuckDBGenerator(generator.Generator):
     def filter_sql(self, expression: exp.Filter) -> str:
         if isinstance(expression.this, exp.Corr):
             return self._corr_sql(expression)
+        if (
+            isinstance(expression.this, exp.ObjectAgg)
+            and not isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup))
+            and isinstance(where := expression.expression, exp.Where)
+            and where.this is not None
+        ):
+            sql = self._objectagg_sql(expression.this, filter_condition=where.this)
+            if sql is not None:
+                return sql
 
         return super().filter_sql(expression)
 

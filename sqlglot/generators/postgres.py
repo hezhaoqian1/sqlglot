@@ -588,6 +588,33 @@ class PostgresGenerator(generator.Generator):
             args = [pair.this, pair.expression]
         return self.func("JSON_OBJECT_AGG", *args)
 
+    def _objectagg_sql(
+        self,
+        expression: exp.ObjectAgg,
+        filter_condition: exp.Expr | None = None,
+        wrap_coalesce: bool = True,
+    ) -> str | None:
+        key, value = expression.this, expression.expression
+        if (
+            not self.SUPPORTS_JSONB
+            or not key
+            or not value
+            or (isinstance(value, exp.Order) and not value.this)
+        ):
+            return None
+        agg: exp.Expr = exp.Filter(
+            this=exp.JSONObjectAgg(expressions=[key.copy(), value.copy()]),
+            expression=exp.Where(
+                this=object_agg_not_null_filter(key, value, extra=filter_condition)
+            ),
+        )
+        if wrap_coalesce:
+            agg = exp.Coalesce(
+                this=agg,
+                expressions=[exp.cast(exp.Literal.string("{}"), exp.DType.JSON)],
+            )
+        return self.sql(agg)
+
     def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
         key, value = expression.this, expression.expression
         if (
@@ -599,16 +626,24 @@ class PostgresGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
         if isinstance(expression.parent, (exp.Filter, exp.Window, exp.WithinGroup)):
             return self.func("JSON_OBJECT_AGG", key, value)
-        agg = exp.Filter(
-            this=exp.JSONObjectAgg(expressions=[key.copy(), value.copy()]),
-            expression=exp.Where(this=object_agg_not_null_filter(key, value)),
-        )
-        return self.sql(
-            exp.Coalesce(
-                this=agg,
-                expressions=[exp.cast(exp.Literal.string("{}"), exp.DType.JSON)],
+        sql = self._objectagg_sql(expression)
+        return sql if sql is not None else self.function_fallback_sql(expression)
+
+    def filter_sql(self, expression: exp.Filter) -> str:
+        if (
+            isinstance(expression.this, exp.ObjectAgg)
+            and not isinstance(expression.parent, (exp.Filter, exp.WithinGroup))
+            and isinstance(where := expression.expression, exp.Where)
+            and where.this is not None
+        ):
+            sql = self._objectagg_sql(
+                expression.this,
+                filter_condition=where.this,
+                wrap_coalesce=not isinstance(expression.parent, exp.Window),
             )
-        )
+            if sql is not None:
+                return sql
+        return super().filter_sql(expression)
 
     @unsupported_args("options")
     def jsonformat_sql(self, expression: exp.JSONFormat) -> str:
