@@ -7,6 +7,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect, DialectType
 from sqlglot.helper import is_date_unit, is_iso_date, is_iso_datetime
 from sqlglot.optimizer.annotate_types import TypeAnnotator
+from sqlglot.optimizer.helpers import is_positional_literal, is_positional_ordinal_slot
 
 
 def canonicalize(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
@@ -134,6 +135,7 @@ def remove_redundant_casts(expression: exp.Expr) -> exp.Expr:
         isinstance(expression, exp.Cast)
         and expression.this.type
         and expression.to == expression.this.type
+        and not (is_positional_ordinal_slot(expression) and is_positional_literal(expression.this))
     ):
         return exp.paren(expression.this, copy=False)
 
@@ -142,6 +144,7 @@ def remove_redundant_casts(expression: exp.Expr) -> exp.Expr:
         and expression.this.type
         and expression.this.type.this == exp.DType.DATE
         and not expression.this.type.expressions
+        and not (is_positional_ordinal_slot(expression) and is_positional_literal(expression.this))
     ):
         return exp.paren(expression.this, copy=False)
 

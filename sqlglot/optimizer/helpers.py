@@ -197,3 +197,59 @@ def comma_join_has_tighter_follower(join: exp.Join) -> bool:
             return True
 
     return False
+
+
+_POSITIONAL_LITERALS = (
+    *exp.CONSTANTS,
+    exp.HexString,
+    exp.BitString,
+    exp.RawString,
+    exp.ByteString,
+    exp.UnicodeString,
+    exp.National,
+)
+_GROUP_CONTAINERS = (exp.Paren, exp.Tuple, exp.Rollup, exp.Cube, exp.GroupingSets)
+
+
+def is_positional_literal(node: exp.Expr) -> bool:
+    """Return True if `node` is a literal (optionally wrapped in parens, unary sign,
+    or COLLATE) that SQL dialects may treat as a positional ordinal or reject as a bare
+    literal in ORDER BY, GROUP BY, or DISTINCT ON clauses."""
+    cur: exp.Expr | None = node
+    while isinstance(cur, (exp.Paren, exp.Neg, exp.Pos, exp.Collate)):
+        cur = cur.this
+    return isinstance(cur, _POSITIONAL_LITERALS)
+
+
+def is_positional_ordinal_slot(node: exp.Expr) -> bool:
+    """Return True if `node` sits directly in a clause slot where a bare literal can be
+    interpreted as a positional ordinal or rejected by SQL engines (ORDER BY, DISTINCT ON,
+    GROUP BY / ROLLUP / CUBE / GROUPING SETS)."""
+    cur = node
+    parent = cur.parent
+    while isinstance(parent, (exp.Paren, exp.Neg, exp.Pos)) or (
+        isinstance(parent, exp.Collate) and cur.arg_key == "this"
+    ):
+        cur = parent
+        parent = cur.parent
+
+    if isinstance(parent, exp.Ordered):
+        return cur.arg_key == "this"
+
+    if (isinstance(parent, exp.Distinct) and cur.arg_key == "on") or (
+        isinstance(parent, exp.Tuple)
+        and parent.arg_key == "on"
+        and isinstance(parent.parent, exp.Distinct)
+    ):
+        return True
+
+    while isinstance(parent, _GROUP_CONTAINERS):
+        cur = parent
+        parent = cur.parent
+
+    return isinstance(parent, exp.Group) and cur.arg_key in (
+        "expressions",
+        "grouping_sets",
+        "cube",
+        "rollup",
+    )

@@ -13,6 +13,7 @@ import sqlglot
 from sqlglot import Dialect, exp
 from sqlglot.helper import merge_ranges, to_int, while_changing
 from sqlglot.optimizer.annotate_types import TypeAnnotator
+from sqlglot.optimizer.helpers import is_positional_literal, is_positional_ordinal_slot
 from sqlglot.optimizer.scope import find_all_in_scope, walk_in_scope
 from sqlglot.parser import Parser
 from sqlglot.schema import ensure_schema
@@ -835,10 +836,18 @@ class Simplifier:
                             break
 
             if isinstance(node, exp.Condition):
+                original_node = (
+                    node.copy()
+                    if isinstance(node, SIMPLIFIABLE) and is_positional_ordinal_slot(node)
+                    else None
+                )
                 simplified = while_changing(
                     t.cast(exp.Expr, node),
                     lambda e: self._simplify(e, constant_propagation, coalesce_simplification),
                 )
+                if original_node is not None and is_positional_literal(simplified):
+                    simplified.replace(original_node)
+                    simplified = original_node
 
                 if node is expression:
                     expression = simplified
