@@ -40,6 +40,7 @@ class TSQL(Dialect):
         "M": "MONTH",
         "Y": "DAYOFYEAR",
         "WW": "WEEK",
+        "W": "DAYOFWEEK",
         "N": "MINUTE",
         "SS": "SECOND",
         "MCS": "MICROSECOND",
