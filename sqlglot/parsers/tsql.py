@@ -390,6 +390,21 @@ def _build_datetrunc(args: list) -> exp.TimestampTrunc:
     unit = seq_get(args, 0)
     this = seq_get(args, 1)
 
+    if isinstance(unit, (exp.Var, exp.Literal)) or (
+        isinstance(unit, exp.Column) and len(unit.parts) == 1
+    ):
+        unit_name = unit.name.upper()
+        if unit_name in ("WEEK", "WK", "WW"):
+            unit_comments = unit.pop_comments()
+            unit = exp.WeekStart(this=exp.var("SUNDAY"))
+            if unit_comments:
+                unit.add_comments(unit_comments)
+        elif unit_name in ("ISO_WEEK", "ISOWEEK", "ISOWK", "ISOWW"):
+            unit_comments = unit.pop_comments()
+            unit = exp.WeekStart(this=exp.var("MONDAY"))
+            if unit_comments:
+                unit.add_comments(unit_comments)
+
     if this and this.is_string:
         this = exp.cast(this, exp.DType.DATETIME2)
 

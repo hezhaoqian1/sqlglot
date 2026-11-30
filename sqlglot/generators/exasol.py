@@ -99,6 +99,7 @@ def _add_local_prefix_for_aliases(expression: exp.Expr, dialect: Dialect) -> exp
 def _trunc_sql(
     self: ExasolGenerator, kind: str, expression: exp.DateTrunc | exp.TimestampTrunc
 ) -> str:
+    self._warn_unsupported_arg(expression, "zone")
     unit = weekstart_unit_to_str(self, expression)
     node = expression.this.this if isinstance(expression.this, exp.Cast) else expression.this
     expr_sql = self.sql(node)

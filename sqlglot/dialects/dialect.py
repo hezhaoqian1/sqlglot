@@ -2185,6 +2185,8 @@ def timestamptrunc_sql(
         args = [weekstart_unit_to_str(self, expression), expression.this]
         if zone:
             args.append(expression.args.get("zone"))
+        else:
+            self._warn_unsupported_arg(expression, "zone")
         return self.func(func, *args)
 
     return _timestamptrunc_sql
@@ -2744,6 +2746,14 @@ def weekstart_unit_to_str(
         and bool(expression.args.get("century_from_zero")) != century_from_zero
     ):
         self.unsupported("Cannot preserve century boundaries starting at different years")
+
+    if (
+        isinstance(unit, (exp.Literal, exp.Var))
+        and unit.name.upper() == "ISOWEEK"
+        and type(self.dialect) is not Dialect
+        and self.dialect.WEEK_OFFSET == 0
+    ):
+        return exp.Literal.string("WEEK")
 
     return unit_to_str(expression, default)
 

@@ -183,9 +183,6 @@ class Spark2Generator(HiveGenerator):
                 ]
             ),
             exp.DateFromParts: rename_func("MAKE_DATE"),
-            exp.DateTrunc: lambda self, e: self.func(
-                "TRUNC", e.this, weekstart_unit_to_str(self, e)
-            ),
             exp.DayOfMonth: rename_func("DAYOFMONTH"),
             # (DAY_OF_WEEK(datetime) % 7) + 1 is equivalent to DAYOFWEEK_ISO(datetime)
             exp.DayOfWeekIso: lambda self, e: f"(({self.func('DAYOFWEEK', e.this)} % 7) + 1)",
@@ -330,3 +327,7 @@ class Spark2Generator(HiveGenerator):
             return bracket_to_element_at_sql(self, expression)
 
         return super().bracket_sql(expression)
+
+    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        self._warn_unsupported_arg(expression, "zone")
+        return self.func("TRUNC", expression.this, weekstart_unit_to_str(self, expression))

@@ -30,6 +30,7 @@ from collections import defaultdict
 
 
 def _date_trunc_sql(self: MySQLGenerator, expression: exp.DateTrunc) -> str:
+    self._warn_unsupported_arg(expression, "zone")
     expr = self.sql(expression, "this")
     unit_expr = expression.args.get("unit")
     unit = (
@@ -38,7 +39,7 @@ def _date_trunc_sql(self: MySQLGenerator, expression: exp.DateTrunc) -> str:
         else expression.text("unit").upper()
     )
 
-    if unit == "WEEK":
+    if unit in ("WEEK", "ISOWEEK"):
         concat = f"CONCAT(YEAR({expr}), ' ', WEEK({expr}, 1), ' 1')"
         date_format = "%Y %u %w"
     elif unit == "MONTH":
@@ -809,16 +810,22 @@ class MySQLGenerator(generator.Generator):
         return ""
 
     def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
+        self._warn_unsupported_arg(expression, "zone")
         unit = expression.args.get("unit")
         if isinstance(unit, exp.WeekStart):
             unit = exp.var(self.weekstart_name(unit))
+        elif isinstance(unit, (exp.Literal, exp.Var)) and unit.name.upper() == "ISOWEEK":
+            unit = exp.var("WEEK")
+        elif unit is not None:
+            unit = unit.copy()
 
         # Pick an old-enough date to avoid negative timestamp diffs
         start_ts = "'0000-01-01 00:00:00'"
 
         # Source: https://stackoverflow.com/a/32955740
-        timestamp_diff = build_date_delta(exp.TimestampDiff)([unit, start_ts, expression.this])
-        interval = exp.Interval(this=timestamp_diff, unit=unit)
+        this = expression.this.copy() if expression.this else None
+        timestamp_diff = build_date_delta(exp.TimestampDiff)([unit, start_ts, this])
+        interval = exp.Interval(this=timestamp_diff, unit=unit.copy() if unit else None)
         dateadd = build_date_delta_with_interval(exp.DateAdd)([start_ts, interval])
 
         return self.sql(dateadd)

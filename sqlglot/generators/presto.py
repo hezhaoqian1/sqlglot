@@ -22,11 +22,11 @@ from sqlglot.dialects.dialect import (
     right_to_substring_sql,
     strposition_sql,
     struct_extract_sql,
-    timestamptrunc_sql,
     timestrtotime_sql,
     ts_or_ds_add_cast,
     unit_to_str,
     week_unit_to_dow,
+    weekstart_unit_to_str,
     sequence_sql,
     explode_to_unnest_sql,
 )
@@ -424,7 +424,6 @@ class PrestoGenerator(generator.Generator):
         exp.Table: transforms.preprocess([transforms.unnest_generate_series]),
         exp.Timestamp: no_timestamp_sql,
         exp.TimestampAdd: _date_delta_sql("DATE_ADD"),
-        exp.TimestampTrunc: timestamptrunc_sql(),
         exp.TimeStrToDate: timestrtotime_sql,
         exp.TimeStrToTime: timestrtotime_sql,
         exp.TimeStrToUnix: lambda self, e: self.func(
@@ -887,3 +886,34 @@ class PrestoGenerator(generator.Generator):
 
         self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
         return self.function_fallback_sql(expression)
+
+    def _trunc_sql(self, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
+        self._warn_unsupported_arg(expression, "zone")
+        raw_unit = expression.args.get("unit")
+        if (
+            isinstance(raw_unit, exp.WeekStart)
+            and expression.this
+            and (dow := week_unit_to_dow(raw_unit)) is not None
+            and dow != 1
+        ):
+            shift_days = 1 if dow == 7 else 1 - dow
+            shifted = exp.DateAdd(
+                this=expression.this.copy(),
+                expression=exp.Literal.number(shift_days),
+                unit=exp.Literal.string("DAY"),
+            )
+            trunc = exp.TimestampTrunc(this=shifted, unit=exp.Literal.string("WEEK"))
+            unshifted = exp.DateAdd(
+                this=trunc,
+                expression=exp.Literal.number(-shift_days),
+                unit=exp.Literal.string("DAY"),
+            )
+            return self.sql(unshifted)
+
+        return self.func("DATE_TRUNC", weekstart_unit_to_str(self, expression), expression.this)
+
+    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        return self._trunc_sql(expression)
+
+    def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
+        return self._trunc_sql(expression)

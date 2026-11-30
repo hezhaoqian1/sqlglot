@@ -481,6 +481,9 @@ class Generator:
     # Whether LAST_DAY function supports a date part argument
     LAST_DAY_SUPPORTS_DATE_PART = True
 
+    # Whether DATE_TRUNC function supports a timezone argument
+    DATE_TRUNC_SUPPORTS_ZONE = True
+
     # Whether named columns are allowed in table aliases
     SUPPORTS_TABLE_ALIAS_COLUMNS = True
 
@@ -7002,8 +7005,22 @@ class Generator:
         unit = expression.args.get("unit")
         if unit and unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
             self.unsupported(f"Unexpected interval unit: {unit.name}")
+        if (
+            self.dialect.WEEK_OFFSET == 0
+            and isinstance(unit, (exp.Literal, exp.Var))
+            and unit.name.upper() == "ISOWEEK"
+        ):
+            from sqlglot.dialects.dialect import Dialect
 
-        return self.function_fallback_sql(expression)
+            if type(self.dialect) is not Dialect:
+                unit = exp.Literal.string("WEEK")
+
+        zone = expression.args.get("zone")
+        if zone and not self.DATE_TRUNC_SUPPORTS_ZONE:
+            self._warn_unsupported_arg(expression, "zone")
+            zone = None
+
+        return self.func("DATE_TRUNC", unit, expression.this, zone)
 
     def chr_sql(self, expression: exp.Chr, name: str = "CHR") -> str:
         args = expression.expressions

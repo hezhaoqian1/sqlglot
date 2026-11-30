@@ -4724,6 +4724,7 @@ class DuckDBGenerator(generator.Generator):
         return super().hexstring_sql(expression, binary_function_repr="UNHEX")
 
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        self._warn_unsupported_arg(expression, "zone")
         unit = expression.args.get("unit")
         date = expression.this
 
@@ -4792,9 +4793,10 @@ class DuckDBGenerator(generator.Generator):
             # Double AT TIME ZONE needed for BigQuery compatibility:
             # 1. First AT TIME ZONE: ensures truncation happens in the target timezone
             # 2. Second AT TIME ZONE: converts the DATE result back to TIMESTAMPTZ (preserving time component)
-            timestamp = exp.AtTimeZone(
-                this=timestamp.copy() if timestamp else None, zone=zone.copy()
-            )
+            at_tz_target: exp.Expr | None = timestamp.copy() if timestamp else None
+            if isinstance(at_tz_target, exp.Binary):
+                at_tz_target = exp.Paren(this=at_tz_target)
+            timestamp = exp.AtTimeZone(this=at_tz_target, zone=zone.copy())
             trunced = _trunc_expr(timestamp)
             if isinstance(trunced, exp.DateAdd):
                 # Parenthesize so the trailing AT TIME ZONE binds to the whole shifted expression

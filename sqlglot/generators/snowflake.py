@@ -383,6 +383,7 @@ class SnowflakeGenerator(generator.Generator):
     PARAMETER_TOKEN = "$"
     MATCHED_BY_SOURCE = False
     SUPPORTS_MULTI_ARG_CHR = False
+    DATE_TRUNC_SUPPORTS_ZONE = False
     MERGE_ALL_BY_NAME = True
     SINGLE_STRING_INTERVAL = True
     CAST_TO_INT_ROUNDS = True

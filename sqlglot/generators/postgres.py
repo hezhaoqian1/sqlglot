@@ -39,11 +39,11 @@ from sqlglot.dialects.dialect import (
     sha2_digest_sql,
     strposition_sql,
     struct_extract_sql,
-    timestamptrunc_sql,
     timestrtotime_sql,
     trim_sql,
     ts_or_ds_add_cast,
     week_unit_to_dow,
+    weekstart_unit_to_str,
 )
 from sqlglot.generator import unsupported_args
 from sqlglot.helper import ensure_list, to_int
@@ -505,7 +505,6 @@ class PostgresGenerator(generator.Generator):
         exp.Substring: _substring_sql,
         exp.TimeFromParts: rename_func("MAKE_TIME"),
         exp.TimestampFromParts: rename_func("MAKE_TIMESTAMP"),
-        exp.TimestampTrunc: timestamptrunc_sql(zone=True),
         exp.TimestampAdd: _date_add_sql("+"),
         exp.TimestampSub: _date_add_sql("-"),
         exp.TimeStrToTime: timestrtotime_sql,
@@ -995,3 +994,55 @@ class PostgresGenerator(generator.Generator):
             exp.UnixToTime(this=expression.this.copy()),
             self.format_time(expression) or self.dialect.TIME_FORMAT,
         )
+
+    def _trunc_sql(self, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
+        zone = expression.args.get("zone")
+        if zone and not self.DATE_TRUNC_SUPPORTS_ZONE:
+            self._warn_unsupported_arg(expression, "zone")
+            zone = None
+
+        raw_unit = expression.args.get("unit")
+        if (
+            isinstance(raw_unit, exp.WeekStart)
+            and expression.this
+            and (dow := week_unit_to_dow(raw_unit)) is not None
+            and dow != 1
+        ):
+            target: exp.Expr = expression.this.copy()
+            if zone:
+                if isinstance(target, exp.Binary):
+                    target = exp.Paren(this=target)
+                target = exp.AtTimeZone(this=target, zone=zone.copy())
+
+            if dow == 7:
+                shifted: exp.Expr = exp.DateAdd(
+                    this=target, expression=exp.Literal.number(1), unit=exp.var("DAY")
+                )
+                trunc = exp.TimestampTrunc(this=shifted, unit=exp.Literal.string("WEEK"))
+                unshifted: exp.Expr = exp.DateSub(
+                    this=trunc, expression=exp.Literal.number(1), unit=exp.var("DAY")
+                )
+            else:
+                delta = dow - 1
+                shifted = exp.DateSub(
+                    this=target, expression=exp.Literal.number(delta), unit=exp.var("DAY")
+                )
+                trunc = exp.TimestampTrunc(this=shifted, unit=exp.Literal.string("WEEK"))
+                unshifted = exp.DateAdd(
+                    this=trunc, expression=exp.Literal.number(delta), unit=exp.var("DAY")
+                )
+
+            if zone:
+                return self.sql(exp.AtTimeZone(this=exp.Paren(this=unshifted), zone=zone.copy()))
+            if isinstance(expression, exp.DateTrunc):
+                return self.sql(exp.cast(unshifted, exp.DType.DATE))
+            return self.sql(unshifted)
+
+        unit = weekstart_unit_to_str(self, expression)
+        return self.func("DATE_TRUNC", unit, expression.this, zone)
+
+    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        return self._trunc_sql(expression)
+
+    def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
+        return self._trunc_sql(expression)

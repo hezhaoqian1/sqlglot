@@ -906,13 +906,46 @@ class BigQueryGenerator(generator.Generator):
     def datesub_sql(self, expression: exp.DateSub) -> str:
         return self.dateadd_sql(expression)
 
+    def _trunc_unit_sql(
+        self, expression: exp.DateTrunc | exp.TimestampTrunc | exp.DatetimeTrunc
+    ) -> str:
+        unit = expression.args.get("unit")
+        if isinstance(unit, (exp.Literal, exp.Var)) and unit.name.upper() == "WEEK":
+            # Bare WEEK comes from Monday-default dialects; BigQuery bare WEEK is Sunday
+            return "WEEK(MONDAY)"
+        return unit.name if unit and unit.is_string else self.sql(unit)
+
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "century_from_zero")
         unit = expression.args.get("unit")
         if unit and unit.is_string and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
             self.unsupported(f"Unexpected interval unit: {unit.name}")
-        unit_sql = unit.name if unit and unit.is_string else self.sql(unit)
-        return self.func("DATE_TRUNC", expression.this, unit_sql, expression.args.get("zone"))
+        return self.func(
+            "DATE_TRUNC",
+            expression.this,
+            self._trunc_unit_sql(expression),
+            expression.args.get("zone"),
+        )
+
+    def datetimetrunc_sql(self, expression: exp.DatetimeTrunc) -> str:
+        return self.func(
+            "DATETIME_TRUNC",
+            expression.this,
+            self._trunc_unit_sql(expression),
+            expression.args.get("zone"),
+        )
+
+    def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
+        self._warn_unsupported_arg(expression, "century_from_zero")
+        zone = expression.args.get("zone")
+        this = expression.this
+        func = "TIMESTAMP_TRUNC"
+        if not zone and this:
+            if this.is_type(exp.DType.DATE):
+                func = "DATE_TRUNC"
+            elif this.is_type(exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME):
+                func = "DATETIME_TRUNC"
+        return self.func(func, this, self._trunc_unit_sql(expression), zone)
 
     def mod_sql(self, expression: exp.Mod) -> str:
         self.nullif_zero_divisor(expression)

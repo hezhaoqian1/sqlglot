@@ -28,6 +28,7 @@ class RedshiftGenerator(PostgresGenerator):
     TZ_TO_WITH_TIME_ZONE = True
     NVL2_SUPPORTED = True
     LAST_DAY_SUPPORTS_DATE_PART = False
+    DATE_TRUNC_SUPPORTS_ZONE = False
     CAN_IMPLEMENT_ARRAY_ANY = False
     MULTI_ARG_DISTINCT = True
     COPY_PARAMS_ARE_WRAPPED = False

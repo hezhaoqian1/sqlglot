@@ -272,7 +272,6 @@ class TSQLGenerator(generator.Generator):
         exp.Trim: trim_sql,
         exp.TsOrDsAdd: date_delta_sql("DATEADD", cast=True),
         exp.TsOrDsDiff: date_delta_sql("DATEDIFF"),
-        exp.TimestampTrunc: lambda self, e: self.func("DATETRUNC", e.unit, e.this),
         exp.Trunc: lambda self, e: self.func(
             "ROUND",
             e.this,
@@ -295,21 +294,31 @@ class TSQLGenerator(generator.Generator):
 
     # Inline unsupported check: mypyc cannot compile @unsupported_args on an
     # override of an undecorated base-class method.
-    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+    def datetrunc_sql(self, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
         self._warn_unsupported_arg(expression, "zone")
         self._warn_unsupported_arg(expression, "century_from_zero")
-        unit_expr = expression.unit
+        unit_expr = expression.args.get("unit")
         if isinstance(unit_expr, exp.WeekStart):
-            unit: exp.Expr | None = exp.var(
+            unit_var = exp.var(
                 "ISO_WEEK" if unit_expr.name.upper() == "MONDAY" else self.weekstart_name(unit_expr)
             )
+            if unit_expr.comments:
+                unit_var.add_comments(list(unit_expr.comments))
+            unit: exp.Expr | None = unit_var
         else:
-            if unit_expr.is_string and unit_expr.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
+            if (
+                unit_expr
+                and unit_expr.is_string
+                and unit_expr.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR")
+            ):
                 self.unsupported(f"Unexpected interval unit: {unit_expr.name}")
             unit = unit_to_var(expression)
-            if isinstance(unit, exp.Var) and unit.name.upper() == "ISOWEEK":
+            if isinstance(unit, exp.Var) and unit.name.upper() in ("WEEK", "ISOWEEK"):
                 unit = exp.var("ISO_WEEK")
         return self.func("DATETRUNC", unit, expression.this)
+
+    def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
+        return self.datetrunc_sql(expression)
 
     def select_sql(self, expression: exp.Select) -> str:
         self._prepare_limit_offset(expression)
