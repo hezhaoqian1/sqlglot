@@ -405,6 +405,9 @@ class RedshiftGenerator(PostgresGenerator):
         self.unsupported("Unsupported EXPLODE() function")
         return ""
 
+    def _json_scalar_text(self, expression: exp.Expr | None) -> exp.Expr | None:
+        return None
+
     def _unix_to_time_sql(self, expression: exp.UnixToTime) -> str:
         scale = expression.args.get("scale")
         this = self.sql(expression.this)

@@ -26,6 +26,7 @@ from sqlglot.dialects.dialect import (
     groupconcat_sql,
     guard_safe_zero_based_bracket,
     inline_array_unless_query,
+    is_json_expr,
     map_date_part,
     months_between_sql,
     no_datetime_sql,
@@ -5098,6 +5099,16 @@ class DuckDBGenerator(generator.Generator):
             expression = json_value
 
         return _arrow_json_extract_sql(self, expression)
+
+    def string_sql(self, expression: exp.String) -> str:
+        if not expression.args.get("zone") and is_json_expr(expression.this):
+            extract = exp.JSONExtractScalar(
+                this=expression.this.copy(),
+                expression=exp.JSONPath(expressions=[exp.JSONPathRoot()]),
+            )
+            extract.parent = expression.parent
+            return self.sql(extract)
+        return super().string_sql(expression)
 
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
         this = expression.this

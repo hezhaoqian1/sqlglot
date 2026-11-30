@@ -21,6 +21,7 @@ from sqlglot.dialects.dialect import (
     getbit_sql,
     groupconcat_sql,
     inline_array_sql,
+    is_json_expr,
     json_extract_segments,
     json_path_key_only_name,
     max_or_greatest,
@@ -598,6 +599,61 @@ class PostgresGenerator(generator.Generator):
 
     def join_sql(self, expression: exp.Join, join_op: str | None = None) -> str:
         return super().join_sql(add_unnest_join_on_true(expression), join_op=join_op)
+
+    def _json_scalar_text(self, expression: exp.Expr | None) -> exp.Expr | None:
+        if not expression:
+            return None
+        cur: exp.Expr | None = expression.unnest()
+        is_jsonb = False
+        while cur is not None:
+            if isinstance(cur, exp.JSONBExtract) or cur.is_type(exp.DType.JSONB):
+                is_jsonb = True
+                break
+            if isinstance(cur, exp.JSONExtract):
+                cur = cur.this.unnest() if cur.this else None
+            else:
+                break
+        if is_jsonb:
+            this = expression.copy()
+            if not isinstance(this, exp.Paren) and isinstance(this, (exp.Binary, exp.Unary)):
+                this = exp.paren(this, copy=False)
+            return exp.JSONBExtractScalar(this=this, expression=exp.Literal.string("{}"))
+        return exp.JSONExtractScalar(
+            this=expression.copy(),
+            expression=exp.JSONPath(expressions=[exp.JSONPathRoot()]),
+        )
+
+    def string_sql(self, expression: exp.String) -> str:
+        if not expression.args.get("zone") and is_json_expr(expression.this):
+            extracted = self._json_scalar_text(expression.this)
+            if extracted is not None:
+                if (
+                    isinstance(extracted, exp.JSONBExtractScalar)
+                    and isinstance(expression.parent, (exp.Binary, exp.Bracket, exp.In, exp.Unary))
+                    and not isinstance(expression.parent, exp.Paren)
+                ):
+                    extracted = exp.paren(extracted, copy=False)
+                return self.sql(extracted)
+        return super().string_sql(expression)
+
+    def int64_sql(self, expression: exp.Int64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        this = self._json_scalar_text(expression.this) or expression.this
+        return self.sql(exp.cast(this, exp.DType.BIGINT))
+
+    @unsupported_args("expression")
+    def float64_sql(self, expression: exp.Float64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        this = self._json_scalar_text(expression.this) or expression.this
+        return self.sql(exp.cast(this, exp.DType.DOUBLE))
+
+    def jsonbool_sql(self, expression: exp.JSONBool) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        this = self._json_scalar_text(expression.this) or expression.this
+        return self.sql(exp.cast(this, exp.DType.BOOLEAN))
 
     def unnest_sql(self, expression: exp.Unnest) -> str:
         if len(expression.expressions) == 1:

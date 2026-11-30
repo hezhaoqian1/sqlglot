@@ -1080,6 +1080,9 @@ class BigQueryGenerator(generator.Generator):
             return f"JSON {self.sql(expression, 'this')}"
         return super().parsejson_sql(expression)
 
+    def float64_sql(self, expression: exp.Float64) -> str:
+        return self.function_fallback_sql(expression)
+
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         this = expression.this
 

@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     count_if_to_sum,
     generate_series_sql,
     groupconcat_sql,
+    is_json_expr,
     no_ilike_sql,
     no_pivot_sql,
     no_tablesample_sql,
@@ -333,6 +334,47 @@ class SQLiteGenerator(generator.Generator):
             # ->> strips it, observable when the result feeds another JSON function
             return self.func("JSON_EXTRACT", expression.this, expression.expression)
         return arrow_json_extract_sql(self, expression)
+
+    def _json_scalar_extract(self, expression: exp.Expr) -> exp.JSONExtractScalar:
+        this = expression.copy()
+        if not isinstance(this, exp.Paren):
+            unwrapped: exp.Expr | None = this
+            while isinstance(unwrapped, exp.ParseJSON):
+                unwrapped = unwrapped.this
+            if isinstance(unwrapped, (exp.Binary, exp.Unary)) and not isinstance(
+                unwrapped, exp.Paren
+            ):
+                this = exp.paren(this, copy=False)
+        return exp.JSONExtractScalar(
+            this=this,
+            expression=exp.JSONPath(expressions=[exp.JSONPathRoot()]),
+        )
+
+    def string_sql(self, expression: exp.String) -> str:
+        if not expression.args.get("zone") and is_json_expr(expression.this):
+            extract: exp.Expr = self._json_scalar_extract(expression.this)
+            if isinstance(
+                expression.parent, (exp.Binary, exp.Bracket, exp.In, exp.Unary)
+            ) and not isinstance(expression.parent, exp.Paren):
+                extract = exp.paren(extract, copy=False)
+            return self.sql(extract)
+        return super().string_sql(expression)
+
+    def int64_sql(self, expression: exp.Int64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(self._json_scalar_extract(expression.this), exp.DType.BIGINT))
+
+    @unsupported_args("expression")
+    def float64_sql(self, expression: exp.Float64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(self._json_scalar_extract(expression.this), exp.DType.DOUBLE))
+
+    def jsonbool_sql(self, expression: exp.JSONBool) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(self._json_scalar_extract(expression.this), exp.DType.BOOLEAN))
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         if expression == SQLITE_NOW:

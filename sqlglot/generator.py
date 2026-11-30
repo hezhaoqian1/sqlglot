@@ -201,7 +201,6 @@ class Generator:
         exp.InputModelProperty: lambda self, e: f"INPUT{self.sql(e, 'this')}",
         exp.Intersect: lambda self, e: self.set_operations(e),
         exp.IntervalSpan: lambda self, e: f"{self.sql(e, 'this')} TO {self.sql(e, 'expression')}",
-        exp.Int64: lambda self, e: self.sql(exp.cast(e.this, exp.DType.BIGINT)),
         exp.JSONBContainsAnyTopKeys: lambda self, e: self.binary(e, "?|"),
         exp.JSONBContainsAllTopKeys: lambda self, e: self.binary(e, "?&"),
         exp.JSONBContainsTopKey: lambda self, e: self.binary(e, "?"),
@@ -6472,6 +6471,8 @@ class Generator:
 
     def string_sql(self, expression: exp.String) -> str:
         this = expression.this
+        if not this:
+            return self.function_fallback_sql(expression)
         zone = expression.args.get("zone")
 
         if zone:
@@ -6483,6 +6484,22 @@ class Generator:
             )
 
         return self.sql(exp.cast(this, exp.DType.VARCHAR))
+
+    def int64_sql(self, expression: exp.Int64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(expression.this, exp.DType.BIGINT))
+
+    @unsupported_args("expression")
+    def float64_sql(self, expression: exp.Float64) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(expression.this, exp.DType.DOUBLE))
+
+    def jsonbool_sql(self, expression: exp.JSONBool) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.cast(expression.this, exp.DType.BOOLEAN))
 
     def median_sql(self, expression: exp.Median) -> str:
         if not self.SUPPORTS_MEDIAN:

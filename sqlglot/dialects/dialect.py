@@ -2503,6 +2503,17 @@ def is_parse_json(expression: exp.Expr) -> bool:
     )
 
 
+def is_json_expr(expression: exp.Expr | None) -> bool:
+    if not expression:
+        return False
+    expr = expression.unnest()
+    return (
+        isinstance(expr, (exp.ParseJSON, exp.JSONExtract, exp.JSONBExtract))
+        or (isinstance(expr, exp.JSONFormat) and bool(expr.args.get("to_json")))
+        or expr.is_type(exp.DType.JSON, exp.DType.JSONB)
+    )
+
+
 def isnull_to_is_null(args: BuilderArgs) -> exp.Expr:
     this = seq_get(args, 0)
     if isinstance(this, (exp.Predicate, exp.Connector, exp.Not)):
