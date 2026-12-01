@@ -55,13 +55,18 @@ _ROUND_SCALE_INTEGER_TYPES = exp.DataType.INTEGER_TYPES - {exp.DType.BIGNUM}
 
 _CONNECT_BY_ARGS_TO_SKIP = frozenset({"connect", "where", "from_", "with_", "expressions"})
 
-# Regex to detect time zones in timestamps of the form [+|-]TT[:tt]
-# The pattern matches timezone offsets that appear after the time portion
-TIMEZONE_PATTERN = re.compile(r":\d{2}.*?[+\-]\d{2}(?::\d{2})?")
+# Regex to detect time zones in timestamps of the form [+|-]TT[:tt], Z, or UTC
+# The pattern matches timezone offsets/suffixes that appear after the time portion
+TIMEZONE_PATTERN = re.compile(r":\d{2}.*?(?:[+\-]\d{2}(?::?\d{2})?|[Zz]|\s+[Uu][Tt][Cc])\s*$")
 
 # Naive ISO date/datetime literal without any timezone suffix
 _NAIVE_DATETIME_LITERAL_RE = re.compile(
     r"^\s*\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{1,2}(?::\d{1,2}(?:\.\d+)?)?)?\s*$"
+)
+
+_TIME_ONLY_LITERAL_RE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*$")
+_TIME_TZ_LITERAL_RE = re.compile(
+    r"^\s*\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*(?:[+\-]\d{2}(?::?\d{2})?|[Zz])\s*$"
 )
 
 # Characters that must be escaped when building regex expressions in INITCAP
@@ -985,12 +990,22 @@ def _arrow_json_extract_sql(self: DuckDBGenerator, expression: JSON_EXTRACT_TYPE
 def _implicit_datetime_cast(
     arg: exp.Expr | None, type: exp.DType = exp.DType.DATE
 ) -> exp.Expr | None:
-    if isinstance(arg, exp.Literal) and arg.is_string:
-        ts = arg.name
+    cur = arg.unnest() if arg is not None else None
+    if isinstance(cur, exp.Literal) and cur.is_string:
+        ts = cur.name
         if type == exp.DType.DATE and ":" in ts:
-            type = exp.DType.TIMESTAMPTZ if TIMEZONE_PATTERN.search(ts) else exp.DType.TIMESTAMP
+            if _TIME_ONLY_LITERAL_RE.match(ts):
+                type = exp.DType.TIME
+            elif _TIME_TZ_LITERAL_RE.match(ts):
+                type = exp.DType.TIMETZ
+            elif TIMEZONE_PATTERN.search(ts):
+                type = exp.DType.TIMESTAMPTZ
+            else:
+                type = exp.DType.TIMESTAMP
+        elif type == exp.DType.TIMESTAMP and TIMEZONE_PATTERN.search(ts):
+            type = exp.DType.TIMESTAMPTZ
 
-        arg = exp.cast(arg, type)
+        arg = exp.cast(cur, type, copy=True)
 
     return arg
 
@@ -1765,19 +1780,6 @@ class DuckDBGenerator(generator.Generator):
         ),
         exp.CurrentVersion: rename_func("version"),
         exp.Localtime: unsupported_args("this")(lambda *_: "LOCALTIME"),
-        exp.DayOfMonth: rename_func("DAYOFMONTH"),
-        exp.DayOfWeekIso: rename_func("ISODOW"),
-        exp.DayOfYear: rename_func("DAYOFYEAR"),
-        exp.Dayname: lambda self, e: (
-            self.func("STRFTIME", e.this, exp.Literal.string("%a"))
-            if e.args.get("abbreviated")
-            else self.func("DAYNAME", e.this)
-        ),
-        exp.Monthname: lambda self, e: (
-            self.func("STRFTIME", e.this, exp.Literal.string("%b"))
-            if e.args.get("abbreviated")
-            else self.func("MONTHNAME", e.this)
-        ),
         exp.DateAdd: _date_delta_to_binary_interval_op(),
         exp.DateFromParts: _date_from_parts_sql,
         exp.DateSub: _date_delta_to_binary_interval_op(),
@@ -1892,19 +1894,6 @@ class DuckDBGenerator(generator.Generator):
         exp.UnixToTime: _unix_to_time_sql,
         exp.UnixToTimeStr: lambda self, e: f"CAST(TO_TIMESTAMP({self.sql(e, 'this')}) AS TEXT)",
         exp.VariancePop: rename_func("VAR_POP"),
-        exp.WeekOfYear: rename_func("WEEKOFYEAR"),
-        exp.YearOfWeek: lambda self, e: self.sql(
-            exp.Extract(
-                this=exp.Var(this="ISOYEAR"),
-                expression=e.this,
-            )
-        ),
-        exp.YearOfWeekIso: lambda self, e: self.sql(
-            exp.Extract(
-                this=exp.Var(this="ISOYEAR"),
-                expression=e.this,
-            )
-        ),
         exp.Xor: _xor_sql,
         exp.JSONObjectAgg: rename_func("JSON_GROUP_OBJECT"),
         exp.JSONArray: _json_constructor_sql,
@@ -3227,6 +3216,79 @@ class DuckDBGenerator(generator.Generator):
 
         return rename_func("MAKE_TIME")(self, expression)
 
+    def year_sql(self, expression: exp.Year) -> str:
+        return self.func("YEAR", _implicit_datetime_cast(expression.this))
+
+    def day_sql(self, expression: exp.Day) -> str:
+        return self.func("DAY", _implicit_datetime_cast(expression.this))
+
+    def hour_sql(self, expression: exp.Hour) -> str:
+        return self.func("HOUR", _implicit_datetime_cast(expression.this))
+
+    def minute_sql(self, expression: exp.Minute) -> str:
+        return self.func("MINUTE", _implicit_datetime_cast(expression.this))
+
+    def second_sql(self, expression: exp.Second) -> str:
+        return self.func("SECOND", _implicit_datetime_cast(expression.this))
+
+    def quarter_sql(self, expression: exp.Quarter) -> str:
+        return self.func("QUARTER", _implicit_datetime_cast(expression.this))
+
+    def dayofmonth_sql(self, expression: exp.DayOfMonth) -> str:
+        return self.func("DAYOFMONTH", _implicit_datetime_cast(expression.this))
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        return self.func("ISODOW", _implicit_datetime_cast(expression.this))
+
+    def dayofyear_sql(self, expression: exp.DayOfYear) -> str:
+        return self.func("DAYOFYEAR", _implicit_datetime_cast(expression.this))
+
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        return self.func("WEEKOFYEAR", _implicit_datetime_cast(expression.this))
+
+    def week_sql(self, expression: exp.Week) -> str:
+        return self.func(
+            "WEEK",
+            _implicit_datetime_cast(expression.this),
+            expression.args.get("mode"),
+        )
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func(
+            self.DAYOFWEEK_NAME or self.function_name(expression),
+            _implicit_datetime_cast(expression.this),
+        )
+
+    def dayname_sql(self, expression: exp.Dayname) -> str:
+        arg = _implicit_datetime_cast(expression.this)
+        if expression.args.get("abbreviated"):
+            return self.func("STRFTIME", arg, exp.Literal.string("%a"))
+        return self.func("DAYNAME", arg)
+
+    def monthname_sql(self, expression: exp.Monthname) -> str:
+        arg = _implicit_datetime_cast(expression.this)
+        if expression.args.get("abbreviated"):
+            return self.func("STRFTIME", arg, exp.Literal.string("%b"))
+        return self.func("MONTHNAME", arg)
+
+    def yearofweek_sql(self, expression: exp.YearOfWeek) -> str:
+        arg = _implicit_datetime_cast(expression.this)
+        return self.sql(
+            exp.Extract(
+                this=exp.Var(this="ISOYEAR"),
+                expression=arg.copy() if arg is not None else None,
+            )
+        )
+
+    def yearofweekiso_sql(self, expression: exp.YearOfWeekIso) -> str:
+        arg = _implicit_datetime_cast(expression.this)
+        return self.sql(
+            exp.Extract(
+                this=exp.Var(this="ISOYEAR"),
+                expression=arg.copy() if arg is not None else None,
+            )
+        )
+
     def extract_sql(self, expression: exp.Extract) -> str:
         """
         Transpile EXTRACT/DATE_PART for DuckDB, handling specifiers not natively supported.
@@ -3236,6 +3298,8 @@ class DuckDBGenerator(generator.Generator):
         """
         this = expression.this
         datetime_expr = expression.expression
+        if not this or not datetime_expr:
+            return super().extract_sql(expression)
 
         # TIMESTAMPTZ extractions may produce different results between Snowflake and DuckDB
         # because Snowflake applies server timezone while DuckDB uses local timezone
@@ -3245,14 +3309,20 @@ class DuckDBGenerator(generator.Generator):
             )
 
         part_name = this.name.upper()
+        casted_expr = _implicit_datetime_cast(datetime_expr) or datetime_expr
 
         if part_name in self.EXTRACT_STRFTIME_MAPPINGS:
             fmt, cast_type = self.EXTRACT_STRFTIME_MAPPINGS[part_name]
 
             # Problem: strftime doesn't accept TIME and there's no NANOSECOND function
             # So, for NANOSECOND with TIME, fallback to MICROSECOND * 1000
-            is_nano_time = part_name == "NANOSECOND" and datetime_expr.is_type(
-                exp.DType.TIME, exp.DType.TIMETZ
+            is_casted_time = (
+                casted_expr is not datetime_expr
+                and isinstance(casted_expr, exp.Cast)
+                and casted_expr.to.is_type(exp.DType.TIME, exp.DType.TIMETZ)
+            )
+            is_nano_time = part_name == "NANOSECOND" and (
+                datetime_expr.is_type(exp.DType.TIME, exp.DType.TIMETZ) or is_casted_time
             )
 
             if is_nano_time:
@@ -3260,17 +3330,25 @@ class DuckDBGenerator(generator.Generator):
                 return self.sql(
                     exp.cast(
                         exp.Mul(
-                            this=exp.Extract(this=exp.var("MICROSECOND"), expression=datetime_expr),
+                            this=exp.Extract(
+                                this=exp.var("MICROSECOND"), expression=casted_expr.copy()
+                            ),
                             expression=exp.Literal.number(1000),
                         ),
                         exp.DataType.from_str(cast_type, dialect="duckdb"),
                     )
                 )
 
-            # For NANOSECOND, cast to TIMESTAMP_NS to preserve nanosecond precision
-            strftime_input = datetime_expr
+            # For NANOSECOND, cast directly to TIMESTAMP_NS to avoid truncating sub-microsecond digits
             if part_name == "NANOSECOND":
-                strftime_input = exp.cast(datetime_expr, exp.DType.TIMESTAMP_NS)
+                nano_source = (
+                    datetime_expr.unnest().copy()
+                    if casted_expr is not datetime_expr
+                    else casted_expr.copy()
+                )
+                strftime_input: exp.Expr = exp.cast(nano_source, exp.DType.TIMESTAMP_NS)
+            else:
+                strftime_input = casted_expr.copy()
 
             return self.sql(
                 exp.cast(
@@ -3284,11 +3362,14 @@ class DuckDBGenerator(generator.Generator):
 
         if part_name in self.EXTRACT_EPOCH_MAPPINGS:
             func_name = self.EXTRACT_EPOCH_MAPPINGS[part_name]
-            result: exp.Expr = exp.Anonymous(this=func_name, expressions=[datetime_expr])
+            result: exp.Expr = exp.Anonymous(this=func_name, expressions=[casted_expr.copy()])
             # EPOCH returns float, cast to BIGINT for integer result
             if part_name == "EPOCH_SECOND":
                 result = exp.cast(result, exp.DataType.from_str("BIGINT", dialect="duckdb"))
             return self.sql(result)
+
+        if casted_expr is not datetime_expr:
+            return super().extract_sql(exp.Extract(this=this.copy(), expression=casted_expr.copy()))
 
         return super().extract_sql(expression)
 
@@ -4825,7 +4906,8 @@ class DuckDBGenerator(generator.Generator):
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "zone")
         unit = expression.args.get("unit")
-        date = expression.this
+        orig_date = expression.this
+        date = _implicit_datetime_cast(orig_date)
 
         week_start = _week_trunc_start_dow(unit)
         unit = (
@@ -4842,12 +4924,12 @@ class DuckDBGenerator(generator.Generator):
             result = self.func("DATE_TRUNC", unit, date)
 
         if (
-            date
-            and date.type
+            orig_date
+            and orig_date.type
             and expression.args.get("input_type_preserved")
-            and date.is_type(*exp.DataType.TEMPORAL_TYPES)
+            and orig_date.is_type(*exp.DataType.TEMPORAL_TYPES)
         ):
-            return self.sql(exp.Cast(this=result, to=date.type.copy()))
+            return self.sql(exp.Cast(this=result, to=orig_date.type.copy()))
 
         return result
 
@@ -4865,7 +4947,8 @@ class DuckDBGenerator(generator.Generator):
 
     def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
         zone = expression.args.get("zone")
-        timestamp = expression.this
+        orig_ts = expression.this
+        timestamp = _implicit_datetime_cast(orig_ts, type=exp.DType.TIMESTAMP)
         week_start = _week_trunc_start_dow(expression.args.get("unit"))
 
         # The week start emulation below is exact, so avoid weekstart_unit_to_str's degrade warning
@@ -4903,18 +4986,18 @@ class DuckDBGenerator(generator.Generator):
             return self.sql(exp.AtTimeZone(this=trunced, zone=zone.copy()))
 
         result = self.sql(_trunc_expr(timestamp))
-        if timestamp and timestamp.type and expression.args.get("input_type_preserved"):
-            if timestamp.is_type(exp.DType.TIME, exp.DType.TIMETZ):
+        if orig_ts and orig_ts.type and expression.args.get("input_type_preserved"):
+            if orig_ts.is_type(exp.DType.TIME, exp.DType.TIMETZ):
                 dummy_date = exp.Cast(
                     this=exp.Literal.string("1970-01-01"),
                     to=exp.DataType(this=exp.DType.DATE),
                 )
-                date_time = exp.Add(this=dummy_date, expression=timestamp.copy())
+                date_time = exp.Add(this=dummy_date, expression=orig_ts.copy())
                 result = self.func("DATE_TRUNC", unit, date_time)
-                return self.sql(exp.Cast(this=result, to=timestamp.type.copy()))
+                return self.sql(exp.Cast(this=result, to=orig_ts.type.copy()))
 
-            if timestamp.is_type(*exp.DataType.TEMPORAL_TYPES):
-                return self.sql(exp.Cast(this=result, to=timestamp.type.copy()))
+            if orig_ts.is_type(*exp.DataType.TEMPORAL_TYPES):
+                return self.sql(exp.Cast(this=result, to=orig_ts.type.copy()))
 
         return result
 
