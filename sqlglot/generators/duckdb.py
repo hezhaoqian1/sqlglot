@@ -4794,8 +4794,8 @@ class DuckDBGenerator(generator.Generator):
         # To match for example Snowflake's ADD_MONTHS behavior (which preserves the input type)
         # We need to cast the result back to the original type when the input is DATE or TIMESTAMPTZ
         # Example: ADD_MONTHS('2023-01-31'::date, 1) should return DATE, not TIMESTAMP
-        if this.is_type(exp.DType.DATE, exp.DType.TIMESTAMPTZ):
-            return self.sql(exp.Cast(this=result_expr, to=this.type))
+        if this.type and this.is_type(exp.DType.DATE, exp.DType.TIMESTAMPTZ):
+            return self.sql(exp.Cast(this=result_expr, to=this.type.copy()))
         return self.sql(result_expr)
 
     def format_sql(self, expression: exp.Format) -> str:

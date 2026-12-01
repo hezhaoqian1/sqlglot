@@ -12,11 +12,22 @@ from sqlglot.trie import TrieResult, in_trie, new_trie
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import SchemaArgs
-    from sqlglot.dialects.dialect import DialectType
+    from sqlglot.dialects.dialect import DialectType, NormalizationStrategy
     from collections.abc import Sequence
     from typing_extensions import Unpack
 
     ColumnMapping = t.Union[dict[str, t.Any], str, list[str]]
+
+
+def _copy_mapping(mapping: dict[str, object]) -> dict[str, object]:
+    return {
+        k: _copy_mapping(v)
+        if isinstance(v, dict)
+        else v.copy()
+        if isinstance(v, (exp.Expr, set, list))
+        else v
+        for k, v in mapping.items()
+    }
 
 
 class Schema(abc.ABC):
@@ -317,22 +328,32 @@ class MappingSchema(AbstractMappingSchema, Schema):
         normalize: bool = True,
         udf_mapping: dict[str, object] | None = None,
     ) -> None:
-        self.visible: dict[str, object] = {} if visible is None else visible
+        self.visible: dict[str, object] = {} if visible is None else _copy_mapping(visible)
         self.normalize: bool = normalize
         self._dialect: Dialect = Dialect.get_or_raise(dialect)
-        self._type_mapping_cache: dict[str, exp.DataType] = {}
-        self._normalized_table_cache: dict[
-            tuple[tuple[tuple[str, bool | None], ...], DialectType, bool], tuple[str, ...]
+        self._type_mapping_cache: dict[
+            tuple[str, type[Dialect], NormalizationStrategy], exp.DataType
         ] = {}
-        self._normalized_name_cache: dict[tuple[str, DialectType, bool, bool], str] = {}
+        self._normalized_table_cache: dict[
+            tuple[
+                tuple[tuple[str, bool | None], ...],
+                type[Dialect],
+                NormalizationStrategy,
+                bool,
+            ],
+            tuple[str, ...],
+        ] = {}
+        self._normalized_name_cache: dict[
+            tuple[str, bool | None, type[Dialect], NormalizationStrategy, bool, bool], str
+        ] = {}
         self._find_cache: dict[tuple[tuple[str, ...], bool], dict[str, object] | None] = {}
         self._depth: int = 0
         schema = {} if schema is None else schema
         udf_mapping = {} if udf_mapping is None else udf_mapping
 
         super().__init__(
-            self._normalize(schema) if self.normalize else schema,
-            self._normalize_udfs(udf_mapping) if self.normalize else udf_mapping,
+            self._normalize(schema) if self.normalize else _copy_mapping(schema),
+            self._normalize_udfs(udf_mapping) if self.normalize else _copy_mapping(udf_mapping),
         )
 
     @property
@@ -360,7 +381,11 @@ class MappingSchema(AbstractMappingSchema, Schema):
             schema = super()._find(parts, raise_on_missing=raise_on_missing)
             if ensure_data_types and isinstance(schema, dict):
                 schema = {
-                    col: self._to_data_type(dtype) if isinstance(dtype, str) else dtype
+                    col: self._to_data_type(dtype)
+                    if isinstance(dtype, str)
+                    else dtype.copy()
+                    if isinstance(dtype, exp.DataType)
+                    else dtype
                     for col, dtype in schema.items()
                 }
             self._find_cache[cache_key] = schema
@@ -371,13 +396,15 @@ class MappingSchema(AbstractMappingSchema, Schema):
         self, schema: dict[str, object] | None = None, **kwargs: Unpack[SchemaArgs]
     ) -> MappingSchema:
         mapping_kwargs: SchemaArgs = {
-            "visible": self.visible.copy(),
+            "visible": _copy_mapping(self.visible),
             "dialect": self.dialect,
             "normalize": self.normalize,
-            "udf_mapping": self.udf_mapping.copy(),
+            "udf_mapping": _copy_mapping(self.udf_mapping),
             **kwargs,
         }
-        return MappingSchema(self.mapping.copy() if schema is None else schema, **mapping_kwargs)
+        return MappingSchema(
+            _copy_mapping(self.mapping) if schema is None else schema, **mapping_kwargs
+        )
 
     def add_table(
         self,
@@ -413,7 +440,9 @@ class MappingSchema(AbstractMappingSchema, Schema):
             )
 
         normalized_column_mapping = {
-            self._normalize_name(key, dialect=dialect, normalize=normalize): value
+            self._normalize_name(key, dialect=dialect, normalize=normalize): value.copy()
+            if isinstance(value, exp.DataType)
+            else value
             for key, value in ensure_column_mapping(column_mapping).items()
         }
 
@@ -465,7 +494,7 @@ class MappingSchema(AbstractMappingSchema, Schema):
             column_type = table_schema.get(normalized_column_name)
 
             if isinstance(column_type, exp.DataType):
-                return column_type
+                return column_type.copy()
             elif isinstance(column_type, str):
                 return self._to_data_type(column_type, dialect=dialect)
 
@@ -501,7 +530,7 @@ class MappingSchema(AbstractMappingSchema, Schema):
         )
 
         if isinstance(udf_type, exp.DataType):
-            return udf_type
+            return udf_type.copy()
         elif isinstance(udf_type, str):
             return self._to_data_type(udf_type, dialect=dialect)
 
@@ -556,7 +585,7 @@ class MappingSchema(AbstractMappingSchema, Schema):
                 nested_set(
                     normalized_mapping,
                     normalized_keys + [self._normalize_name(column_name)],
-                    column_type,
+                    column_type.copy() if isinstance(column_type, exp.DataType) else column_type,
                 )
 
         return normalized_mapping
@@ -576,7 +605,11 @@ class MappingSchema(AbstractMappingSchema, Schema):
         for keys in flatten_schema(udfs, depth=dict_depth(udfs)):
             udf_type = nested_get(udfs, *zip(keys, keys))
             normalized_keys = [self._normalize_name(key, is_table=True) for key in keys]
-            nested_set(normalized_mapping, normalized_keys, udf_type)
+            nested_set(
+                normalized_mapping,
+                normalized_keys,
+                udf_type.copy() if isinstance(udf_type, exp.DataType) else udf_type,
+            )
 
         return normalized_mapping
 
@@ -622,24 +655,25 @@ class MappingSchema(AbstractMappingSchema, Schema):
         dialect: DialectType = None,
         normalize: bool | None = None,
     ) -> tuple[str, ...]:
-        dialect = dialect or self.dialect
+        dialect_obj = Dialect.get_or_raise(dialect) if dialect else self.dialect
         normalize = self.normalize if normalize is None else normalize
 
-        table = exp.maybe_parse(table, into=exp.Table, dialect=dialect, copy=False)
+        table = exp.maybe_parse(table, into=exp.Table, dialect=dialect_obj, copy=False)
         parts = table.parts
         cache_key = (
             tuple(
                 (part.name, part.quoted if isinstance(part, exp.Identifier) else None)
                 for part in parts
             ),
-            dialect,
+            type(dialect_obj),
+            dialect_obj.normalization_strategy,
             normalize,
         )
         if (cached := self._normalized_table_cache.get(cache_key)) is not None:
             return cached
 
         normalized_parts = tuple(
-            normalize_name(part, dialect=dialect, is_table=True).name
+            normalize_name(part, dialect=dialect_obj, is_table=True).name
             if normalize and isinstance(part, exp.Identifier)
             else part.name
             for part in reversed(parts)
@@ -656,16 +690,28 @@ class MappingSchema(AbstractMappingSchema, Schema):
     ) -> str:
         normalize = self.normalize if normalize is None else normalize
 
-        dialect = dialect or self.dialect
-        name_str = name if isinstance(name, str) else name.name
-        cache_key = (name_str, dialect, is_table, normalize)
+        dialect_obj = Dialect.get_or_raise(dialect) if dialect else self.dialect
+        if isinstance(name, exp.Identifier):
+            name_str = name.name
+            quoted: bool | None = name.quoted
+        else:
+            name_str = name
+            quoted = None
+        cache_key = (
+            name_str,
+            quoted,
+            type(dialect_obj),
+            dialect_obj.normalization_strategy,
+            is_table,
+            normalize,
+        )
 
-        if cached := self._normalized_name_cache.get(cache_key):
+        if (cached := self._normalized_name_cache.get(cache_key)) is not None:
             return cached
 
         result = normalize_name(
             name,
-            dialect=dialect,
+            dialect=dialect_obj,
             is_table=is_table,
             normalize=normalize,
         ).name
@@ -690,19 +736,22 @@ class MappingSchema(AbstractMappingSchema, Schema):
         Returns:
             The resulting expression type.
         """
-        if schema_type not in self._type_mapping_cache:
-            dialect = Dialect.get_or_raise(dialect) if dialect else self.dialect
-            udt = dialect.SUPPORTS_USER_DEFINED_TYPES
+        dialect_obj = Dialect.get_or_raise(dialect) if dialect else self.dialect
+        cache_key = (schema_type, type(dialect_obj), dialect_obj.normalization_strategy)
+        cached = self._type_mapping_cache.get(cache_key)
+        if cached is None:
+            udt = dialect_obj.SUPPORTS_USER_DEFINED_TYPES
 
             try:
-                expression = exp.DataType.from_str(schema_type, dialect=dialect, udt=udt)
-                expression.transform(dialect.normalize_identifier, copy=False)
-                self._type_mapping_cache[schema_type] = expression
+                expression = exp.DataType.from_str(schema_type, dialect=dialect_obj, udt=udt)
+                expression.transform(dialect_obj.normalize_identifier, copy=False)
+                self._type_mapping_cache[cache_key] = expression
+                cached = expression
             except AttributeError:
                 in_dialect = f" in dialect {dialect}" if dialect else ""
                 raise SchemaError(f"Failed to build type '{schema_type}'{in_dialect}.")
 
-        return self._type_mapping_cache[schema_type]
+        return cached.copy()
 
 
 def normalize_name(

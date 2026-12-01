@@ -250,7 +250,7 @@ class TypeAnnotator:
         # setter to enforce the getter's return type (Optional[DataType]), rejecting DType.
         # Bypass by converting and assigning to _type directly.
         dtype = target_type or exp.DType.UNKNOWN
-        expression._type = dtype if isinstance(dtype, exp.DataType) else dtype.into_expr()
+        expression._type = dtype.copy() if isinstance(dtype, exp.DataType) else dtype.into_expr()
         self._visited[expression_id] = expression
 
         if (
@@ -264,23 +264,27 @@ class TypeAnnotator:
         return expression
 
     def annotate(self, expression: E, annotate_scope: bool = True) -> E:
-        # This flag is used to avoid costly scope traversals when we only care about annotating
-        # non-column expressions (partial type inference), e.g., when simplifying in the optimizer
-        if annotate_scope:
-            for scope in traverse_scope(expression):
-                self.annotate_scope(scope)
+        self.clear()
+        try:
+            # This flag is used to avoid costly scope traversals when we only care about annotating
+            # non-column expressions (partial type inference), e.g., when simplifying in the optimizer
+            if annotate_scope:
+                for scope in traverse_scope(expression):
+                    self.annotate_scope(scope)
 
-        # This takes care of non-traversable expressions
-        self.annotate_expression(expression)
+            # This takes care of non-traversable expressions
+            self.annotate_expression(expression)
 
-        # Replace NULL type with the default type of the targeted dialect, since the former is not an actual type;
-        # it is mostly used to aid type coercion, e.g. in query set operations.
-        # TODO (mypyc): uses list() + _set_type instead of direct expr.type = ... because
-        # mypyc's property setter bypass rejects DType, and _set_type modifies the dict.
-        for expr in list(self._null_expressions.values()):
-            self._set_type(expr, self.dialect.DEFAULT_NULL_TYPE)
+            # Replace NULL type with the default type of the targeted dialect, since the former is not an actual type;
+            # it is mostly used to aid type coercion, e.g. in query set operations.
+            # TODO (mypyc): uses list() + _set_type instead of direct expr.type = ... because
+            # mypyc's property setter bypass rejects DType, and _set_type modifies the dict.
+            for expr in list(self._null_expressions.values()):
+                self._set_type(expr, self.dialect.DEFAULT_NULL_TYPE)
 
-        return expression
+            return expression
+        finally:
+            self.clear()
 
     def _get_scope_source_selects(
         self, scope: Scope, source_name: str
