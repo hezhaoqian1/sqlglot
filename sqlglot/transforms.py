@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import typing as t
 
 from sqlglot import expressions as exp
@@ -68,61 +69,194 @@ def preprocess(
     return _to_sql
 
 
+def _extract_interval_step_int(step: exp.Interval) -> int | None:
+    this = step.this
+    if isinstance(this, exp.Neg) and isinstance(this.this, exp.Literal):
+        raw = f"-{this.this.name}"
+    elif isinstance(this, exp.Literal):
+        raw = this.name
+    else:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _try_parse_iso_date(expr: exp.Expr) -> datetime.date | None:
+    node = expr.unnest()
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        if not node.is_type(exp.DType.DATE):
+            return None
+        node = node.this.unnest() if node.this else node
+    elif isinstance(node, (exp.DateStrToDate, exp.TsOrDsToDate)):
+        node = node.this.unnest() if node.this else node
+    if isinstance(node, exp.Literal) and node.is_string:
+        try:
+            return datetime.date.fromisoformat(node.name)
+        except ValueError:
+            return None
+    return None
+
+
 def unnest_generate_date_array_using_recursive_cte(expression: exp.Expr) -> exp.Expr:
-    if isinstance(expression, exp.Select):
-        count = 0
-        recursive_ctes: list[exp.Expr] = []
+    if not isinstance(expression, exp.Select):
+        return expression
 
-        for unnest in expression.find_all(exp.Unnest):
-            if (
-                not isinstance(unnest.parent, (exp.From, exp.Join))
-                or len(unnest.expressions) != 1
-                or not isinstance(unnest.expressions[0], exp.GenerateDateArray)
-            ):
-                continue
+    from sqlglot.optimizer.scope import find_all_in_scope
 
-            generate_date_array = unnest.expressions[0]
-            start: exp.Expr | None = generate_date_array.args.get("start")
-            end: exp.Expr | None = generate_date_array.args.get("end")
-            step: exp.Expr | None = generate_date_array.args.get("step")
+    def _is_eligible(unnest: exp.Unnest) -> bool:
+        if (
+            not isinstance(unnest.parent, (exp.From, exp.Join))
+            or len(unnest.expressions) != 1
+            or not isinstance(unnest.expressions[0], exp.GenerateDateArray)
+        ):
+            return False
+        gda = unnest.expressions[0]
+        return bool(
+            gda.args.get("start")
+            and gda.args.get("end")
+            and isinstance(gda.args.get("step"), exp.Interval)
+        )
 
-            if not start or not end or not isinstance(step, exp.Interval):
-                continue
+    if not any(_is_eligible(u) for u in expression.find_all(exp.Unnest)):
+        return expression
 
-            alias: exp.TableAlias | None = unnest.args.get("alias")
-            column_name: str = (
-                alias.columns[0] if isinstance(alias, exp.TableAlias) else "date_value"
+    expression = expression.copy()
+    with_expression: exp.With | None = expression.args.get("with_")
+    existing_ctes: list[exp.CTE] = list(with_expression.expressions) if with_expression else []
+    existing_cte_names_lower: set[str] = {cte.alias.lower() for cte in existing_ctes if cte.alias}
+    taken_ctes_lower: set[str] = {
+        cte.alias.lower() for cte in expression.find_all(exp.CTE) if cte.alias
+    }
+    nested_cte_names_lower: set[str] = taken_ctes_lower - existing_cte_names_lower
+
+    count = 0
+    ctes_before_existing: list[exp.Expr] = []
+    ctes_after_existing: list[exp.Expr] = []
+    ctes_before_specific: dict[int, list[exp.Expr]] = {}
+
+    for unnest in list(expression.find_all(exp.Unnest)):
+        if not _is_eligible(unnest):
+            continue
+
+        generate_date_array = unnest.expressions[0]
+        start: exp.Expr = generate_date_array.args["start"]
+        end: exp.Expr = generate_date_array.args["end"]
+        step: exp.Interval = generate_date_array.args["step"]
+
+        step_val = _extract_interval_step_int(step)
+        if step_val is None:
+            raise UnsupportedError(
+                "Cannot transpile GENERATE_DATE_ARRAY with non-literal step using a recursive CTE"
+            )
+        if step_val == 0:
+            raise UnsupportedError(
+                "Cannot transpile GENERATE_DATE_ARRAY with step 0 using a recursive CTE"
             )
 
-            start = exp.cast(start, "date")
-            date_add = exp.func(
-                "date_add", column_name, exp.Literal.number(step.name), step.args.get("unit")
+        if any(find_all_in_scope(start, exp.Column)) or any(find_all_in_scope(end, exp.Column)):
+            raise UnsupportedError(
+                "Cannot transpile correlated GENERATE_DATE_ARRAY using a recursive CTE"
             )
-            cast_date_add = exp.cast(date_add, "date")
 
+        alias: exp.TableAlias | None = unnest.args.get("alias")
+        if isinstance(alias, exp.TableAlias) and alias.columns:
+            column_ident = alias.columns[0].copy()
+            subquery_alias: str | exp.Identifier | None = None
+        elif isinstance(alias, exp.TableAlias) and alias.this:
+            column_ident = alias.this.copy()
+            subquery_alias = alias.this.copy()
+        else:
+            column_ident = exp.to_identifier("date_value")
+            subquery_alias = None
+
+        while True:
             cte_name = "_generated_dates" + (f"_{count}" if count else "")
-
-            base_query = exp.select(start.as_(column_name))
-            recursive_query = (
-                exp.select(cast_date_add)
-                .from_(cte_name)
-                .where(cast_date_add <= exp.cast(end, "date"))
-            )
-            cte_query = base_query.union(recursive_query, distinct=False)
-
-            generate_dates_query = exp.select(column_name).from_(cte_name)
-            unnest.replace(generate_dates_query.subquery(cte_name))
-
-            recursive_ctes.append(
-                exp.alias_(exp.CTE(this=cte_query), cte_name, table=[column_name])
-            )
             count += 1
+            if cte_name.lower() not in taken_ctes_lower:
+                taken_ctes_lower.add(cte_name.lower())
+                break
 
-        if recursive_ctes:
-            with_expression: exp.With = expression.args.get("with_") or exp.With()
-            with_expression.set("recursive", True)
-            with_expression.set("expressions", [*recursive_ctes, *with_expression.expressions])
-            expression.set("with_", with_expression)
+        start_cast = exp.cast(start.copy(), "date")
+        end_cast = exp.cast(end.copy(), "date")
+        step_unit = step.args.get("unit")
+        date_add = exp.func(
+            "date_add",
+            exp.column(column_ident.copy()),
+            exp.Literal.number(step_val),
+            step_unit.copy() if isinstance(step_unit, exp.Expr) else step_unit,
+        )
+        cast_date_add = exp.cast(date_add, "date")
+
+        start_date = _try_parse_iso_date(start)
+        end_date = _try_parse_iso_date(end)
+        known_non_empty_positive = (
+            step_val > 0
+            and start_date is not None
+            and end_date is not None
+            and start_date <= end_date
+        )
+
+        base_query = exp.select(start_cast.as_(column_ident.copy()))
+        if not known_non_empty_positive:
+            anchor_cond = (
+                start_cast.copy() <= end_cast.copy()
+                if step_val > 0
+                else start_cast.copy() >= end_cast.copy()
+            )
+            base_query = base_query.where(anchor_cond, copy=False)
+
+        rec_cond = (
+            cast_date_add.copy() <= end_cast if step_val > 0 else cast_date_add.copy() >= end_cast
+        )
+        recursive_query = exp.select(cast_date_add).from_(cte_name).where(rec_cond, copy=False)
+        cte_query = base_query.union(recursive_query, distinct=False)
+
+        # Walk up to find the top-level CTE in `existing_ctes` enclosing this UNNEST (if any),
+        # rather than stopping at an inner nested WITH's CTE.
+        enclosing_top_cte_idx: int | None = None
+        anc: exp.Expr | None = unnest.parent
+        while anc is not None and anc is not expression:
+            if isinstance(anc, exp.CTE) and anc in existing_ctes:
+                enclosing_top_cte_idx = existing_ctes.index(anc)
+                break
+            anc = anc.parent
+
+        referenced_tables = {
+            tbl.name.lower()
+            for bound in (start, end)
+            for tbl in bound.find_all(exp.Table)
+            if tbl.name
+        }
+        if referenced_tables & nested_cte_names_lower:
+            raise UnsupportedError(
+                "Cannot transpile GENERATE_DATE_ARRAY referencing a nested CTE using a top-level recursive CTE"
+            )
+
+        generate_dates_query = exp.select(exp.column(column_ident.copy())).from_(cte_name)
+        unnest.replace(generate_dates_query.subquery(subquery_alias or cte_name))
+
+        new_cte = exp.alias_(exp.CTE(this=cte_query), cte_name, table=[column_ident.copy()])
+        if enclosing_top_cte_idx is not None:
+            if referenced_tables & existing_cte_names_lower:
+                ctes_before_specific.setdefault(enclosing_top_cte_idx, []).append(new_cte)
+            else:
+                ctes_before_existing.append(new_cte)
+        else:
+            ctes_after_existing.append(new_cte)
+
+    if ctes_before_existing or ctes_after_existing or ctes_before_specific:
+        with_expr: exp.With = with_expression or exp.With()
+        with_expr.set("recursive", True)
+        ordered_ctes: list[exp.Expr] = list(ctes_before_existing)
+        for idx, existing_cte in enumerate(existing_ctes):
+            if idx in ctes_before_specific:
+                ordered_ctes.extend(ctes_before_specific[idx])
+            ordered_ctes.append(existing_cte)
+        ordered_ctes.extend(ctes_after_existing)
+        with_expr.set("expressions", ordered_ctes)
+        expression.set("with_", with_expr)
 
     return expression
 
@@ -131,8 +265,15 @@ def unnest_generate_series(expression: exp.Expr) -> exp.Expr:
     """Unnests GENERATE_SERIES or SEQUENCE table references."""
     this = expression.this
     if isinstance(expression, exp.Table) and isinstance(this, exp.GenerateSeries):
-        unnest = exp.Unnest(expressions=[this])
-        if expression.alias:
+        unnest = exp.Unnest(expressions=[this.copy()])
+        table_alias = expression.args.get("alias")
+        if isinstance(table_alias, exp.TableAlias):
+            if table_alias.columns:
+                unnest.set("alias", table_alias.copy())
+                return unnest
+            if table_alias.this:
+                return exp.alias_(unnest, alias="_u", table=[table_alias.this.copy()], copy=False)
+        elif expression.alias:
             return exp.alias_(unnest, alias="_u", table=[expression.alias], copy=False)
 
         return unnest
@@ -836,11 +977,15 @@ def unnest_with_offset(
     """Expose zero-based offsets from UNNEST WITH ORDINALITY."""
     offset = expression.args.get("offset")
     alias = expression.args.get("alias")
+    valid_alias = (
+        alias is None
+        or (isinstance(alias, exp.TableAlias) and len(alias.columns) == 1)
+        or (isinstance(alias, exp.TableAlias) and not alias.columns and bool(alias.this))
+    )
     if (
         expression.args.get("offset_base") == 0
         and isinstance(offset, exp.Identifier)
-        and alias
-        and len(alias.columns) == 1
+        and valid_alias
         and len(expression.expressions) == 1
         and not expression.args.get("explode_array")
     ):
@@ -850,12 +995,22 @@ def unnest_with_offset(
         if input_columns:
             unnest = unnest.as_("_u", table=input_columns, copy=False)
         value_name, ordinality_name = input_columns or ("unnest", "ordinality")
-        value = exp.column(value_name).as_(alias.columns[0].copy())
-        value.add_comments(alias.comments)
+        if isinstance(alias, exp.TableAlias) and len(alias.columns) == 1:
+            value: exp.Expr = exp.column(value_name).as_(alias.columns[0].copy())
+            value.add_comments(alias.comments)
+            table_alias: exp.Expr | str | None = alias.this or (
+                alias.columns[0] if require_alias else None
+            )
+        elif isinstance(alias, exp.TableAlias) and alias.this:
+            value = exp.column(value_name).as_(alias.this.copy())
+            value.add_comments(alias.comments)
+            table_alias = alias.this if require_alias else None
+        else:
+            value = exp.column(value_name)
+            table_alias = "_u" if require_alias else None
         query = exp.select(value, (exp.column(ordinality_name) - 1).as_(offset.copy())).from_(
             unnest, copy=False
         )
-        table_alias = alias.this or (alias.columns[0] if require_alias else None)
         if isinstance(table_alias, exp.Expr):
             table_alias = table_alias.copy()
         return query.subquery(table_alias, copy=False)
@@ -900,10 +1055,27 @@ def unnest_to_explode(
 
     def _udtf_type(u: exp.Unnest, has_multi_expr: bool) -> type[exp.Func]:
         if u.args.get("offset"):
+            if has_multi_expr:
+                raise UnsupportedError(
+                    "Cannot transpile multi-expression UNNEST WITH ORDINALITY to POSEXPLODE"
+                )
             return exp.Posexplode
         return exp.Inline if has_multi_expr else exp.Explode
 
     if isinstance(expression, exp.Select):
+        from_ = expression.args.get("from_")
+        joins_orig: list[exp.Join] = expression.args.get("joins") or []
+        has_unnest = (from_ and isinstance(from_.this, exp.Unnest)) or any(
+            isinstance(
+                j.this.this if isinstance(j.this, exp.Lateral) else j.this,
+                exp.Unnest,
+            )
+            for j in joins_orig
+        )
+        if not has_unnest:
+            return expression
+
+        expression = expression.copy()
         from_ = expression.args.get("from_")
         from_replacement: tuple[exp.Unnest, exp.Table] | None = None
 
@@ -914,6 +1086,7 @@ def unnest_to_explode(
                 raise UnsupportedError("Cannot transpile empty UNNEST to EXPLODE")
 
             has_multi_expr = len(exprs) > 1
+            udtf_cls = _udtf_type(unnest, has_multi_expr)
             this = _unnest_zip_expr(exprs, has_multi_expr)
 
             alias: exp.TableAlias | None = unnest.args.get("alias")
@@ -930,7 +1103,7 @@ def unnest_to_explode(
             from_replacement = (
                 unnest,
                 exp.Table(
-                    this=_udtf_type(unnest, has_multi_expr)(this=this),
+                    this=udtf_cls(this=this),
                     alias=exp.TableAlias(
                         this=alias.this.copy() if alias.this else None, columns=columns
                     )
@@ -942,7 +1115,7 @@ def unnest_to_explode(
         joins: list[exp.Join] = expression.args.get("joins") or []
         join_conversions: list[tuple[exp.Join, exp.Lateral]] = []
 
-        for join in joins:
+        for j_idx, join in enumerate(joins):
             join_expr = join.this
             is_lateral = isinstance(join_expr, exp.Lateral)
             unnest = join_expr.this if is_lateral else join_expr
@@ -986,6 +1159,7 @@ def unnest_to_explode(
                         "CROSS JOIN UNNEST to LATERAL VIEW EXPLODE transformation requires explicit column aliases"
                     )
 
+                udtf_cls = _udtf_type(unnest, has_multi_expr)
                 this = _unnest_zip_expr(exprs, has_multi_expr)
 
                 offset = unnest.args.get("offset")
@@ -997,11 +1171,49 @@ def unnest_to_explode(
                         else exp.to_identifier("pos"),
                     )
 
+                # LATERAL VIEW is emitted after all JOINs in Spark/Hive, so reordering an UNNEST
+                # past RIGHT/FULL/NATURAL JOIN or any subsequent JOIN referencing its aliases
+                # would silently corrupt results or emit unresolved column references.
+                unnest_table_lower = alias.this.name.lower() if alias.this else ""
+                unnest_cols_lower = {c.name.lower() for c in alias_cols}
+                for later_join in joins[j_idx + 1 :]:
+                    if later_join.side in ("RIGHT", "FULL") or later_join.method == "NATURAL":
+                        raise UnsupportedError(
+                            f"Cannot transpile UNNEST followed by {later_join.sql()} to LATERAL VIEW EXPLODE"
+                        )
+                    later_inner = (
+                        later_join.this.this
+                        if isinstance(later_join.this, exp.Lateral)
+                        else later_join.this
+                    )
+                    if isinstance(later_inner, exp.Unnest):
+                        continue
+                    later_using = {c.name.lower() for c in (later_join.args.get("using") or [])}
+                    if later_using & unnest_cols_lower:
+                        raise UnsupportedError(
+                            "Cannot transpile UNNEST referenced by a subsequent JOIN to LATERAL VIEW EXPLODE"
+                        )
+                    scan_nodes = (
+                        (later_join.args.get("on"),)
+                        if isinstance(later_join.this, exp.Subquery)
+                        else (later_join.args.get("on"), later_join.this)
+                    )
+                    for scan_node in scan_nodes:
+                        if not scan_node:
+                            continue
+                        for col in scan_node.find_all(exp.Column):
+                            if (col.table and col.table.lower() == unnest_table_lower) or (
+                                not col.table and col.name.lower() in unnest_cols_lower
+                            ):
+                                raise UnsupportedError(
+                                    "Cannot transpile UNNEST referenced by a subsequent JOIN to LATERAL VIEW EXPLODE"
+                                )
+
                 join_conversions.append(
                     (
                         join,
                         exp.Lateral(
-                            this=_udtf_type(unnest, has_multi_expr)(this=this),
+                            this=udtf_cls(this=this),
                             view=True,
                             outer=join.side == "LEFT",
                             alias=exp.TableAlias(
@@ -1031,6 +1243,10 @@ def explode_projection_to_unnest(
         if isinstance(expression, exp.Select):
             from sqlglot.optimizer.scope import Scope, find_in_scope
 
+            if not any(find_in_scope(s, exp.Explode) for s in expression.selects):
+                return expression
+
+            expression = expression.copy()
             taken_select_names = set(expression.named_selects)
             taken_source_names = {name for name, _ in Scope(expression).references}
 
@@ -1054,11 +1270,16 @@ def explode_projection_to_unnest(
                 explode = find_in_scope(select, exp.Explode)
 
                 if explode:
+                    is_two_alias_explode = (
+                        type(explode) is exp.Explode
+                        and isinstance(select, exp.Aliases)
+                        and len(select.aliases) == 2
+                    )
                     if (
                         unnest_map
                         and type(explode) is exp.Explode
-                        and explode.this.is_type(exp.DType.MAP)
-                        and (select is explode or isinstance(select, exp.Aliases))
+                        and (explode.this.is_type(exp.DType.MAP) or is_two_alias_explode)
+                        and (select is explode or is_two_alias_explode)
                     ):
                         map_key_alias: t.Any
                         map_value_alias: t.Any
@@ -1094,6 +1315,16 @@ def explode_projection_to_unnest(
 
                         continue
 
+                    is_posexplode = isinstance(explode, exp.Posexplode)
+                    if (
+                        not is_posexplode
+                        and isinstance(select, exp.Aliases)
+                        and len(select.aliases) >= 2
+                    ):
+                        raise UnsupportedError(
+                            f"Cannot transpile multi-alias {explode.sql_name()} to UNNEST"
+                        )
+
                     pos_alias: t.Any = ""
                     explode_alias: t.Any = ""
 
@@ -1101,21 +1332,23 @@ def explode_projection_to_unnest(
                         explode_alias = select.args["alias"]
                         alias: exp.Expr = select
                     elif isinstance(select, exp.Aliases):
-                        pos_alias = select.aliases[0]
-                        explode_alias = select.aliases[1]
+                        if len(select.aliases) >= 2:
+                            pos_alias = select.aliases[0]
+                            explode_alias = select.aliases[1]
+                        elif len(select.aliases) == 1:
+                            explode_alias = select.aliases[0]
                         alias = select.replace(exp.alias_(select.this, "", copy=False))
                     else:
                         alias = select.replace(exp.alias_(select, ""))
                         explode = find_in_scope(alias, exp.Explode)
                         assert explode
 
-                    is_posexplode = isinstance(explode, exp.Posexplode)
                     explode_arg = explode.this
 
                     if isinstance(explode, exp.ExplodeOuter):
-                        bracket = explode_arg[0]
+                        bracket = explode_arg.copy()[0]
                         bracket.set("safe", True)
-                        bracket.set("offset", True)
+                        bracket.set("offset", 0)
                         explode_arg = exp.func(
                             "IF",
                             exp.func(
