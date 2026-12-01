@@ -270,7 +270,7 @@ class TestTransforms(unittest.TestCase):
             self.validate(
                 eliminate_join_marks,
                 "SELECT * FROM a, b, c WHERE a.id = b.id AND b.id(+) = c.id",
-                "SELECT * FROM a LEFT JOIN b ON b.id = c.id CROSS JOIN c WHERE a.id = b.id",
+                "SELECT * FROM a CROSS JOIN c LEFT JOIN b ON b.id = c.id WHERE a.id = b.id",
                 dialect,
             )
 

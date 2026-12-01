@@ -1301,18 +1301,105 @@ def epoch_cast_to_ts(expression: exp.Expr) -> exp.Expr:
 
 
 def eliminate_semi_and_anti_joins(expression: exp.Expr) -> exp.Expr:
-    """Convert SEMI and ANTI joins into equivalent forms that use EXIST instead."""
-    if isinstance(expression, exp.Select):
-        for join in list[exp.Join](expression.args.get("joins") or []):
-            on: exp.Expr | None = join.args.get("on")
-            if on and join.kind in ("SEMI", "ANTI"):
-                subquery = exp.select("1").from_(join.this).where(on)
-                exists: exp.Exists | exp.Not = exp.Exists(this=subquery)
-                if join.kind == "ANTI":
-                    exists = exists.not_(copy=False)
+    """Convert SEMI and ANTI joins into equivalent forms that use EXISTS instead."""
+    if not isinstance(expression, exp.Select):
+        return expression
 
-                join.pop()
+    joins: list[exp.Join] = expression.args.get("joins") or []
+    if not any(join.kind in ("SEMI", "ANTI") for join in joins):
+        return expression
+
+    expression = expression.copy()
+    from_: exp.From | None = expression.args.get("from_")
+    if not from_:
+        return expression
+
+    i = 0
+    while True:
+        joins = expression.args.get("joins") or []
+        if i >= len(joins):
+            break
+
+        join = joins[i]
+        if join.kind not in ("SEMI", "ANTI"):
+            i += 1
+            continue
+
+        on: exp.Expr | None = join.args.get("on")
+        using: list[exp.Identifier] | None = join.args.get("using")
+        if not on:
+            if using and i == 0:
+                left_alias = from_.alias_or_name
+                right_alias = join.alias_or_name
+                if left_alias and right_alias and left_alias.lower() != right_alias.lower():
+                    on = exp.and_(
+                        *[
+                            exp.column(col.copy(), left_alias).eq(
+                                exp.column(col.copy(), right_alias)
+                            )
+                            for col in using
+                        ]
+                    )
+            if not on:
+                i += 1
+                continue
+
+        has_following_right_or_full = any(j.side in ("RIGHT", "FULL") for j in joins[i + 1 :])
+
+        if join.side == "RIGHT":
+            subquery = exp.select("1").from_(from_.this.copy())
+            for prev_join in joins[:i]:
+                subquery.join(prev_join.copy(), copy=False)
+            subquery.where(on.copy(), copy=False)
+
+            exists: exp.Exists | exp.Not = exp.Exists(this=subquery)
+            if join.kind == "ANTI":
+                exists = exists.not_(copy=False)
+
+            right_source = join.this.copy()
+            for prev_join in list(joins[:i]):
+                prev_join.pop()
+            join.pop()
+
+            if has_following_right_or_full:
+                right_alias = right_source.alias_or_name
+                if not right_alias:
+                    raise UnsupportedError(
+                        "Cannot transpile RIGHT SEMI/ANTI JOIN followed by RIGHT/FULL OUTER JOIN without an alias"
+                    )
+                wrapped = exp.select("*").from_(right_source).where(exists, copy=False)
+                expression.set("from_", exp.From(this=wrapped.subquery(right_alias, copy=False)))
+            else:
+                expression.set("from_", exp.From(this=right_source))
                 expression.where(exists, copy=False)
+
+            from_ = expression.args["from_"]
+            i = 0
+            continue
+
+        subquery = exp.select("1").from_(join.this.copy()).where(on.copy(), copy=False)
+        exists = exp.Exists(this=subquery)
+        if join.kind == "ANTI":
+            exists = exists.not_(copy=False)
+
+        if has_following_right_or_full:
+            if i == 0:
+                left_alias = from_.alias_or_name
+                if not left_alias:
+                    raise UnsupportedError(
+                        "Cannot transpile SEMI/ANTI JOIN followed by RIGHT/FULL OUTER JOIN without an alias"
+                    )
+                join.pop()
+                wrapped = exp.select("*").from_(from_.this.copy()).where(exists, copy=False)
+                expression.set("from_", exp.From(this=wrapped.subquery(left_alias, copy=False)))
+                from_ = expression.args["from_"]
+                continue
+            raise UnsupportedError(
+                "Cannot transpile SEMI/ANTI JOIN after other joins when followed by RIGHT/FULL OUTER JOIN"
+            )
+
+        join.pop()
+        expression.where(exists, copy=False)
 
     return expression
 
@@ -1323,41 +1410,239 @@ def eliminate_full_outer_join(expression: exp.Expr) -> exp.Expr:
     use LEFT/RIGHT OUTER joins instead. This transformation currently only works
     for queries that have a single FULL OUTER join.
     """
-    if isinstance(expression, exp.Select):
-        full_outer_joins: list[tuple[int, exp.Join]] = [
-            (index, join)
-            for index, join in enumerate[exp.Join](expression.args.get("joins") or [])
-            if join.side == "FULL"
+    if not isinstance(expression, exp.Select):
+        return expression
+
+    joins: list[exp.Join] = expression.args.get("joins") or []
+    full_outer_joins: list[tuple[int, exp.Join]] = [
+        (index, join) for index, join in enumerate(joins) if join.side == "FULL"
+    ]
+    if len(full_outer_joins) != 1:
+        return expression
+
+    index, full_outer_join = full_outer_joins[0]
+    from_: exp.From | None = expression.args.get("from_")
+    if not from_:
+        return expression
+
+    on: exp.Expr | None = full_outer_join.args.get("on")
+    using: list[exp.Identifier] | None = full_outer_join.args.get("using")
+    if not on and (not using or index > 0):
+        return expression
+
+    if any(j.side in ("RIGHT", "FULL") for j in joins[index + 1 :]):
+        raise UnsupportedError("Cannot transpile FULL OUTER JOIN followed by RIGHT/FULL OUTER JOIN")
+
+    from sqlglot.optimizer.scope import find_all_in_scope
+
+    expression = expression.copy()
+    joins = expression.args["joins"]
+    full_outer_join = joins[index]
+    from_ = expression.args["from_"]
+    on = full_outer_join.args.get("on")
+    using = full_outer_join.args.get("using")
+
+    tables = (from_.alias_or_name, full_outer_join.alias_or_name)
+    join_conditions = on or exp.and_(
+        *[
+            exp.column(col.copy(), tables[0]).eq(exp.column(col.copy(), tables[1]))
+            for col in t.cast(list[exp.Identifier], using)
         ]
+    )
 
-        if len(full_outer_joins) == 1:
-            expression_copy = expression.copy()
-            index, full_outer_join = full_outer_joins[0]
+    anti_join_clause = exp.select("1").from_(from_.this.copy())
+    for prev_join in joins[:index]:
+        anti_join_clause.join(prev_join.copy(), copy=False)
+    anti_join_clause.where(join_conditions.copy(), copy=False)
 
-            tables = (expression.args["from_"].alias_or_name, full_outer_join.alias_or_name)
-            join_conditions = full_outer_join.args.get("on") or exp.and_(
-                *[
-                    exp.column(col, tables[0]).eq(exp.column(col, tables[1]))
-                    for col in t.cast(list[exp.Identifier], full_outer_join.args.get("using"))
-                ]
+    distinct = expression.args.get("distinct")
+    has_distinct_on = bool(distinct and distinct.args.get("on"))
+    order = expression.args.get("order")
+    named_selects = set(expression.named_selects)
+    has_nontrivial_order = bool(
+        order
+        and any(
+            isinstance(o, exp.Ordered)
+            and o.this is not None
+            and not o.this.is_int
+            and not (
+                isinstance(o.this, exp.Column) and not o.this.table and o.this.name in named_selects
             )
+            for o in order.expressions
+        )
+    )
+    has_agg_or_window = any(True for _ in find_all_in_scope(expression, exp.AggFunc, exp.Window))
+    needs_wrapper = bool(
+        expression.args.get("group")
+        or expression.args.get("having")
+        or expression.args.get("qualify")
+        or expression.args.get("windows")
+        or has_distinct_on
+        or has_agg_or_window
+        or has_nontrivial_order
+    )
 
-            full_outer_join.set("side", "left")
-            anti_join_clause = (
-                exp.select("1").from_(expression.args["from_"]).where(join_conditions)
+    if not needs_wrapper:
+        expression_copy = expression.copy()
+        full_outer_join.set("side", "left")
+        expression_copy.args["joins"][index].set("side", "right")
+        expression_copy = expression_copy.where(exp.Exists(this=anti_join_clause).not_())
+
+        use_distinct_union = bool(distinct and not has_distinct_on)
+        if use_distinct_union:
+            expression.set("distinct", None)
+            expression_copy.set("distinct", None)
+
+        union = exp.union(expression, expression_copy, copy=False, distinct=use_distinct_union)
+        for arg in ("with_", "order", "limit", "offset"):
+            value = expression.args.get(arg)
+            if value:
+                expression.set(arg, None)
+                expression_copy.set(arg, None)
+                union.set(arg, value)
+        return union
+
+    if expression.is_star:
+        raise UnsupportedError(
+            "Cannot transpile FULL OUTER JOIN with SELECT * and aggregation/window/complex clauses"
+        )
+
+    # Wrap the LEFT/RIGHT UNION ALL in a derived table so outer WHERE/GROUP BY/HAVING/
+    # aggregates/windows/QUALIFY/DISTINCT ON/ORDER BY operate on the complete joined relation.
+    with_ = expression.args.get("with_")
+    outer_select_aliases = {
+        s.alias.lower() for s in expression.selects if isinstance(s, exp.Alias) and s.alias
+    }
+    taken: set[str] = set()
+    taken_lower: set[str] = set(outer_select_aliases)
+
+    col_to_alias: dict[tuple[str, str, str, str], tuple[str, bool | None]] = {}
+    inner_projections: list[exp.Expr] = []
+
+    def _map_column(col: exp.Column) -> exp.Column:
+        key = (col.catalog.lower(), col.db.lower(), col.table.lower(), col.name.lower())
+        mapped = col_to_alias.get(key)
+        if mapped is None:
+            quoted = col.this.args.get("quoted") if isinstance(col.this, exp.Identifier) else None
+            alias = _find_unique_name_ci(taken, taken_lower, col.name or "_c")
+            col_to_alias[key] = (alias, quoted)
+            inner_projections.append(exp.alias_(col.copy(), alias, quoted=quoted))
+            mapped = (alias, quoted)
+        alias_name, quoted = mapped
+        return exp.column(alias_name, quoted=quoted)
+
+    # First rewrite columns in SELECT and WHERE (all columns here are base table columns)
+    for select in list(expression.selects):
+        if isinstance(select, exp.Column):
+            orig_name = select.name
+            quoted = (
+                select.this.args.get("quoted") if isinstance(select.this, exp.Identifier) else None
             )
-            expression_copy.args["joins"][index].set("side", "right")
-            expression_copy = expression_copy.where(exp.Exists(this=anti_join_clause).not_())
+            mapped_col = _map_column(select)
+            if mapped_col.name != orig_name and orig_name:
+                select.replace(exp.alias_(mapped_col, exp.to_identifier(orig_name, quoted=quoted)))
+            else:
+                select.replace(mapped_col)
+        else:
+            for col in list(find_all_in_scope(select, exp.Column)):
+                col.replace(_map_column(col))
 
-            union = exp.union(expression, expression_copy, copy=False, distinct=False)
-            for arg in ("with_", "order", "limit", "offset"):
-                value = expression.args.get(arg)
-                if value:
-                    expression.set(arg, None)
-                    expression_copy.set(arg, None)
-                    union.set(arg, value)
-            return union
+    where = expression.args.get("where")
+    if where:
+        for col in list(find_all_in_scope(where, exp.Column)):
+            col.replace(_map_column(col))
 
+    # Rewrite columns in clauses that may reference outer SELECT aliases
+    dup_outer_lower = _duplicate_output_names_lower(expression.selects)
+    for clause_key in ("group", "having", "qualify", "windows", "order", "distinct"):
+        clause = expression.args.get(clause_key)
+        if not clause:
+            continue
+        qualify_dups = clause_key in ("order", "distinct")
+        clauses = clause if isinstance(clause, list) else [clause]
+        for node in clauses:
+            for col in list(find_all_in_scope(node, exp.Column)):
+                in_agg = isinstance(col.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc)
+                if not col.table and col.name.lower() in outer_select_aliases and not in_agg:
+                    continue
+                mapped_col = _map_column(col)
+                if qualify_dups and mapped_col.name.lower() in dup_outer_lower:
+                    quoted = (
+                        mapped_col.this.args.get("quoted")
+                        if isinstance(mapped_col.this, exp.Identifier)
+                        else None
+                    )
+                    mapped_col = exp.column(mapped_col.name, table="_t", quoted=quoted)
+                col.replace(mapped_col)
+
+    # Also rewrite correlated column references inside child subqueries located in outer clauses
+    # (never in FROM/JOIN/WITH) that explicitly qualify a table from this FROM/JOIN scope.
+    outer_tables_lower = {
+        name.lower() for name in (from_.alias_or_name, *(j.alias_or_name for j in joins)) if name
+    }
+    outer_clause_roots: list[exp.Expr] = [*expression.selects]
+    for clause_key in ("where", "group", "having", "qualify", "windows", "order", "distinct"):
+        clause = expression.args.get(clause_key)
+        if not clause:
+            continue
+        if isinstance(clause, list):
+            outer_clause_roots.extend(clause)
+        else:
+            outer_clause_roots.append(clause)
+
+    for root in outer_clause_roots:
+        for subq in root.find_all(exp.Select):
+            shadowed_tables: set[str] = set()
+            anc: exp.Expr | None = subq
+            while anc is not None and anc is not expression:
+                if isinstance(anc, exp.Select):
+                    anc_from = anc.args.get("from_")
+                    if anc_from and anc_from.alias_or_name:
+                        shadowed_tables.add(anc_from.alias_or_name.lower())
+                    for anc_j in anc.args.get("joins") or []:
+                        if anc_j.alias_or_name:
+                            shadowed_tables.add(anc_j.alias_or_name.lower())
+                anc = anc.parent
+            for col in list(find_all_in_scope(subq, exp.Column)):
+                if (
+                    col.table
+                    and col.table.lower() in outer_tables_lower
+                    and col.table.lower() not in shadowed_tables
+                ):
+                    mapped_col = _map_column(col)
+                    col.replace(
+                        exp.column(
+                            mapped_col.name,
+                            table="_t",
+                            quoted=mapped_col.this.args.get("quoted"),
+                        )
+                    )
+
+    if not inner_projections:
+        inner_projections.append(exp.alias_(exp.Literal.number(1), "_c"))
+
+    left_branch = exp.select(*[p.copy() for p in inner_projections], copy=False).from_(
+        from_.this.copy(), copy=False
+    )
+    right_branch = exp.select(*[p.copy() for p in inner_projections], copy=False).from_(
+        from_.this.copy(), copy=False
+    )
+    for j_idx, j in enumerate(joins):
+        left_j = j.copy()
+        right_j = j.copy()
+        if j_idx == index:
+            left_j.set("side", "left")
+            right_j.set("side", "right")
+        left_branch.join(left_j, copy=False)
+        right_branch.join(right_j, copy=False)
+
+    right_branch.where(exp.Exists(this=anti_join_clause).not_(), copy=False)
+    inner_union = exp.union(left_branch, right_branch, copy=False, distinct=False)
+
+    expression.set("from_", exp.From(this=inner_union.subquery("_t", copy=False)))
+    expression.set("joins", None)
+    if with_:
+        expression.set("with_", with_)
     return expression
 
 
@@ -1586,52 +1871,89 @@ def eliminate_join_marks(expression: exp.Expr) -> exp.Expr:
         ) t
     """
 
-    from sqlglot.optimizer.scope import traverse_scope
+    from sqlglot.optimizer.scope import find_all_in_scope, traverse_scope
     from sqlglot.optimizer.normalize import normalize, normalized
     from collections import defaultdict
 
-    # we go in reverse to check the main query for left correlation
-    for scope in reversed(traverse_scope(expression)):
+    if not any(c.args.get("join_mark") for c in expression.find_all(exp.Column)):
+        return expression
+
+    expression = expression.copy()
+
+    # Transform inner scopes before outer scopes so derived tables copied into LEFT JOINs
+    # are already transformed; traverse_scope has already computed is_correlated_subquery.
+    for scope in traverse_scope(expression):
         query = scope.expression
 
-        where: exp.Expr | None = query.args.get("where")
+        where_clause: exp.Where | None = query.args.get("where")
         joins: list[exp.Join] = query.args.get("joins", [])
+        query_from: exp.From | None = query.args.get("from_")
 
-        if not where or not any(c.args.get("join_mark") for c in where.find_all(exp.Column)):
+        if (
+            not where_clause
+            or not query_from
+            or not any(c.args.get("join_mark") for c in find_all_in_scope(where_clause, exp.Column))
+        ):
             continue
 
         # knockout: we do not support left correlation (see point 2)
         assert not scope.is_correlated_subquery, "Correlated queries are not supported"
 
         # make sure we have AND of ORs to have clear join terms
-        where = normalize(where.this)
+        where = normalize(where_clause.this)
         assert normalized(where), "Cannot normalize JOIN predicates"
-        # dict of {name: list of join AND conditions}
+        where_clause.set("this", where)
+
+        old_joins = {join.alias_or_name: join for join in joins}
+        old_joins_lower = {name.lower(): name for name in old_joins}
+        from_alias = query_from.alias_or_name
+        from_alias_lower = from_alias.lower()
+
+        # dict of {canonical_table_name: list of join AND conditions}
         joins_ons: defaultdict[str, list[exp.Expr]] = defaultdict(list)
+        marked_cols_to_clear: list[exp.Column] = []
         for cond in [where] if not isinstance(where, exp.And) else where.flatten():
             join_cols = [col for col in cond.find_all(exp.Column) if col.args.get("join_mark")]
 
-            left_join_table = set(col.table for col in join_cols)
-            if not left_join_table:
+            left_join_tables = {col.table.lower() for col in join_cols}
+            if not left_join_tables:
                 continue
 
-            assert not (len(left_join_table) > 1), (
+            assert len(left_join_tables) == 1, (
                 "Cannot combine JOIN predicates from different tables"
             )
 
-            for col in join_cols:
-                col.set("join_mark", False)
+            target_lower = left_join_tables.pop()
+            assert target_lower, "JOIN (+) predicate must reference a table-qualified column"
 
-            joins_ons[left_join_table.pop()].append(cond)
+            if target_lower in old_joins_lower:
+                canonical = old_joins_lower[target_lower]
+            elif target_lower == from_alias_lower:
+                canonical = from_alias
+            else:
+                raise AssertionError(f"Unknown table '{target_lower}' in JOIN (+) predicate")
 
-        old_joins = {join.alias_or_name: join for join in joins}
+            marked_cols_to_clear.extend(join_cols)
+            joins_ons[canonical].append(cond)
+
+        if from_alias in joins_ons:
+            remaining_old_joins = [n for n in old_joins if n not in joins_ons]
+            assert len(remaining_old_joins) >= 1, (
+                "Cannot determine which table to use in the new FROM clause"
+            )
+            new_from_name: str | None = remaining_old_joins[0]
+        else:
+            new_from_name = None
+
+        # All validations passed; now mutate the copied AST atomically.
+        for col in marked_cols_to_clear:
+            col.set("join_mark", False)
+
         new_joins: dict[str, exp.Join] = {}
-        query_from = query.args["from_"]
-
         for table, predicates in joins_ons.items():
-            join_what = old_joins.get(table, query_from).this.copy()
+            join_what = (old_joins[table] if table in old_joins else query_from).this.copy()
             new_joins[join_what.alias_or_name] = exp.Join(
-                this=join_what, on=exp.and_(*predicates), kind="LEFT"
+                this=join_what, on=exp.and_(*predicates), side="LEFT"
             )
 
             for p in predicates:
@@ -1646,22 +1968,45 @@ def eliminate_join_marks(expression: exp.Expr) -> exp.Expr:
                 elif isinstance(parent, exp.Where):
                     parent.pop()
 
-        if query_from.alias_or_name in new_joins:
-            only_old_joins: set[str] = old_joins.keys() - new_joins.keys()
-            assert len(only_old_joins) >= 1, (
-                "Cannot determine which table to use in the new FROM clause"
-            )
-
-            new_from_name = list[str](only_old_joins)[0]
-            query.set("from_", exp.From(this=old_joins[new_from_name].this))
+        if new_from_name is not None:
+            query.set("from_", exp.From(this=old_joins[new_from_name].this.copy()))
 
         if new_joins:
-            for n, j in old_joins.items():  # preserve any other joins
-                if n not in new_joins and n != query.args["from_"].name:
-                    if not j.kind:
+            current_from_alias = query.args["from_"].alias_or_name
+            preserved_joins: list[exp.Join] = []
+            available_lower = {current_from_alias.lower()}
+            for n, j in old_joins.items():  # preserve non-participating joins before LEFT JOINs
+                if n not in new_joins and n.lower() != current_from_alias.lower():
+                    if not j.kind and not j.side:
                         j.set("kind", "CROSS")
-                    new_joins[n] = j
-            query.set("joins", list(new_joins.values()))
+                    preserved_joins.append(j)
+                    available_lower.add(n.lower())
+
+            # Topologically order LEFT JOINs so every table referenced in ON is already in scope
+            pending = list(new_joins.items())
+            ordered_left_joins: list[exp.Join] = []
+            while pending:
+                progressed = False
+                next_pending: list[tuple[str, exp.Join]] = []
+                for name, left_join in pending:
+                    name_lower = name.lower()
+                    on_expr = left_join.args.get("on")
+                    deps = {
+                        c.table.lower()
+                        for c in (on_expr.find_all(exp.Column) if on_expr else ())
+                        if c.table and c.table.lower() != name_lower
+                    }
+                    if deps <= available_lower:
+                        ordered_left_joins.append(left_join)
+                        available_lower.add(name_lower)
+                        progressed = True
+                    else:
+                        next_pending.append((name, left_join))
+                if not progressed:
+                    raise AssertionError("Circular JOIN (+) predicates are not supported")
+                pending = next_pending
+
+            query.set("joins", [*preserved_joins, *ordered_left_joins])
 
     return expression
 
