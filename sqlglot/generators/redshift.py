@@ -425,3 +425,26 @@ class RedshiftGenerator(PostgresGenerator):
             this = f"({this} / POWER(10, {scale.to_py()}))"
 
         return f"(TIMESTAMP 'epoch' + {this} * INTERVAL '1 SECOND')"
+
+    def extract_sql(self, expression: exp.Extract) -> str:
+        if expression.expression and expression.name.upper() in (
+            "ISODOW",
+            "DAYOFWEEKISO",
+            "DOW_ISO",
+        ):
+            return self.dayofweekiso_sql(exp.DayOfWeekIso(this=expression.expression.copy()))
+        return super().extract_sql(expression)
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        # Redshift does not support EXTRACT(ISODOW); derive ISO day of week from 0-based DOW (Sun=0..Sat=6)
+        if not expression.this:
+            return self.func("DAYOFWEEK_ISO")
+        dow = exp.cast(
+            exp.Extract(this=exp.var("DOW"), expression=expression.this.copy()),
+            exp.DType.INT,
+            copy=False,
+        )
+        zero_based_expr = exp.paren(exp.paren(dow + 6, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))

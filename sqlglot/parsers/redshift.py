@@ -98,6 +98,17 @@ class RedshiftParser(PostgresParser):
 
     SUPPORTS_IMPLICIT_UNNEST = True
 
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        extract = super()._build_extract(part, value)
+        if isinstance(part, (exp.Var, exp.Literal)) and part.name.upper() in (
+            "DOW",
+            "DAYOFWEEK",
+            "WEEKDAY",
+            "DW",
+        ):
+            extract.set("zero_based_dow", True)
+        return extract
+
     def _parse_table(
         self,
         schema: bool = False,

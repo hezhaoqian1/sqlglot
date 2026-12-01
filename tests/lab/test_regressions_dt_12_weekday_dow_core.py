@@ -195,6 +195,43 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
             "SELECT DATE_PART(DAYOFWEEKISO, d)",
         )
 
+    def test_b6_postgres_and_redshift_dow_and_isodow(self) -> None:
+        # Postgres native EXTRACT(ISODOW) & DOW normalization for Snowflake/Redshift synonyms
+        self.assertEqual(
+            sqlglot.transpile("SELECT ISODOW(d)", read="duckdb", write="postgres")[0],
+            "SELECT EXTRACT(ISODOW FROM d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT WEEKDAY(d)", read="mysql", write="postgres")[0],
+            "SELECT (EXTRACT(ISODOW FROM CAST(d AS DATE)) - 1)",
+        )
+        for src, sql, expected in (
+            ("snowflake", "SELECT EXTRACT(DAYOFWEEK FROM d)", "SELECT EXTRACT(DOW FROM d)"),
+            ("snowflake", "SELECT DATE_PART(DOW, d)", "SELECT EXTRACT(DOW FROM d)"),
+            ("redshift", "SELECT EXTRACT(DW FROM d)", "SELECT EXTRACT(DOW FROM d)"),
+            ("redshift", "SELECT EXTRACT(WEEKDAY FROM d)", "SELECT EXTRACT(DOW FROM d)"),
+            ("redshift", "SELECT DATE_PART('weekday', d)", "SELECT DATE_PART('dow', d)"),
+            ("redshift", "SELECT DATE_PART(dw, d)", "SELECT DATE_PART('dow', d)"),
+        ):
+            with self.subTest(pg_src=src, sql=sql):
+                self.assertEqual(sqlglot.transpile(sql, read=src, write="postgres")[0], expected)
+
+        # Redshift lacks ISODOW -> emulates ISO day-of-week via 0-based DOW
+        rs_iso1 = "SELECT (((CAST(EXTRACT(DOW FROM d) AS INTEGER) + 6) % 7) + 1)"
+        for src, sql in (
+            ("duckdb", "SELECT ISODOW(d)"),
+            ("postgres", "SELECT EXTRACT(ISODOW FROM d)"),
+            ("postgres", "SELECT DATE_PART('isodow', d)"),
+            ("snowflake", "SELECT EXTRACT(DAYOFWEEKISO FROM d)"),
+            ("spark", "SELECT EXTRACT(DOW_ISO FROM d)"),
+        ):
+            with self.subTest(rs_src=src, sql=sql):
+                self.assertEqual(sqlglot.transpile(sql, read=src, write="redshift")[0], rs_iso1)
+        self.assertEqual(
+            sqlglot.transpile("SELECT DATE_PART(weekday, d)", read="redshift", write="spark")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

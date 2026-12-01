@@ -560,7 +560,20 @@ class PostgresGenerator(generator.Generator):
         return sql + self.seg(post_sql, sep=" " if sql else "") if post_sql else sql
 
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
-        return self.sql(exp.Extract(this=exp.var("DOW"), expression=expression.this))
+        return self.sql(
+            exp.Extract(
+                this=exp.var("DOW"),
+                expression=expression.this.copy() if expression.this else None,
+            )
+        )
+
+    def _native_dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        return self.sql(
+            exp.Extract(
+                this=exp.var("ISODOW"),
+                expression=expression.this.copy() if expression.this else None,
+            )
+        )
 
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
@@ -569,6 +582,7 @@ class PostgresGenerator(generator.Generator):
         part = expression.this
         name = self.DATE_PART_WITH_EXPRESSION
         if isinstance(part, exp.Var):
+            part = self.extract_date_part(part)
             name = "DATE_PART"
             part = exp.Literal.string(part.name.lower())
         return self.func(name, part, expression.expression)
