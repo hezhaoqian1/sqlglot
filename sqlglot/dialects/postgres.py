@@ -51,6 +51,8 @@ class Postgres(Dialect):
     }
 
     TIME_MAPPING = {
+        "am": "%p",
+        "pm": "%p",
         "AM": "%p",
         "id": "%u",  # ISO 8601 1-based day of week (Monday=1..Sunday=7)
         "ID": "%u",  # ISO 8601 1-based day of week (Monday=1..Sunday=7)
@@ -70,6 +72,7 @@ class Postgres(Dialect):
         "FMdy": "%a",
         "FMDD": "%-d",  # - is no leading zero for Python; same for FM in postgres
         "FMDDD": "%-j",  # day of year
+        "FMHH": "%-I",  # 9
         "FMHH12": "%-I",  # 9
         "FMHH24": "%-H",  # 9
         "FMMI": "%-M",  # Minute

@@ -979,11 +979,29 @@ class BigQueryGenerator(generator.Generator):
 
     def timetostr_sql(self, expression: exp.TimeToStr) -> str:
         this = expression.this
+        unwrapped = this.unnest() if this else None
         if isinstance(this, exp.TsOrDsToDatetime):
             func_name = "FORMAT_DATETIME"
         elif isinstance(this, exp.TsOrDsToTimestamp):
             func_name = "FORMAT_TIMESTAMP"
         elif isinstance(this, exp.TsOrDsToTime):
+            func_name = "FORMAT_TIME"
+        elif isinstance(this, exp.TsOrDsToDate):
+            func_name = "FORMAT_DATE"
+        elif (
+            this and this.is_type(exp.DType.DATETIME, exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ)
+        ) or (
+            unwrapped
+            and unwrapped.is_type(exp.DType.DATETIME, exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ)
+        ):
+            func_name = "FORMAT_DATETIME"
+        elif (this and this.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)) or (
+            unwrapped and unwrapped.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
+        ):
+            func_name = "FORMAT_TIMESTAMP"
+        elif (this and this.is_type(exp.DType.TIME, exp.DType.TIMETZ)) or (
+            unwrapped and unwrapped.is_type(exp.DType.TIME, exp.DType.TIMETZ)
+        ):
             func_name = "FORMAT_TIME"
         else:
             func_name = "FORMAT_DATE"

@@ -1197,11 +1197,13 @@ class Dialect(metaclass=_Dialect):
         if isinstance(expression, str):
             return exp.Literal.string(
                 # the time formats are quoted
-                format_time(expression[1:-1], cls.TIME_MAPPING, cls.TIME_TRIE)
+                format_time(expression[1:-1], cls.TIME_MAPPING, cls.TIME_TRIE) or ""
             )
 
         if expression and expression.is_string:
-            return exp.Literal.string(format_time(expression.this, cls.TIME_MAPPING, cls.TIME_TRIE))
+            return exp.Literal.string(
+                format_time(expression.this, cls.TIME_MAPPING, cls.TIME_TRIE) or ""
+            )
 
         return expression
 

@@ -2,11 +2,22 @@ from __future__ import annotations
 
 from sqlglot import exp
 from sqlglot.trie import new_trie
-from sqlglot.dialects.dialect import build_date_delta, build_like
+from sqlglot.dialects.dialect import Dialect, build_date_delta, build_like
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.parsers.hive import build_with_ignore_nulls
 from sqlglot.parsers.spark2 import Spark2Parser, build_as_cast
 from sqlglot.tokens import TokenType
+
+_SUBDAY_UNITS = frozenset(
+    {
+        "HOUR",
+        "MINUTE",
+        "SECOND",
+        "MILLISECOND",
+        "MICROSECOND",
+        "NANOSECOND",
+    }
+)
 
 
 def _build_datediff(args: list) -> exp.Expr:
@@ -27,11 +38,23 @@ def _build_datediff(args: list) -> exp.Expr:
     expression = seq_get(args, 1)
 
     date_part_boundary = None
+    is_subday = False
     if len(args) == 3:
         unit = exp.var(this.name) if this and this.name else this
         this = args[2]
-        if not unit or unit.name.upper() != "WEEK":
+        unit_upper = unit.name.upper() if unit else ""
+        canonical_unit = Dialect.DATE_PART_MAPPING.get(unit_upper, unit_upper)
+        if canonical_unit != "WEEK":
             date_part_boundary = False
+        is_subday = canonical_unit in _SUBDAY_UNITS
+
+    if is_subday:
+        return exp.DateDiff(
+            this=this,
+            expression=expression,
+            unit=unit,
+            date_part_boundary=date_part_boundary,
+        )
 
     return exp.DateDiff(
         this=exp.TsOrDsToDate(this=this) if this else None,

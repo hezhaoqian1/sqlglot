@@ -891,13 +891,13 @@ class SQLiteGenerator(generator.Generator):
                 dow = 1
                 unit = "WEEK"
 
+        def _int_strftime(fmt: str, arg: exp.Expr) -> exp.Expr:
+            return exp.cast(
+                exp.func("STRFTIME", exp.Literal.string(fmt), arg.copy()), exp.DType.INT
+            )
+
         if boundary and expression.this and expression.expression:
             end_expr, start_expr = expression.this, expression.expression
-
-            def _int_strftime(fmt: str, arg: exp.Expr) -> exp.Expr:
-                return exp.cast(
-                    exp.func("STRFTIME", exp.Literal.string(fmt), arg.copy()), exp.DType.INT
-                )
 
             def _trunc_epoch(fmt: str, arg: exp.Expr) -> exp.Expr:
                 return exp.cast(
@@ -965,6 +965,68 @@ class SQLiteGenerator(generator.Generator):
                         _int_strftime("%s", end_expr) - _int_strftime("%s", start_expr), copy=False
                     )
                 )
+
+        if (
+            not boundary
+            and unit == "QUARTER"
+            and expression.this
+            and expression.expression
+            and self.dialect.version >= (3, 46)
+        ):
+            end_expr, start_expr = expression.this, expression.expression
+
+            def _subsec_dt(arg: exp.Expr, *mods: exp.Expr) -> exp.Expr:
+                inner = arg.unnest()
+                if type(inner) is exp.Cast and inner.is_type(*DATETIME_TYPES) and inner.this:
+                    arg = inner.this
+                return exp.Anonymous(
+                    this="DATETIME",
+                    expressions=[arg.copy(), *mods, exp.Literal.string("subsec")],
+                )
+
+            def _months_diff(hi: exp.Expr, lo: exp.Expr) -> exp.Expr:
+                return (_int_strftime("%Y", hi) - _int_strftime("%Y", lo)) * 12 + (
+                    _int_strftime("%m", hi) - _int_strftime("%m", lo)
+                )
+
+            raw_months = _months_diff(end_expr, start_expr)
+            end_dt = _subsec_dt(end_expr)
+            start_dt = _subsec_dt(start_expr)
+            fwd_shift = _subsec_dt(
+                start_expr,
+                exp.DPipe(
+                    this=exp.paren(raw_months.copy(), copy=False),
+                    expression=exp.Literal.string(" months"),
+                ),
+                exp.Literal.string("floor"),
+            )
+            rev_shift = _subsec_dt(
+                end_expr,
+                exp.DPipe(
+                    this=exp.paren(_months_diff(start_expr, end_expr), copy=False),
+                    expression=exp.Literal.string(" months"),
+                ),
+                exp.Literal.string("floor"),
+            )
+            adj = (
+                exp.case()
+                .when(exp.and_(end_dt > start_dt, fwd_shift > end_dt.copy()), exp.Literal.number(1))
+                .when(
+                    exp.and_(end_dt.copy() < start_dt.copy(), rev_shift > start_dt.copy()),
+                    exp.Literal.number(-1),
+                )
+                .else_(exp.Literal.number(0))
+            )
+            return self.sql(
+                exp.paren(
+                    exp.Div(
+                        this=exp.paren(raw_months - adj, copy=False),
+                        expression=exp.Literal.number(3),
+                        typed=True,
+                    ),
+                    copy=False,
+                )
+            )
 
         if unit == "WEEK" and boundary and dow is not None:
             modifiers: tuple[exp.Expr, ...] = (
