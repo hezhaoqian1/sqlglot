@@ -211,6 +211,7 @@ class ClickHouseGenerator(generator.Generator):
     VARIANCE_NAME = "varSamp"
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
+    SUPPORTS_PREWHERE = True
 
     STRING_TYPE_MAPPING: t.ClassVar = {
         exp.DType.BLOB: "String",

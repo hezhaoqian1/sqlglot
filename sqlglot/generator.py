@@ -347,6 +347,9 @@ class Generator:
     # INTERVAL keyword, e.g. ClickHouse's REFRESH EVERY 30 SECOND
     AUTO_REFRESH_BARE_INTERVALS = False
 
+    # Whether PREWHERE is supported natively (e.g. ClickHouse); otherwise merged into WHERE
+    SUPPORTS_PREWHERE = False
+
     # Whether limit and fetch are supported (possible values: "ALL", "LIMIT", "FETCH")
     LIMIT_FETCH = "ALL"
 
@@ -3669,13 +3672,31 @@ class Generator:
         ):
             limit = exp.Fetch(direction="FIRST", count=exp.maybe_copy(limit.expression))
 
+        prewhere = expression.args.get("prewhere")
+        where = expression.args.get("where")
+        if prewhere and prewhere.this is not None and not self.SUPPORTS_PREWHERE:
+            prewhere_sql = ""
+            merged_cond: exp.Expr = (
+                exp.and_(prewhere.this.copy(), where.this.copy(), copy=False, wrap=True)
+                if where and where.this is not None
+                else prewhere.this.copy()
+            )
+            merged_where = exp.Where(this=merged_cond)
+            comments = [*(prewhere.comments or ()), *((where.comments or ()) if where else ())]
+            if comments:
+                merged_where.add_comments(comments)
+            where_sql = self.sql(merged_where)
+        else:
+            prewhere_sql = self.sql(expression, "prewhere")
+            where_sql = self.sql(expression, "where")
+
         return csv(
             *sqls,
             *[self.sql(join) for join in expression.args.get("joins") or []],
             self.sql(expression, "match"),
             *[self.sql(lateral) for lateral in expression.args.get("laterals") or []],
-            self.sql(expression, "prewhere"),
-            self.sql(expression, "where"),
+            prewhere_sql,
+            where_sql,
             self.sql(expression, "connect"),
             self.sql(expression, "group"),
             self.sql(expression, "having"),
