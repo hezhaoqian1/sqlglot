@@ -4514,59 +4514,59 @@ class DuckDBGenerator(generator.Generator):
     def splitpart_sql(self, expression: exp.SplitPart) -> str:
         string_arg = expression.this
         delimiter_arg = expression.args.get("delimiter")
-        part_index_arg = expression.args.get("part_index")
+        raw_part_index = expression.args.get("part_index")
 
-        if delimiter_arg and part_index_arg:
+        if string_arg is not None and delimiter_arg is not None and raw_part_index is not None:
+            part_index_arg: exp.Expr = raw_part_index.copy()
+
             # Handle Snowflake's "index 0 and 1 both return first element" behavior
             if expression.args.get("part_index_zero_as_one"):
                 # Convert 0 to 1 for compatibility
-
                 part_index_arg = exp.Paren(
                     this=exp.case()
-                    .when(part_index_arg.eq(exp.Literal.number("0")), exp.Literal.number("1"))
-                    .else_(part_index_arg)
+                    .when(
+                        part_index_arg.copy().eq(exp.Literal.number("0")), exp.Literal.number("1")
+                    )
+                    .else_(part_index_arg.copy())
                 )
 
             # Use Anonymous to avoid recursion
             base_func_expr: exp.Expr = exp.Anonymous(
-                this="SPLIT_PART", expressions=[string_arg, delimiter_arg, part_index_arg]
+                this="SPLIT_PART",
+                expressions=[string_arg.copy(), delimiter_arg.copy(), part_index_arg.copy()],
             )
             needs_case_transform = False
             case_expr = exp.case().else_(base_func_expr)
 
             if expression.args.get("empty_delimiter_returns_whole"):
                 # When delimiter is empty string:
+                # - Propagate NULL when input or part_index is NULL
                 # - Return whole string if part_index is 1 or -1
                 # - Return empty string otherwise
+                empty_inner = exp.case()
+                null_checks: list[exp.Expr] = []
+                if not string_arg.is_string:
+                    null_checks.append(string_arg.copy().is_(exp.null()))
+                if not raw_part_index.is_int:
+                    null_checks.append(raw_part_index.copy().is_(exp.null()))
+                if null_checks:
+                    empty_inner = empty_inner.when(exp.or_(*null_checks), exp.null())
+
                 empty_case = exp.Paren(
-                    this=exp.case()
-                    .when(
+                    this=empty_inner.when(
                         exp.or_(
-                            part_index_arg.eq(exp.Literal.number("1")),
-                            part_index_arg.eq(exp.Literal.number("-1")),
+                            part_index_arg.copy().eq(exp.Literal.number("1")),
+                            part_index_arg.copy().eq(exp.Literal.number("-1")),
                         ),
-                        string_arg,
-                    )
-                    .else_(exp.Literal.string(""))
+                        string_arg.copy(),
+                    ).else_(exp.Literal.string(""))
                 )
 
-                case_expr = case_expr.when(delimiter_arg.eq(exp.Literal.string("")), empty_case)
+                case_expr = case_expr.when(
+                    delimiter_arg.copy().eq(exp.Literal.string("")), empty_case
+                )
                 needs_case_transform = True
 
-            """
-            Output looks something like this:
-
-            CASE
-            WHEN delimiter is '' THEN
-                (
-                    CASE
-                    WHEN adjusted_part_index = 1 OR adjusted_part_index = -1 THEN input
-                    ELSE '' END
-                )
-            ELSE SPLIT_PART(input, delimiter, adjusted_part_index)
-            END
-
-            """
             return self.sql(case_expr if needs_case_transform else base_func_expr)
 
         return self.function_fallback_sql(expression)

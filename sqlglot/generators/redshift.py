@@ -527,3 +527,20 @@ class RedshiftGenerator(PostgresGenerator):
     def substringindex_sql(self, expression: exp.SubstringIndex) -> str:
         self.unsupported("Redshift does not support SUBSTRING_INDEX.")
         return self.function_fallback_sql(expression)
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        part_index = expression.args.get("part_index")
+        if part_index is not None:
+            sign = 1
+            cur: exp.Expr | None = part_index
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            if cur is not None and cur.is_int and sign * int(cur.to_py()) < 0:
+                self.unsupported("Redshift SPLIT_PART does not support negative part_index.")
+        return super().splitpart_sql(expression)

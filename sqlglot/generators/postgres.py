@@ -1293,3 +1293,49 @@ class PostgresGenerator(generator.Generator):
         return self.func(
             "DATE_PART", exp.Literal.string("epoch"), self.func("TO_TIMESTAMP", this, fmt)
         )
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        idx_val: int | None = None
+        sign = 1
+        cur: exp.Expr | None = part_index
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            idx_val = sign * int(cur.to_py())
+
+        if expression.args.get("part_index_zero_as_one"):
+            if idx_val == 0:
+                return self.func("SPLIT_PART", this, delimiter, exp.Literal.number(1))
+            if idx_val is None:
+                adjusted = (
+                    exp.case()
+                    .when(part_index.copy().eq(0), exp.Literal.number(1))
+                    .else_(part_index.copy())
+                )
+                return self.func("SPLIT_PART", this, delimiter, adjusted)
+        elif idx_val == 0:
+            # Postgres SPLIT_PART raises an error for part_index = 0.
+            null_checks: list[exp.Expr] = []
+            if not this.is_string:
+                null_checks.append(this.copy().is_(exp.null()))
+            if not delimiter.is_string:
+                null_checks.append(delimiter.copy().is_(exp.null()))
+            if not null_checks:
+                return self.sql(exp.Literal.string(""))
+            return self.sql(
+                exp.case().when(exp.or_(*null_checks), exp.null()).else_(exp.Literal.string(""))
+            )
+
+        return self.func("SPLIT_PART", this, delimiter, part_index)

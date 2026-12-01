@@ -1173,14 +1173,12 @@ class SnowflakeGenerator(generator.Generator):
         return self.function_fallback_sql(expression)
 
     def splitpart_sql(self, expression: exp.SplitPart) -> str:
-        # Set part_index to 1 if missing
-        if not expression.args.get("delimiter"):
-            expression.set("delimiter", exp.Literal.string(" "))
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
 
-        if not expression.args.get("part_index"):
-            expression.set("part_index", exp.Literal.number(1))
-
-        return rename_func("SPLIT_PART")(self, expression)
+        delimiter = expression.args.get("delimiter") or exp.Literal.string(" ")
+        part_index = expression.args.get("part_index") or exp.Literal.number(1)
+        return self.func("SPLIT_PART", expression.this, delimiter, part_index)
 
     def uniform_sql(self, expression: exp.Uniform) -> str:
         gen = expression.args.get("gen")
