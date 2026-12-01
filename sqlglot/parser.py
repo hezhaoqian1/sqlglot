@@ -45,6 +45,12 @@ TEXTS_TYPE = t.Union[tuple[str, ...], list[str], t.AbstractSet[str], t.Mapping[s
 
 # Used to detect alphabetical characters and +/- in timestamp literals
 TIME_ZONE_RE: Pattern[str] = re.compile(r":.*?[a-zA-Z\+\-]")
+_FAST_LITERAL_TOKENS: t.Final[frozenset[TokenType]] = frozenset(
+    {TokenType.NUMBER, TokenType.STRING}
+)
+_FAST_LITERAL_DELIMITERS: t.Final[frozenset[TokenType]] = frozenset(
+    {TokenType.COMMA, TokenType.R_PAREN, TokenType.R_BRACKET}
+)
 
 
 def build_var_map(args: BuilderArgs) -> exp.StarMap | exp.VarMap:
@@ -2102,6 +2108,32 @@ class Parser:
         | frozenset(COMPARISON)
         | (_QUANTIFIER_RANGE_TOKENS & frozenset(RANGE_PARSERS))
     )
+    _SET_OP_START_TOKENS: t.ClassVar[frozenset[TokenType]] = (
+        frozenset(SET_OPERATIONS)
+        | frozenset(JOIN_METHODS)
+        | frozenset(JOIN_SIDES)
+        | frozenset(JOIN_KINDS)
+    )
+    _HAS_CUSTOM_JOIN_PARTS: t.ClassVar[bool] = False
+    _FAST_LITERAL_BYPASSED_METHODS: t.ClassVar[frozenset[str]] = frozenset(
+        {
+            "expression",
+            "_parse_atom",
+            "_parse_primary",
+            "_parse_assignment",
+            "_parse_disjunction",
+            "_parse_conjunction",
+            "_parse_comparison",
+            "_parse_bitwise",
+            "_parse_term",
+            "_parse_factor",
+            "_parse_unary",
+        }
+    )
+    _ALLOW_FAST_LITERAL: t.ClassVar[bool] = True
+    _ALLOW_FAST_EXPR_CSV: t.ClassVar[bool] = True
+    _ALLOW_FAST_VALUE_CSV: t.ClassVar[bool] = True
+    _ALLOW_FAST_IN_CSV: t.ClassVar[bool] = True
 
     @classmethod
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
@@ -2165,6 +2197,36 @@ class Parser:
             frozenset(cls.EQUALITY)
             | frozenset(cls.COMPARISON)
             | (cls._QUANTIFIER_RANGE_TOKENS & frozenset(cls.RANGE_PARSERS))
+        )
+        cls._SET_OP_START_TOKENS = (
+            frozenset(cls.SET_OPERATIONS)
+            | frozenset(cls.JOIN_METHODS)
+            | frozenset(cls.JOIN_SIDES)
+            | frozenset(cls.JOIN_KINDS)
+        )
+        cls._HAS_CUSTOM_JOIN_PARTS = any("_parse_join_parts" in base.__dict__ for base in sub_mro)
+        has_custom_csv = any("_parse_csv" in base.__dict__ for base in sub_mro)
+        has_custom_expression = any("_parse_expression" in base.__dict__ for base in sub_mro)
+        cls._ALLOW_FAST_LITERAL = (
+            cls.PRIMARY_PARSERS.get(TokenType.NUMBER) is Parser.PRIMARY_PARSERS[TokenType.NUMBER]
+            and cls.PRIMARY_PARSERS.get(TokenType.STRING)
+            is Parser.PRIMARY_PARSERS[TokenType.STRING]
+            and not any(
+                method in base.__dict__
+                for base in sub_mro
+                for method in cls._FAST_LITERAL_BYPASSED_METHODS
+            )
+        )
+        cls._ALLOW_FAST_EXPR_CSV = (
+            cls._ALLOW_FAST_LITERAL and not has_custom_csv and not has_custom_expression
+        )
+        cls._ALLOW_FAST_VALUE_CSV = cls._ALLOW_FAST_EXPR_CSV and not any(
+            "_parse_value_expression" in base.__dict__ for base in sub_mro
+        )
+        cls._ALLOW_FAST_IN_CSV = (
+            cls._ALLOW_FAST_LITERAL
+            and not has_custom_csv
+            and not any("_parse_select_or_expression" in base.__dict__ for base in sub_mro)
         )
 
     def __init__(
@@ -4298,14 +4360,23 @@ class Parser:
             )
         )
 
-    def _parse_value(self, values: bool = True) -> exp.Tuple | None:
-        def _parse_value_expression() -> exp.Expr | None:
-            if self.dialect.SUPPORTS_VALUES_DEFAULT and self._match(TokenType.DEFAULT):
-                return exp.var(self._prev.text.upper())
-            return self._parse_expression()
+    def _parse_value_expression(self) -> exp.Expr | None:
+        if self._match(TokenType.DEFAULT):
+            return exp.var(self._prev.text.upper())
+        return self._parse_expression()
 
+    def _parse_value(self, values: bool = True) -> exp.Tuple | None:
         if self._match(TokenType.L_PAREN):
-            expressions = self._parse_csv(_parse_value_expression)
+            parse_fn = (
+                self._parse_value_expression
+                if self.dialect.SUPPORTS_VALUES_DEFAULT
+                else self._parse_expression
+            )
+            expressions = (
+                self._parse_expr_csv(parse_fn)
+                if self._ALLOW_FAST_VALUE_CSV
+                else self._parse_csv(parse_fn)
+            )
             self._match_r_paren()
             return self.expression(exp.Tuple(expressions=expressions))
 
@@ -6447,6 +6518,12 @@ class Parser:
     def parse_set_operation(
         self, this: exp.Expr | None, consume_pipe: bool = False, intersect_only: bool = False
     ) -> exp.SetOperation | None:
+        if (
+            not self._HAS_CUSTOM_JOIN_PARTS
+            and self._curr.token_type not in self._SET_OP_START_TOKENS
+        ):
+            return None
+
         start = self._index
         _, side_token, kind_token = self._parse_join_parts()
 
@@ -6530,6 +6607,13 @@ class Parser:
         )
 
     def _parse_set_operations(self, this: exp.Expr | None) -> exp.Expr | None:
+        if not this or (
+            not isinstance(this, exp.SetOperation)
+            and not self._HAS_CUSTOM_JOIN_PARTS
+            and self._curr.token_type not in self._SET_OP_START_TOKENS
+        ):
+            return this
+
         intersect_binds_tighter = self.dialect.INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT
         last_setop: exp.SetOperation | None = None
 
@@ -6576,6 +6660,25 @@ class Parser:
         return this
 
     def _parse_expression(self) -> exp.Expr | None:
+        curr = self._curr
+        curr_tt = curr.token_type
+        if (
+            curr_tt in _FAST_LITERAL_TOKENS
+            and self._ALLOW_FAST_LITERAL
+            and not curr.comments
+            and self._next.token_type in _FAST_LITERAL_DELIMITERS
+        ):
+            lit = exp.Literal(this=curr.text, is_string=curr_tt == TokenType.STRING)
+            lit._meta = {
+                "line": curr.line,
+                "col": curr.col,
+                "start": curr.start,
+                "end": curr.end,
+            }
+            self._advance()
+            self._prev_comments = []
+            return lit
+
         return self._parse_alias(self._parse_assignment())
 
     def _parse_assignment(self) -> exp.Expr | None:
@@ -6860,7 +6963,16 @@ class Parser:
             this = self.expression(exp.In(this=this, unnest=unnest))
         elif self._match_set((TokenType.L_PAREN, TokenType.L_BRACKET)):
             matched_l_paren = self._prev.token_type == TokenType.L_PAREN
-            expressions = self._parse_csv(lambda: self._parse_select_or_expression(alias=alias))
+            parse_fn = (
+                (lambda: self._parse_select_or_expression(alias=True))
+                if alias
+                else self._parse_select_or_expression
+            )
+            expressions = (
+                self._parse_expr_csv(parse_fn)
+                if self._ALLOW_FAST_IN_CSV
+                else self._parse_csv(parse_fn)
+            )
 
             if len(expressions) == 1 and isinstance(query := expressions[0], exp.Query):
                 this = self.expression(
@@ -10052,7 +10164,83 @@ class Parser:
             self._match_r_paren()
         return parse_result
 
+    def _parse_expr_csv(self, parse_method: t.Callable[[], exp.Expr | None]) -> list[exp.Expr]:
+        if not self._ALLOW_FAST_LITERAL:
+            return self._parse_csv(parse_method)
+
+        items: list[exp.Expr] = []
+        tokens = self._tokens
+        size: i64 = self._tokens_size
+        index: i64 = self._index
+
+        while index < size:
+            tok = tokens[index]
+            tt = tok.token_type
+            if tt in _FAST_LITERAL_TOKENS and not tok.comments:
+                next_idx = index + 1
+                if next_idx < size:
+                    next_tok = tokens[next_idx]
+                    next_tt = next_tok.token_type
+                    if next_tt == TokenType.COMMA:
+                        if not next_tok.comments:
+                            lit = exp.Literal(this=tok.text, is_string=tt == TokenType.STRING)
+                            lit._meta = {
+                                "line": tok.line,
+                                "col": tok.col,
+                                "start": tok.start,
+                                "end": tok.end,
+                            }
+                            items.append(lit)
+                            index = next_idx + 1
+                            continue
+                    elif next_tt in _FAST_LITERAL_DELIMITERS:
+                        lit = exp.Literal(this=tok.text, is_string=tt == TokenType.STRING)
+                        lit._meta = {
+                            "line": tok.line,
+                            "col": tok.col,
+                            "start": tok.start,
+                            "end": tok.end,
+                        }
+                        items.append(lit)
+                        self._index = next_idx
+                        self._curr = next_tok
+                        self._next = tokens[next_idx + 1] if next_idx + 1 < size else SENTINEL_NONE
+                        self._prev = tok
+                        self._prev_comments = []
+                        return items
+
+            if index != self._index:
+                self._index = index
+                self._curr = tok
+                self._next = tokens[index + 1] if index + 1 < size else SENTINEL_NONE
+                self._prev = tokens[index - 1]
+                self._prev_comments = []
+
+            parse_result = parse_method()
+            if parse_result is not None:
+                items.append(parse_result)
+
+            if self._curr.token_type != TokenType.COMMA:
+                return items
+
+            self._advance()
+            if self._prev_comments and isinstance(parse_result, exp.Expr):
+                parse_result.add_comments(self._prev_comments)
+                self._prev_comments = []
+            index = self._index
+
+        if index != self._index:
+            self._index = index
+            self._curr = SENTINEL_NONE
+            self._next = SENTINEL_NONE
+            self._prev = tokens[index - 1]
+            self._prev_comments = []
+
+        return items
+
     def _parse_expressions(self) -> list[exp.Expr]:
+        if self._ALLOW_FAST_EXPR_CSV:
+            return self._parse_expr_csv(self._parse_expression)
         return self._parse_csv(self._parse_expression)
 
     def _is_table_query(self) -> bool:
@@ -10066,6 +10254,25 @@ class Parser:
         )
 
     def _parse_select_or_expression(self, alias: bool = False) -> exp.Expr | None:
+        curr = self._curr
+        curr_tt = curr.token_type
+        if (
+            curr_tt in _FAST_LITERAL_TOKENS
+            and self._ALLOW_FAST_LITERAL
+            and not curr.comments
+            and self._next.token_type in _FAST_LITERAL_DELIMITERS
+        ):
+            lit = exp.Literal(this=curr.text, is_string=curr_tt == TokenType.STRING)
+            lit._meta = {
+                "line": curr.line,
+                "col": curr.col,
+                "start": curr.start,
+                "end": curr.end,
+            }
+            self._advance()
+            self._prev_comments = []
+            return lit
+
         if self._is_table_query():
             return self._parse_select()
 
