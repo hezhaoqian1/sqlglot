@@ -1170,12 +1170,14 @@ class TokenizerCore:
 
             if self.tokens and self._comments:
                 self.tokens[-1].comments.extend(self._comments)
+                self._comments = []
                 self._prev_has_comments = True
             return
 
         if not size or self._end:
             if self.tokens and self._comments:
                 self.tokens[-1].comments.extend(self._comments)
+                self._comments = []
                 self._prev_has_comments = True
             return
 
@@ -1228,7 +1230,7 @@ class TokenizerCore:
                             prev_char = ""
                             break
                         text_upper = text.upper()
-                        if text_upper in trie_word_heads:
+                        if not prev_is_param and text_upper in trie_word_heads:
                             current = start
                             col = start - line_start
                             prev_char = ""
@@ -1403,6 +1405,7 @@ class TokenizerCore:
 
         if tokens and self._comments:
             tokens[-1].comments.extend(self._comments)
+            self._comments = []
             self._prev_has_comments = True
 
     def _chars(self, size: int) -> str:
@@ -1468,7 +1471,9 @@ class TokenizerCore:
 
         if tokens and (comments or self._prev_has_comments):
             prev = tokens[-1]
-            if prev.token_type not in self.commands:
+            if prev.token_type not in self.commands and not (
+                len(tokens) >= 2 and tokens[-2].token_type == TokenType.PARAMETER
+            ):
                 sql = self.sql
                 keyword = (
                     f"{sql[prev.start : prev.end + 1]} {sql[self._start : self._current]}".upper()
@@ -1519,8 +1524,11 @@ class TokenizerCore:
         ):
             start = self._current
             count = len(tokens)
+            cmd_comment_count = len(self.tokens[-1].comments)
             self._scan(check_semicolon=True)
             self.tokens = self.tokens[:count]
+            del self.tokens[-1].comments[cmd_comment_count:]
+            self._comments = []
             self._prev_has_comments = bool(self.tokens[-1].comments)
             text = self.sql[start : self._current].strip()
             if text:
@@ -1611,7 +1619,11 @@ class TokenizerCore:
                 return
             if self._scan_comment(word):
                 return
-            if prev_space or single_token or not char:
+            if (prev_space or single_token or not char) and not (
+                self.tokens
+                and self.tokens[-1].token_type == TokenType.PARAMETER
+                and self._char not in single_tokens
+            ):
                 word = word.upper()
                 token_type = self.keywords.get(word)
                 if (
@@ -1988,16 +2000,16 @@ class TokenizerCore:
             elif token_type == TokenType.BIT_STRING:
                 base = 2
             elif token_type == TokenType.HEREDOC_STRING:
-                if self.heredoc_tag_is_identifier:
-                    sql = self.sql
-                    size = self.size
-                    tag_start = self._start + len(start)
-                    end_size = len(end)
-                    pos = tag_start
+                sql = self.sql
+                size = self.size
+                tag_start = self._start + len(start)
+                end_size = len(end)
+                pos = tag_start
 
-                    if sql.startswith(end, tag_start):
-                        tag = ""
-                    else:
+                if sql.startswith(end, tag_start):
+                    tag = ""
+                else:
+                    if self.heredoc_tag_is_identifier:
                         if pos < size and (
                             (c := sql[pos]) == "_"
                             or "a" <= c <= "z"
@@ -2019,34 +2031,26 @@ class TokenizerCore:
                                 self._advance(len(start) - 1)
                             self._add(self.heredoc_string_alternative)
                             return True
-
-                        tag = sql[tag_start:pos]
-
-                    end = f"{start}{tag}{end}"
-                    body_start = pos + end_size
-                    if body_start >= size:
-                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
-                    advance_len = body_start - self._start
-                else:
-                    if self._current + len(start) > self.size:
-                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
-                    self._advance(len(start))
-
-                    if self._chars(len(end)) == end:
-                        if len(end) > 1:
-                            self._advance(len(end) - 1)
-                        tag = ""
                     else:
-                        tag = self._extract_string(
-                            end,
-                            raw_string=True,
-                            raise_unmatched=True,
-                        )
+                        while pos < size and (
+                            (c := sql[pos]) == "_"
+                            or "a" <= c <= "z"
+                            or "A" <= c <= "Z"
+                            or "0" <= c <= "9"
+                            or (ord(c) >= 128 and not c.isspace())
+                        ):
+                            pos += 1
 
-                    end = f"{start}{tag}{end}"
-                    if self._end:
-                        raise TokenError(f"Missing {end} from {self._line}:{self._start}")
-                    advance_len = 1
+                        if not sql.startswith(end, pos):
+                            raise TokenError(f"Missing {end} from {self._line}:{self._start}")
+
+                    tag = sql[tag_start:pos]
+
+                end = f"{start}{tag}{end}"
+                body_start = pos + end_size
+                if body_start >= size:
+                    raise TokenError(f"Missing {end} from {self._line}:{self._start}")
+                advance_len = body_start - self._start
         else:
             return False
 
@@ -2272,6 +2276,8 @@ class TokenizerCore:
                 and (end + 1 >= self.size or sql[end + 1] != delimiter or delimiter not in escapes)
                 # no backslash in the string that would need escape processing
                 and (not (unescaped_sequences or "\\" in escapes) or sql.find("\\", pos, end) == -1)
+                # bare \r advances line count in the slow path
+                and sql.find("\r", pos, end) == -1
             ):
                 newlines = sql.count("\n", pos, end)
                 if newlines:

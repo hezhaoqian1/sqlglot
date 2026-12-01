@@ -167,6 +167,8 @@ class TSQL(Dialect):
 
         KEYWORDS = {
             **tokens.Tokenizer.KEYWORDS,
+            "!<": TokenType.GTE,
+            "!>": TokenType.LTE,
             "CLUSTERED INDEX": TokenType.INDEX,
             "DATETIME2": TokenType.DATETIME2,
             "DATETIMEOFFSET": TokenType.TIMESTAMPTZ,
