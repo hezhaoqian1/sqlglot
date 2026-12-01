@@ -123,9 +123,18 @@ class Expr:
         self._meta: dict[str, t.Any] | None = None
         self._hash: int | None = None
 
-        if not self.is_primitive:
-            for arg_key, value in self.args.items():
-                self._set_parent(arg_key, value)
+        if args and not self.is_primitive:
+            for arg_key, value in args.items():
+                if isinstance(value, Expr):
+                    value.parent = self
+                    value.arg_key = arg_key
+                    value.index = None
+                elif type(value) is list:
+                    for i, v in enumerate(value):
+                        if isinstance(v, Expr):
+                            v.parent = self
+                            v.arg_key = arg_key
+                            v.index = i
 
     @property
     def this(self) -> t.Any:
@@ -852,6 +861,9 @@ class Expression(Expr):
                 node = stack.pop()
                 nodes.append(node)
 
+                if node.is_primitive:
+                    continue
+
                 for v in node.args.values():
                     if isinstance(v, Expr):
                         if v._hash is None:
@@ -863,15 +875,28 @@ class Expression(Expr):
 
             for node in reversed(nodes):
                 hash_ = hash(node.key)
+                args = node.args
+                n_args = len(args)
+
+                if n_args == 0:
+                    node._hash = hash_
+                    continue
+                if n_args == 1:
+                    keys: t.Iterable[str] = args
+                elif n_args == 2:
+                    k1, k2 = args
+                    keys = (k1, k2) if k1 < k2 else (k2, k1)
+                else:
+                    keys = sorted(args)
 
                 if node._hash_raw_args:
-                    for k in sorted(node.args):
-                        v = node.args[k]
+                    for k in keys:
+                        v = args[k]
                         if v:
                             hash_ = hash((hash_, k, tuple(v) if type(v) is list else v))
                 else:
-                    for k in sorted(node.args):
-                        v = node.args[k]
+                    for k in keys:
+                        v = args[k]
                         vt = type(v)
 
                         if vt is list:
@@ -1004,45 +1029,64 @@ class Expression(Expr):
         return meta.get(key, default) if meta is not None else default
 
     def __deepcopy__(self, memo: t.Any) -> Expr:
+        return self.copy()
+
+    def copy(self: E) -> E:
         root = self.__class__()
         stack: list[tuple[Expr, Expr]] = [(self, root)]
+        immutable = _IMMUTABLE_META_TYPES
 
         while stack:
             node, copy = stack.pop()
 
-            if node.comments is not None:
-                copy.comments = deepcopy(node.comments)
-            if node._type is not None:
-                copy._type = deepcopy(node._type)
-            if node._meta is not None:
-                # Positions and flags are immutable, so only other values need a deep copy
-                meta = copy._meta = dict(node._meta)
-                for k, v in meta.items():
-                    if type(v) not in _IMMUTABLE_META_TYPES:
-                        meta[k] = deepcopy(v)
-            if node._hash is not None:
-                copy._hash = node._hash
+            comments = node.comments
+            if comments is not None:
+                copy.comments = comments.copy()
 
+            dtype = node._type
+            if dtype is not None:
+                copy._type = dtype.copy()
+
+            node_meta = node._meta
+            if node_meta is not None:
+                # Positions and flags are immutable, so only other values need a deep copy
+                meta = node_meta.copy()
+                for k, v in meta.items():
+                    if type(v) not in immutable:
+                        meta[k] = deepcopy(v)
+                copy._meta = meta
+
+            h = node._hash
+            if h is not None:
+                copy._hash = h
+
+            if node.is_primitive:
+                copy.args = node.args.copy()
+                continue
+
+            copy_args = copy.args
             for k, vs in node.args.items():
                 if isinstance(vs, Expr):
-                    stack.append((vs, vs.__class__()))
-                    copy.set(k, stack[-1][-1])
+                    child = vs.__class__()
+                    child.parent = copy
+                    child.arg_key = k
+                    copy_args[k] = child
+                    stack.append((vs, child))
                 elif type(vs) is list:
-                    copy.args[k] = []
-
-                    for v in vs:
+                    new_list = vs.copy()
+                    copy_args[k] = new_list
+                    for i, v in enumerate(new_list):
                         if isinstance(v, Expr):
-                            stack.append((v, v.__class__()))
-                            copy.append(k, stack[-1][-1])
-                        else:
-                            copy.append(k, v)
+                            child = v.__class__()
+                            child.parent = copy
+                            child.arg_key = k
+                            child.index = i
+                            new_list[i] = child
+                            stack.append((v, child))
                 else:
-                    copy.args[k] = vs
+                    copy_args[k] = vs
 
         return root
-
-    def copy(self: E) -> E:
-        return deepcopy(self)
 
     def add_comments(self, comments: list[str] | None = None, prepend: bool = False) -> None:
         if self.comments is None:
@@ -1373,11 +1417,19 @@ class Expression(Expr):
         end: int | None = None,
     ) -> E:
         if isinstance(other, Token):
-            meta = self.meta
-            meta["line"] = other.line
-            meta["col"] = other.col
-            meta["start"] = other.start
-            meta["end"] = other.end
+            meta = self._meta
+            if meta is None:
+                self._meta = {
+                    "line": other.line,
+                    "col": other.col,
+                    "start": other.start,
+                    "end": other.end,
+                }
+            else:
+                meta["line"] = other.line
+                meta["col"] = other.col
+                meta["start"] = other.start
+                meta["end"] = other.end
         elif other is not None:
             other_meta = other._meta
             if other_meta:
@@ -1386,11 +1438,19 @@ class Expression(Expr):
                     if k in other_meta:
                         meta[k] = other_meta[k]
         else:
-            meta = self.meta
-            meta["line"] = line
-            meta["col"] = col
-            meta["start"] = start
-            meta["end"] = end
+            meta = self._meta
+            if meta is None:
+                self._meta = {
+                    "line": line,
+                    "col": col,
+                    "start": start,
+                    "end": end,
+                }
+            else:
+                meta["line"] = line
+                meta["col"] = col
+                meta["start"] = start
+                meta["end"] = end
         return self
 
     def as_(
