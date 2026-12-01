@@ -1691,3 +1691,90 @@ class SingleStoreGenerator(MySQLGenerator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        if position is not None:
+            sign = 1
+            cur: exp.Expr | None = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val != 1:
+                self.unsupported(
+                    "SingleStore REGEXP_REPLACE does not support the position parameter."
+                )
+
+        occ_val: int | None = None
+        if occurrence is not None:
+            sign = 1
+            cur = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val not in (0, 1):
+                self.unsupported(
+                    "SingleStore REGEXP_REPLACE does not support the occurrence parameter."
+                )
+
+        if occurrence is not None:
+            want_global = occ_val == 0
+        else:
+            want_global = not bool(expression.args.get("single_replace"))
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        params_out: exp.Expr | None
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_mod.name:
+                if ch in ("c", "i", "g"):
+                    if ch in translated:
+                        translated.remove(ch)
+                    translated.append(ch)
+                else:
+                    unsupported_flags.append(ch)
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in SingleStore REGEXP_REPLACE."
+                )
+            if occ_val == 1 and "g" in translated:
+                translated.remove("g")
+            elif want_global and "g" not in translated:
+                translated.append("g")
+            params_out = exp.Literal.string("".join(translated)) if translated else None
+        elif modifiers is None:
+            params_out = exp.Literal.string("g") if want_global else None
+        else:
+            if not isinstance(unwrapped_mod, exp.Null) and (want_global or occ_val == 1):
+                self.unsupported(
+                    "SingleStore REGEXP_REPLACE cannot adjust global/single-replace flag on non-literal modifiers."
+                )
+            params_out = modifiers
+
+        repl_out = replacement if replacement is not None else exp.Literal.string("")
+        return self.func("REGEXP_REPLACE", this, pattern, repl_out, params_out)

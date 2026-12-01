@@ -1292,3 +1292,75 @@ class MySQLGenerator(generator.Generator):
             .when(eff_idx.copy() > 0, _extract_part(eff_idx.copy(), True))
             .else_(_extract_part(eff_idx.copy(), False))
         )
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        params_out: exp.Expr | None
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_mod.name:
+                if ch == "g":
+                    has_g = True
+                    continue
+                if ch == "s":
+                    mapped = "n"
+                elif ch in ("c", "i", "m", "n", "u"):
+                    mapped = ch
+                else:
+                    unsupported_flags.append(ch)
+                    continue
+                if mapped in translated:
+                    translated.remove(mapped)
+                translated.append(mapped)
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in MySQL REGEXP_REPLACE."
+                )
+            params_out = exp.Literal.string("".join(translated)) if translated else None
+        else:
+            if (
+                unwrapped_mod is not None
+                and not isinstance(unwrapped_mod, exp.Null)
+                and occurrence is None
+                and expression.args.get("single_replace")
+            ):
+                self.unsupported(
+                    "MySQL REGEXP_REPLACE cannot determine global/single-replace mode from non-literal modifiers."
+                )
+            params_out = modifiers
+
+        occ_out = occurrence
+        if occ_out is None and expression.args.get("single_replace") and not has_g:
+            occ_out = exp.Literal.number(1)
+
+        repl_out = replacement if replacement is not None else exp.Literal.string("")
+        args: list[exp.Expr | None] = [this, pattern, repl_out]
+        if params_out is not None:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out if occ_out is not None else exp.Literal.number(0),
+                    params_out,
+                ]
+            )
+        elif occ_out is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occ_out])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_REPLACE", *args)

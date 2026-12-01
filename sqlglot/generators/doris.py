@@ -6,6 +6,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import (
     approx_count_distinct_sql,
     property_sql,
+    regexp_replace_sql,
     rename_func,
     time_format,
     weekstart_unit_to_str,
@@ -703,3 +704,6 @@ class DorisGenerator(MySQLGenerator):
                 return self.func("SPLIT_PART", this, delimiter, adjusted)
 
         return self.func("SPLIT_PART", this, delimiter, part_index)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        return regexp_replace_sql(self, expression)
