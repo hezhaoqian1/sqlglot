@@ -1,7 +1,7 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `924d7e5` — **169 local commits**, local-only — NEVER `git push`; full `unittest` **`2,347/2,347` OK**)
-**Last Updated**: 2026-12-01 23:20 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `30eafa2` — **177 local commits**, local-only — NEVER `git push`; full `unittest` **`2,370/2,370` OK**)
+**Last Updated**: 2026-12-02 01:36 +08:00
 
 ---
 
@@ -36,28 +36,36 @@
     - `5f9486a`（`TR-3`，3 文件，`2,339/2,339` OK）：`eliminate_semi_and_anti_joins`（`RIGHT SEMI/ANTI`、后接 `RIGHT/FULL` 外连接、`USING`、`copy=False`）、`eliminate_full_outer_join`（`NATURAL` 防崩、前置连接链、`DISTINCT -> UNION`、聚合/分组/窗口/`QUALIFY`/`ORDER BY` 派生表包裹与 `AggFunc` 别名防撞、`FULL + RIGHT` 告警）、`eliminate_join_marks`（原子校验与 3 表环状 `(+)` 拒检、自底向上遍历、修 `FROM` 别名重复 `CROSS JOIN`、`side="LEFT"`、大小写不敏感与拓扑排序，修正 `tests/test_transforms.py:273`）。
     - `461364e`（`TR-4`，3 文件，`2,344/2,344` OK）：`unnest_generate_date_array_using_recursive_cte`（无列别名 `AS d`、负步长、反序/动态边界 `WHERE` 锚点、0 步长/嵌套 CTE 报错、CTE 防撞）、`unnest_generate_series`（保 `AS t(n)` 引号）、`unnest_with_offset`（无表别名 `WITH OFFSET` 0 基对齐）、`unnest_to_explode`（多数组 `WITH ORDINALITY`、外/依赖连接保护）、`explode_projection_to_unnest`（`bracket.set("offset", 0)` 修正 `tests/dialects/test_bigquery.py:1592,1596` `SAFE_OFFSET(0)`、1/2 别名与 `EXPLODE_OUTER` 告警）。
     - `924d7e5`（`TR-5`，5 文件，`2,347/2,347` OK）：`move_ctes_to_top_level`（限定外层 CTE 归属修 `ValueError`、分离已占 CTE 名与预填充全局保留名、`_has_outer_table_ref` 防劫持外层基表与兄弟 CTE）、Hive `EXPRESSIONS_WITHOUT_NESTED_CTES` 替换死类 `exp.SetOperation` 为 `Union/Intersect/Except`、T-SQL `set_operations` 顶层提升 `_generated_dates`、分区转换保 Spark/Presto 目录顺序与 Iceberg 变换并修 CTAS/`Constraint`/`copy=False`、`canonicalize.ensure_bools` 新增 `_unwrap_parens`（绝不拆 `Subquery`）并覆盖 `Qualify`/`Join.on`。
+    - `6042879`（`docs(lab)`，2 文件）：在 `HOURLY_BRIEF.md` 写入 `TR-1`–`TR-5` 汇总表（§0a）并同步 `MEMORY.md`。
+  - **`STR-1b`–`STR-3b`（跨方言字符串 / 正则函数转写加固 7 批小提交，0 处改原生测试，全部经 `766f0a09` 评审 `APPROVE` + 全量 `unittest` 过；汇总表见 `HOURLY_BRIEF.md` §0b）**：
+    - `db0ff67`（`STR-1b`，5 文件，`2,350/2,350` OK）：Doris/StarRocks `REGEXP_EXTRACT`（及 StarRocks `REGEXP_EXTRACT_ALL`）第 3 参归入 `group`，实现自发现 `regexpextract_sql`/`regexpextractall_sql`（强制 3 参 + `@unsupported_args`），脱离 `MySQLGenerator`。
+    - `60c9dfc`（`STR-1c`，6 文件，`2,353/2,353` OK）：Oracle 2–6 参 / MySQL 2–5 参 `REGEXP_SUBSTR` 解析为 `exp.RegexpExtract`（超参保 `Anonymous`、`typing/mysql.py` 标 `VARCHAR`），自发现 `regexpextract_sql` 完成 `'n'`<->`'s'`/Postgres `'n'->'m'` 标志翻译、`'e'` 组处理、`position`/`occurrence` 补 `1`、`Paren`/`ByteString` 解包。
+    - `f60eb0d`（`STR-1d`，6 文件，`2,356/2,356` OK）：Redshift/SingleStore/BigQuery/Exasol 全面替换错乱 `rename_func` 为自发现 `regexpextract_sql`（修 Redshift `position=0`/6 参崩与 `'e'` 标志、SingleStore `'i'` 塞 `position` 崩与误告警、BigQuery `occurrence`/`group=None` 全匹配告警 + `parsers/bigquery.py` 解包、Exasol 4 参上限）。
+    - `e11830f`（`STR-2a`，6 文件，`2,359/2,359` OK）：BigQuery（走 `FUNCTIONS` 保 `SAFE.SUBSTR` `ORIGINAL_NAME_META_KEY`）/Oracle/Hive（含 Spark/Databricks）`SUBSTR`/`SUBSTRING` 标 `zero_start=True`；DuckDB & SQLite 实现非破坏 `substring_sql`（修 `copy=False` `.parent` 篡改、`0 -> 1`、负长 `-> 0`），DuckDB 2.0.1 & SQLite 3.53.1 实测全过。
+    - `7a85da9`（`STR-2b`，5 文件，`2,363/2,363` OK）：MySQL/Doris/StarRocks/SingleStore、Presto/Trino/Athena、Postgres/Redshift、T-SQL/Fabric 实现自发现 `substring_sql`（`zero_start` `0 -> 1`、Postgres/Redshift/T-SQL 负 `start -> LENGTH(s) + 1 + start` 与负长 `-> 0`、T-SQL 补第 3 参 `LEN(this)` 与 `start >= 1` 钳位）。
+    - `0da7fcd`（`STR-3a`，6 文件，`2,366/2,366` OK）：DuckDB/Postgres/Presto/Trino/Athena/Snowflake 实现 `substringindex_sql`（Redshift 显式告警回退）：DuckDB 动态分隔符用 `LIST_REDUCE(..., LAMBDA ...)` 避开 `string_agg` 非常量 `BinderException`（含大小写不敏感防变量捕获、`DPipe` 二元括号、子查询告警）；Postgres `(STRING_TO_ARRAY(...))[...]` + NULL/0/空串保护；DuckDB 2.0.1 22 组矩阵全过。
+    - `30eafa2`（`STR-3b`，5 文件，`2,370/2,370` OK）：SQLite 实现自发现 `left_sql`/`right_sql`/`repeat_sql`/`space_sql`/`pad_sql`（基于 `SUBSTRING`、`MAX(0, ...)`、`REPLACE(HEX(ZEROBLOB(n)), '00', s)`，处理 `negative_length_returns_empty`、`RIGHT(..., 0)`、`ZEROBLOB(NULL) == ''`、空填充、Unicode、`||` 优先级高于 `+`），同步修复 `DuckDBGenerator._left_right_sql`、`PostgresGenerator._left_right_sql`、`Generator.space_sql` 的 `copy=False` `.parent` 篡改；SQLite 3.53.1 vs DuckDB 2.0.1 全矩阵实测 100% 一致。
 
-### 2. 当前会话状态与常驻子代理（2026-12-01 23:20）
-- **工作区**：干净（无未提交代码改动）；全量纯 Python `unittest` **`2,347/2,347` OK**；本地提交不推送（等 GitHub 登录恢复后再推）。
+### 2. 当前会话状态与常驻子代理（2026-12-02 01:36）
+- **工作区**：干净（仅待提本次 `docs(lab)` 2 文件）；全量纯 Python `unittest` **`2,370/2,370` OK**；本地提交不推送（等 GitHub 登录恢复后再推）。
 - **活跃子代理（均使用 `Model="inherit"`，遵循 `SUBAGENT_POLICY.md` 长期复用）**：
-  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `766f0a09-bfe6-4783-8cd6-a334e0ee03bd`（已连续审查 `DT-13a/b/c`、`STR-1a`、`TR-1`–`TR-5`，每轮均抓出实库级真 bug，持续复用）。
+  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `766f0a09-bfe6-4783-8cd6-a334e0ee03bd`（已连续审查 `DT-13a/b/c`、`STR-1a`–`STR-3b`、`TR-1`–`TR-5`，多次抓出 DuckDB 大小写不敏感 lambda 捕获、`BigQuery` `group=None`、`STR-1c` 超参等真实库问题，持续复用）。
   - `Transforms Audit Researcher` (`research`, `Model="inherit"`): `57d1231f-a1a7-429e-a69d-18de9d8f32f7`（已完成 `sqlglot/transforms.py` 全量 21 项审计，待命复用）。
-- **新增待办线索（来自审查）**：
+- **新增待办线索（来自审查与专题规划）**：
+  - `STR-3c`：`SPLIT_PART` 负索引/0 索引（Postgres/DuckDB/Snowflake/Presto/BigQuery/MySQL/SQLite）与 `INSTR`/`LOCATE`/`CHARINDEX`（`position`/`occurrence` 跨方言对齐）。
   - MySQL / Redshift / StarRocks 的 `SetOperation` 尚未挂载 `unnest_generate_date_array_using_recursive_cte`（`UNION ALL` + `GENERATE_DATE_ARRAY` 仍可能产双 `WITH`）。
   - `sqlglot/generators/teradata.py:96-98`（`StrToDate` `format=None` 时输出未加引号的 `FORMAT None`）。
 
 ### 3. 踩过的坑（务必避开）
 - **PowerShell 5.1 与测试命令**：**不能用 `&&`**（用 `; if ($?) { ... }`），多行 commit message 用 `@'...'@ | git commit -F -`；跑测试必须用 `.venv\Scripts\python.exe -m unittest`，**绝不能用 `discover -s tests`**（会把 `tests/` 放入 `sys.path[0]`，导致 `tests/sqlglot/` 遮蔽真正的 `sqlglot` 包）。
-- **提交纪律与红线**：每次提交严格 **≤5–6 个文件**；禁止改动上游保守断言（仅真实库实测确错时单处修正并附证据）；严禁 `# type: ignore`、`typing.Protocol`、在 `tests/lab/` 中继承 `Parser`/`Tokenizer`/`Generator`/`Expr`（mypyc 约束）；`copy=False` 下生成器绝不可原地修改输入 AST。
-- **DuckDB 2.0.1 陷阱**：`EXTRACT(YEAR|QUARTER FROM CAST(NULL AS DATE|TIMESTAMP))` 会折叠成 `DOUBLE` 崩 `MAKE_DATE`；`EXTRACT(NANOSECOND FROM '...')` 先转 `TIMESTAMP` 会静默截断纳秒且 `TIME -> TIMESTAMP_NS` 崩溃；`TIMEZONE_PATTERN` 必须覆盖 `Z`/`UTC` 否则 `TIMESTAMP_TRUNC(..., zone)` 错一天。
-- **方言与引脚陷阱**：Redshift 无 `EXTRACT(ISODOW)` / `DATE_PART('isodow')`（需 `DOW` 算术模拟）；Snowflake `@s/a--b` 为上游刻意引脚（`test_snowflake.py:3859`），切勿截断；`exp.DataType` 无 `TIMESTAMP_TYPES` 常量（需显式枚举 `DType` 元组）；`Expr.unnest()` 会同时拆 `Paren` 和 `Subquery`，仅拆括号务必显式判 `isinstance(..., exp.Paren)`。
+- **提交纪律与红线**：每次提交严格 **≤5–6 个文件**；禁止改动上游保守断言（仅真实库实测确错时单处修正并附证据）；严禁 `# type: ignore`、`typing.Protocol`、在 `tests/lab/` 中继承 `Parser`/`Tokenizer`/`Generator`/`Expr`（mypyc 约束）；`copy=False` 下生成器绝不可原地修改输入 AST；优先使用自发现 `<expr>_sql`（切忌父类 `TRANSFORMS` 遮蔽子类 MRO）。
+- **DuckDB 2.0.1 陷阱**：`EXTRACT(YEAR|QUARTER FROM CAST(NULL AS DATE|TIMESTAMP))` 会折叠成 `DOUBLE` 崩 `MAKE_DATE`；`EXTRACT(NANOSECOND FROM '...')` 先转 `TIMESTAMP` 会静默截断纳秒且 `TIME -> TIMESTAMP_NS` 崩溃；`TIMEZONE_PATTERN` 必须覆盖 `Z`/`UTC`；`ARRAY_TO_STRING(arr, delim)` 对动态 `delim` 抛 `string_agg must be a constant expression`（需改 `LIST_REDUCE(..., LAMBDA ...)`）；DuckDB lambda 内标识符查找**大小写不敏感**且拒绝子查询；1 基 `exp.Bracket` 必须传 `offset=1`。
+- **SQLite 3.53.1 陷阱**：`SUBSTRING(s, 0)` 返回完整 `s`（非 `''`）；`ZEROBLOB(NULL)` 返回 `''`（非 `NULL`）；`||` 运算符优先级高于 `+`（`1 + 2 || 'x'` 算成 `3`，二元操作数必须加括号）；`exp.Div(..., typed=True)` 才生成纯整数除法（默认 `typed=False` 会生成 `CAST(... AS REAL) / ...`）；`exp.Neg(a + b)` 生成 `-a + b`、`-(-a)` 需防 `--a` 注释。
+- **方言与引脚陷阱**：BigQuery 需放入 `FUNCTIONS`（非 `FUNCTION_PARSERS`）才能保留 `ORIGINAL_NAME_META_KEY`（`SAFE.SUBSTR` 引脚）；Postgres 对函数结果取下标必须加括号 `(STRING_TO_ARRAY(...))[...]` 且 `STRING_TO_ARRAY(s, NULL)`/`GREATEST(1, NULL)` 不传播 `NULL`；Redshift 无 `EXTRACT(ISODOW)` / `STRING_TO_ARRAY`；Snowflake `@s/a--b` 为上游刻意引脚（`test_snowflake.py:3859`）；`Expr.unnest()` 会同时拆 `Paren` 和 `Subquery`，仅拆括号务必显式判 `isinstance(..., exp.Paren)` 并检查 `is not None`。
 
 ### 4. 下一步打算做什么
-1. **继续主线：跨方言字符串与正则函数转写（`STR-*` 专题，每批 ≤6 文件，全部 DuckDB 2.0.1 / SQLite 3.53.1 实库验证）**：
-   - `STR-1b`：Oracle / MySQL `REGEXP_SUBSTR` 解析为 `exp.RegexpExtract` 及跨方言生成（注意 MySQL 5 参无捕获组告警，Oracle 6 参）；
-   - `STR-2`：`SUBSTR`/`SUBSTRING` 0 索引（BigQuery/Oracle/Hive/Spark -> DuckDB/SQLite/Postgres/T-SQL/MySQL）与负索引语义差异（Postgres/T-SQL 虚拟坐标 vs 末尾倒数）及 DuckDB `substring_sql` `copy=False` 防篡改；
-   - `STR-3`：`SUBSTRING_INDEX`（MySQL/Spark -> DuckDB/Postgres/SQLite/Snowflake/BigQuery）、SQLite 缺失字符串函数（`LEFT`/`RIGHT`/`LPAD`/`RPAD`/`SPLIT_PART` 含负索引对齐）。
-2. **小收尾队列**：MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH`、Teradata `StrToDate(format=None)`、`PAR-18`（Dremio 崩溃）、`OPT-QUAL-1`/`OPT-QUAL-2`、Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
+1. **`STR-3c`**：`SPLIT_PART` 负索引/0 索引跨方言语义对齐 + `INSTR`/`LOCATE`/`CHARINDEX`（`position`/`occurrence`）实库对齐。
+2. **高优先收尾队列**：MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH` + Teradata `StrToDate(format=None)` → `OPT-QUAL-1`/`OPT-QUAL-2` → `PAR-18`（Dremio 崩溃）→ Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
 
 ### 5. 测试、门禁与基准命令（Windows PowerShell，根目录 `D:\oss-labs\sqlglot`）
 ```powershell

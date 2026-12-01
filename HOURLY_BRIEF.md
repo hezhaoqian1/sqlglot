@@ -1,6 +1,6 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-12-01 23:20 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `924d7e5` — **169 local commits**, full `unittest` **`2,347/2,347` OK**)
+**Updated**: 2026-12-02 01:36 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `30eafa2` — **177 local commits**, full `unittest` **`2,370/2,370` OK**)
 
 ---
 
@@ -48,16 +48,33 @@
 
 ---
 
-## 0b. Commits #105–#169 阶段增量摘要（均经只读审查 `APPROVE` + 全量 `unittest` 通过）
+## 0b. 跨方言字符串 / 正则函数修复汇总表（`STR-1a`–`STR-3b`，实测 DuckDB 2.0.1 & SQLite 3.53.1）
+
+> 本轮聚焦用户跨方言迁移中最高频的正则捕获组错位、`SUBSTR` 0/负索引静默算错、`SUBSTRING_INDEX` 与 SQLite 字符串函数崩溃问题，完成 **8 个独立小提交**（每批 ≤6 文件，0 处改动上游测试，全部经 `766f0a09` 评审 `APPROVE` + 静态/AST 门禁 + 全量 `unittest` 通过）。
+
+| Commit | 涉及方言 | 函数 / 语法 | 原来怎么悄悄算错或崩溃 | 修复与真实库验证结果 |
+| :--- | :--- | :--- | :--- | :--- |
+| `9a3dcf7` *(STR-1a, 5 文件)* | Postgres / Redshift → 全方言 | Postgres POSIX `SUBSTRING(s FROM pat)`、`E'...'`、`SIMILAR ... ESCAPE`、`REGEXP_SUBSTR` | Postgres 正则 `SUBSTRING` 未解析为 `RegexpExtract`，Redshift 误继承 Postgres `SUBSTRING` 语义，Redshift `'e'` 标志捕获组错位 | 完整解析 POSIX/SQL:2003 正则形式、隔离 Redshift，实现 `PostgresGenerator.regexpextract_sql`（等价转 `SUBSTRING(... FROM ...)` 或 PG 15+ `REGEXP_SUBSTR`）（`2,326/2,326` OK） |
+| `db0ff67` *(STR-1b, 5 文件)* | Doris / StarRocks ↔ 全方言 | `REGEXP_EXTRACT(s, pat, grp)` / `REGEXP_EXTRACT_ALL` | 第 3 参被误解析为 `position` 而非 `group`，且继承 `MySQLGenerator` 导致转写丢第 3 参或参数错位 | 解析经 `build_regexp_extract` 归入 `group`，实现自发现 `regexpextract_sql` / `regexpextractall_sql`（必填 3 参 + `@unsupported_args`）并脱离 `MySQLGenerator`（`2,350/2,350` OK） |
+| `60c9dfc` *(STR-1c, 6 文件)* | Oracle / MySQL ↔ 全方言 | `REGEXP_SUBSTR`（Oracle 2–6 参 / MySQL 2–5 参） | 未解析为 `exp.RegexpExtract`；Oracle/MySQL `'n'`（dotall）与标准 `'s'` 及 Postgres `'n'`（换行敏感）互译反转；Snowflake/Redshift `'e'` 标志错传；MySQL 非 0 捕获组静默丢失 | 解析 2–6 / 2–5 参为 `exp.RegexpExtract`（超参保 `Anonymous`、`typing/mysql.py` 标 `VARCHAR`），自发现 `regexpextract_sql` 完成标志互译、`'e'` 组处理、`position`/`occurrence` 补 `1` 及 `Paren`/`ByteString` 解包（`2,353/2,353` OK） |
+| `f60eb0d` *(STR-1d, 6 文件)* | Redshift / SingleStore / BigQuery / Exasol | `REGEXP_SUBSTR` / `REGEXP_EXTRACT` | `rename_func` 模板把位置参数全打乱：Redshift 产 `position=0` 崩溃/漏 `'e'` 标志/超 5 参崩；SingleStore 把 `'i'` 塞进 `position` 崩溃并误报 `group=0`；BigQuery 把 `occurrence` 当 `position` 且漏报全匹配省略 `group`；Exasol 泄露 `group`/`parameters` 产非法 6 参 | 四方言全面改用自发现 `regexpextract_sql`（+ `BigQueryParser` `Paren`/`ByteString` 解包），准确处理捕获组、`'e'` 标志、4 参上限与 `UnsupportedError` 告警（`2,356/2,356` OK） |
+| `e11830f` *(STR-2a, 6 文件)* | BigQuery / Oracle / Hive / Spark / Databricks → **DuckDB / SQLite** | `SUBSTR` / `SUBSTRING`（0 索引与负长度） | BigQuery/Oracle/Hive/Spark 的 `SUBSTR(s, 0, n)` 视为从第 1 字符起取 `n` 个，直传 DuckDB/SQLite 少取 1 字符或行为错位；`DuckDBGenerator.substring_sql` 在 `copy=False` 下原地篡改 AST `.parent` | 源方言标 `zero_start=True`（BigQuery 放 `FUNCTIONS` 保 `SAFE.SUBSTR` 引脚）；DuckDB/SQLite 实现非破坏 `substring_sql`（解包 `Paren`、`0 -> 1`、负长 `-> 0`）；DuckDB 2.0.1 & SQLite 3.53.1 实测全过（`2,359/2,359` OK） |
+| `7a85da9` *(STR-2b, 5 文件)* | 跨方言 → **MySQL / Doris / StarRocks / SingleStore / Presto / Trino / Athena / Postgres / Redshift / T-SQL / Fabric** | `SUBSTR` / `SUBSTRING`（0 索引、负起始与 T-SQL 必填 3 参） | MySQL/Presto/Postgres/T-SQL 均忽略 `zero_start=True`；Postgres/Redshift/T-SQL 负 `start` 采用虚拟坐标而非从末尾倒数（`SUBSTR('abcde', -2)` 静默截断错误）；T-SQL 2 参 `SUBSTRING` 触发 `Msg 174` 崩溃、负长度触发 `Msg 537` 崩溃 | 四族方言实现自发现 `substring_sql`：`zero_start` 修正 `0 -> 1`；Postgres/Redshift/T-SQL 负起始转为 `LENGTH(s) + 1 + start`、负长归 `0`；T-SQL 自动补第 3 参 `LEN(this)` 并下限钳位 `>= 1`（`2,363/2,363` OK） |
+| `0da7fcd` *(STR-3a, 6 文件)* | MySQL / Spark / Hive / ClickHouse / Doris / StarRocks → **DuckDB / Postgres / Redshift / Presto / Trino / Athena / Snowflake** | `SUBSTRING_INDEX(s, delim, count)` | 目标库全无 `SUBSTRING_INDEX` 直接崩溃；DuckDB 动态分隔符若用 `ARRAY_TO_STRING` 触发 `string_agg` 非常量 `BinderException`；Postgres 下标缺括号报错且 `STRING_TO_ARRAY(s, NULL)`/`GREATEST(1, NULL)` 违背 NULL 传播 | DuckDB 字面量走 `ARRAY_TO_STRING(STR_SPLIT(...)[1:c]/[c:])`，动态分隔符改用 `LIST_REDUCE(..., LAMBDA ...)`（大小写不敏感防变量捕获、二元分隔符补括号、子查询告警）；Postgres `(STRING_TO_ARRAY(...))[...]` + NULL/0/空串保护；Redshift 显式回退告警；Presto `ARRAY_JOIN(SLICE(SPLIT(...)))`；Snowflake 0 基 `ARRAY_SLICE`；DuckDB 2.0.1 22 组矩阵全过（`2,366/2,366` OK） |
+| `30eafa2` *(STR-3b, 5 文件)* | 跨方言 → **SQLite**（+ DuckDB / Postgres / Base `copy=False`） | `LEFT` / `RIGHT` / `REPEAT` / `SPACE` / `LPAD` / `RPAD` | 6 个函数在 SQLite 3.53.1 全报 `OperationalError: no such function`；SQLite `SUBSTRING(s, 0)` 返回整串、`ZEROBLOB(NULL)` 返回 `''` 非 `NULL`、`\|\|` 优先级高于 `+`；`DuckDB`/`Postgres._left_right_sql` 与 `Generator.space_sql` 在 `copy=False` 下破坏输入 AST `.parent` | SQLite 实现 5 个自发现方法：精确区分 `negative_length_returns_empty`、`RIGHT(..., 0)` 保护、`-n` 防 `--a` 注释、基于 `REPLACE(HEX(ZEROBLOB(n)), '00', s)` 的 `REPEAT`/`SPACE`/`LPAD`/`RPAD`（含空填充/多字符/Unicode/优先级保护）及 3 处 `copy=False` 修复；SQLite 3.53.1 vs DuckDB 2.0.1 全矩阵实测 100% 一致（`2,370/2,370` OK） |
+
+---
+
+## 0c. Commits #105–#177 阶段增量摘要（均经只读审查 `APPROVE` + 全量 `unittest` 通过）
 
 - **优化器语义修复（#105–#111）**：`31f6c82`（`eliminate_joins` 要求单射等值且无 `COLLATE` 覆盖）、`8d76d66` / `c5437fb` / `4df28d7`（`ORDER BY`/`GROUP BY`/`DISTINCT ON` 常量位置序号防折叠/防内联/保留包裹）、`cb6a79c`（未知连接键类型安全回退与 `PIVOT` 别名类型传播）。
 - **数组与 JSON 跨方言语义修复（#115–#130）**：`4d9aeb9`（BigQuery 动态 `OFFSET`/负 `SAFE_OFFSET`/链式下标）、`26977d1`（`ARRAY_SLICE` 边界对齐）、`419ee7f`（0 基 `ARRAY_POSITION`/`ARRAYS_OVERLAP`）、`409104f`（`LEFT JOIN UNNEST` 与 0 基 `WITH OFFSET`）、`3ad9b83` / `603824f` / `2e2d35f` / `6bd6c97` / `75cdac1` / `76367ef` / `0fdd37e`（BigQuery/Snowflake/SQLite/DuckDB/Postgres JSON 类型提取、`TRY_PARSE_JSON`、`OBJECT_AGG` + `FILTER`、非数组 `ARRAY_SIZE -> NULL`、SQLite `TO_JSON` SQL `NULL` 保留）、`9a536ec`（`GenerateSeries` 负/动态步长边界）、`01af330`（`TYPE_LITERAL_PARSERS` 优先级与 JSON 链式类型）、`653f1bd`（`annotate_types` 保留 1 基下标偏移）、`943081b`（`unnest_to_explode` 两阶段原子化）、`3fd4661`（消除 DuckDB `copy=False` AST 篡改与全局 `MAX_BIT_POSITION` 污染）。
 - **四类深水区审计修复（#144–#148）**：`cd09b79`（优化器非确定性函数与 `TABLESAMPLE` 语义保护）、`19de988`（非 ClickHouse 方言 `PREWHERE` 并入 `WHERE`，含单处实测确错断言修正 `test_clickhouse.py:495`）、`cfa2f71`（`QUALIFY`/`DISTINCT ON` 子句保留 + `FETCH`/`LIMIT` 选项与 `MERGE BY SOURCE` 告警）、`ee36819`（分词器 ClickHouse `$` heredoc、`EXPLAIN` 注释、`$param` 关键字粘连、T-SQL `!<`/`!>`、`\r` 快路径）、`895a8dd`（`MappingSchema` 缓存隔离、`exp.DataType` 深拷贝、`no_identify` `try...finally`、`TypeAnnotator` 临时字典清理）。
 - **跨方言日期/时间主线（#109, #112–#114, #131–#139, #141–#143, #149–#161）**：全部 28 个独立小提交收官，见上方 §0 汇总表。
-- **跨方言字符串/正则 & `transforms.py` 语义加固（#163–#169，全部经 `766f0a09` 评审 `APPROVE` + 全量 `unittest` 通过）**：
-  - `9a3dcf7` *(STR-1a, 5 文件, 2,326/2,326 OK)*：解析 Postgres POSIX 正则 `SUBSTRING(str FROM pattern)` / `E'...'` / `REGEXP_SUBSTR` 与 SQL:2003 `SIMILAR ... ESCAPE`；隔离 Redshift `SUBSTRING`；实现 `PostgresGenerator.regexpextract_sql`（等价转 `SUBSTRING(... FROM ...)`，其余用 PG 15+ `REGEXP_SUBSTR` 并修正 Redshift `'e'` 标志捕获组）。
+- **跨方言字符串/正则 & `transforms.py` 语义加固（#163–#177，全部经 `766f0a09` 评审 `APPROVE` + 全量 `unittest` 通过）**：
   - `206a2a1` / `485d028` / `5f9486a` / `461364e` / `924d7e5` *(TR-1–TR-5, 5 批小提交全收官, 2,347/2,347 OK)*：完整对照见上方 §0a 汇总表。
-- **下一队列（按“真实库算错 > 崩溃 > 美观”，严格 ≤6 文件/批）**：`STR-1b`（Oracle/MySQL `REGEXP_SUBSTR` 解析与跨方言转写）→ `STR-2`（`SUBSTR`/`SUBSTRING` 0 索引与负索引语义差异）→ `STR-3`（`SUBSTRING_INDEX` & SQLite 缺失字符串函数 `LEFT`/`RIGHT`/`LPAD`/`RPAD`/`SPLIT_PART`）→ MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH` 收尾 & Teradata `StrToDate(format=None)`。
+  - `9a3dcf7` / `db0ff67` / `60c9dfc` / `f60eb0d` / `e11830f` / `7a85da9` / `0da7fcd` / `30eafa2` *(STR-1a–STR-3b, 8 批小提交, 2,370/2,370 OK)*：完整对照见上方 §0b 汇总表。
+- **下一队列（按“真实库算错 > 崩溃 > 美观”，严格 ≤6 文件/批）**：`STR-3c`（`SPLIT_PART` 负索引/0 索引与 `INSTR`/`LOCATE`/`CHARINDEX` 跨方言语义对齐）→ MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH` 收尾 & Teradata `StrToDate(format=None)` → `OPT-QUAL-1`/`OPT-QUAL-2` → `PAR-18`（Dremio 崩溃）→ Pillar 3 Batch 3。
 
 ---
 
