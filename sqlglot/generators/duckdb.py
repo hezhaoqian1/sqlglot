@@ -253,22 +253,25 @@ def _to_boolean_sql(self: DuckDBGenerator, expression: exp.ToBoolean) -> str:
 
 
 def _unwrap_naive_timestamptz_literal(node: exp.Expr) -> tuple[exp.Literal, bool] | None:
+    node = node.unnest()
+    inner = node.this.unnest() if isinstance(node.this, exp.Expr) else None
     if (
         isinstance(node, exp.Cast)
         and node.to.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
-        and isinstance(node.this, exp.Literal)
-        and node.this.is_string
-        and _NAIVE_DATETIME_LITERAL_RE.match(node.this.this)
+        and isinstance(inner, exp.Literal)
+        and inner.is_string
+        and _NAIVE_DATETIME_LITERAL_RE.match(inner.this)
     ):
-        return node.this.copy(), isinstance(node, exp.TryCast)
+        return inner.copy(), isinstance(node, exp.TryCast)
     if (
         isinstance(node, exp.Timestamp)
         and node.args.get("with_tz")
-        and isinstance(node.this, exp.Literal)
-        and node.this.is_string
-        and _NAIVE_DATETIME_LITERAL_RE.match(node.this.this)
+        and not node.args.get("zone")
+        and isinstance(inner, exp.Literal)
+        and inner.is_string
+        and _NAIVE_DATETIME_LITERAL_RE.match(inner.this)
     ):
-        return node.this.copy(), False
+        return inner.copy(), False
     return None
 
 
@@ -297,6 +300,17 @@ def _is_explicit_timestamptz(node: exp.Expr) -> bool:
         ),
     ):
         return bool(cur.this) and _is_explicit_timestamptz(cur.this)
+    if isinstance(cur, exp.Nullif):
+        return bool(cur.this) and _is_explicit_timestamptz(cur.this)
+    if isinstance(cur, exp.Coalesce):
+        return any(_is_explicit_timestamptz(a) for a in (cur.this, *cur.expressions) if a)
+    if isinstance(cur, exp.If):
+        return any(
+            _is_explicit_timestamptz(a) for a in (cur.args.get("true"), cur.args.get("false")) if a
+        )
+    if isinstance(cur, exp.Case):
+        branches = [*(i.args.get("true") for i in cur.args.get("ifs", ())), cur.args.get("default")]
+        return any(_is_explicit_timestamptz(a) for a in branches if a)
     if isinstance(cur, exp.UnixToTime):
         target_type = cur.args.get("target_type")
         return cur.args.get("scale") not in (
@@ -310,6 +324,8 @@ def _is_explicit_timestamptz(node: exp.Expr) -> bool:
 
 def _is_duckdb_timestamptz(self: DuckDBGenerator, node: exp.Expr) -> bool:
     cur = node.unnest()
+    if _is_explicit_timestamptz(cur):
+        return True
     if isinstance(cur, (exp.TimestampAdd, exp.TimestampSub, exp.TimestampTrunc)) and cur.this:
         return _is_duckdb_timestamptz(self, cur.this)
 
@@ -338,13 +354,17 @@ def _project_to_wall_time(self: DuckDBGenerator, node: exp.Expr, zone: exp.Expr)
         )
         return exp.AtTimeZone(this=utc_ts, zone=zone_expr)
 
-    if isinstance(copied, exp.Literal) and copied.is_string:
-        if _NAIVE_DATETIME_LITERAL_RE.match(copied.this):
+    unwrapped_copied = copied.unnest()
+    if isinstance(unwrapped_copied, exp.Literal) and unwrapped_copied.is_string:
+        if _NAIVE_DATETIME_LITERAL_RE.match(unwrapped_copied.this):
             utc_ts = exp.AtTimeZone(
-                this=exp.cast(copied, exp.DType.TIMESTAMP), zone=exp.Literal.string("UTC")
+                this=exp.cast(unwrapped_copied.copy(), exp.DType.TIMESTAMP),
+                zone=exp.Literal.string("UTC"),
             )
             return exp.AtTimeZone(this=utc_ts, zone=zone_expr)
-        return exp.AtTimeZone(this=exp.cast(copied, exp.DType.TIMESTAMPTZ), zone=zone_expr)
+        return exp.AtTimeZone(
+            this=exp.cast(unwrapped_copied.copy(), exp.DType.TIMESTAMPTZ), zone=zone_expr
+        )
 
     if _is_duckdb_timestamptz(self, copied):
         return exp.AtTimeZone(this=_wrap_at_tz_target(copied), zone=zone_expr)
@@ -360,7 +380,6 @@ def _project_to_wall_time(self: DuckDBGenerator, node: exp.Expr, zone: exp.Expr)
         exp.DType.TIMESTAMPNTZ,
         exp.DType.DATETIME,
         exp.DType.DATE,
-        *exp.DataType.TEXT_TYPES,
     ):
         utc_ts = exp.AtTimeZone(
             this=exp.cast(copied, exp.DType.TIMESTAMP), zone=exp.Literal.string("UTC")
@@ -4938,11 +4957,14 @@ class DuckDBGenerator(generator.Generator):
         this = exp.cast(expression.this, exp.DType.DATETIME)
         week_start = _week_trunc_start_dow(expression.args.get("unit"))
         if week_start:
-            return self.sql(
-                _build_week_trunc_expression(
-                    this, week_start, preserve_start_day=True, cast_to_date=False
-                )
+            trunced = _build_week_trunc_expression(
+                this, week_start, preserve_start_day=True, cast_to_date=False
             )
+            if isinstance(trunced, (exp.DateAdd, exp.DateSub)) and isinstance(
+                expression.parent, (exp.Binary, exp.Unary, exp.AtTimeZone)
+            ):
+                trunced = exp.Paren(this=trunced)
+            return self.sql(trunced)
 
         return self.func("DATE_TRUNC", unit_to_str(expression), this)
 
@@ -4979,14 +5001,22 @@ class DuckDBGenerator(generator.Generator):
             at_tz_target: exp.Expr | None = timestamp.copy() if timestamp else None
             if isinstance(at_tz_target, exp.Binary):
                 at_tz_target = exp.Paren(this=at_tz_target)
-            timestamp = exp.AtTimeZone(this=at_tz_target, zone=zone.copy())
+            zone_expr: exp.Expr = (
+                exp.Paren(this=zone.copy()) if isinstance(zone, exp.Binary) else zone.copy()
+            )
+            timestamp = exp.AtTimeZone(this=at_tz_target, zone=zone_expr)
             trunced = _trunc_expr(timestamp)
-            if isinstance(trunced, exp.DateAdd):
+            if isinstance(trunced, (exp.DateAdd, exp.DateSub)):
                 # Parenthesize so the trailing AT TIME ZONE binds to the whole shifted expression
                 trunced = exp.Paren(this=trunced)
-            return self.sql(exp.AtTimeZone(this=trunced, zone=zone.copy()))
+            return self.sql(exp.AtTimeZone(this=trunced, zone=zone_expr.copy()))
 
-        result = self.sql(_trunc_expr(timestamp))
+        trunced_expr = _trunc_expr(timestamp)
+        if isinstance(trunced_expr, (exp.DateAdd, exp.DateSub)) and isinstance(
+            expression.parent, (exp.Binary, exp.Unary, exp.AtTimeZone)
+        ):
+            trunced_expr = exp.Paren(this=trunced_expr)
+        result = self.sql(trunced_expr)
         if orig_ts and orig_ts.type and expression.args.get("input_type_preserved"):
             if orig_ts.is_type(exp.DType.TIME, exp.DType.TIMETZ):
                 dummy_date = exp.Cast(
@@ -5415,6 +5445,8 @@ class DuckDBGenerator(generator.Generator):
 
         week_start = week_unit_to_dow(unit_expr)
         if week_start:
+            if isinstance(date_expr.unnest(), exp.Null):
+                date_expr = exp.cast(date_expr, exp.DType.DATE)
             # The week's last day precedes its start day; DuckDB DAYOFWEEK: Sunday=0, ..., Saturday=6
             last_dow = week_start - 1
             dow = exp.func("EXTRACT", "DAYOFWEEK", date_expr.copy())
@@ -5435,8 +5467,16 @@ class DuckDBGenerator(generator.Generator):
 
         if isinstance(unit_expr, (exp.Var, exp.Literal)):
             unit = unit_expr.name.upper()
+            unwrapped = date_expr.unnest()
+            if unit in ("YEAR", "QUARTER") and isinstance(unwrapped, exp.Null):
+                date_expr = exp.cast(date_expr, exp.DType.DATE)
+            needs_bigint_cast = not (
+                type(unwrapped) is exp.Cast and isinstance(unwrapped.this, exp.Literal)
+            )
             if unit == "YEAR":
-                year_expr = exp.func("EXTRACT", "YEAR", date_expr)
+                year_expr: exp.Expr = exp.func("EXTRACT", "YEAR", date_expr)
+                if needs_bigint_cast:
+                    year_expr = exp.cast(year_expr, exp.DType.BIGINT)
                 make_date_expr = exp.func(
                     "MAKE_DATE", year_expr, exp.Literal.number(12), exp.Literal.number(31)
                 )
@@ -5444,7 +5484,10 @@ class DuckDBGenerator(generator.Generator):
 
             if unit == "QUARTER":
                 year_expr = exp.func("EXTRACT", "YEAR", date_expr.copy())
-                quarter_expr = exp.func("EXTRACT", "QUARTER", date_expr)
+                quarter_expr: exp.Expr = exp.func("EXTRACT", "QUARTER", date_expr)
+                if needs_bigint_cast:
+                    year_expr = exp.cast(year_expr, exp.DType.BIGINT)
+                    quarter_expr = exp.cast(quarter_expr, exp.DType.BIGINT)
                 last_month_expr = exp.Mul(this=quarter_expr, expression=exp.Literal.number(3))
                 first_day_last_month_expr = exp.func(
                     "MAKE_DATE", year_expr, last_month_expr, exp.Literal.number(1)

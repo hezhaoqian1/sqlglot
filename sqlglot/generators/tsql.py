@@ -856,7 +856,12 @@ class TSQLGenerator(generator.Generator):
         if not expression.this:
             return self.function_fallback_sql(expression)
 
-        date_expr = expression.this.copy()
+        date_expr: exp.Expr = expression.this.copy()
+        unwrapped_date = date_expr.unnest()
+        if isinstance(unwrapped_date, exp.Null) or (
+            isinstance(unwrapped_date, exp.Literal) and unwrapped_date.is_string
+        ):
+            date_expr = exp.cast(date_expr, exp.DType.DATE)
         dow = week_unit_to_dow(unit_expr)
         if dow is not None:
             shift = (8 - dow) % 7

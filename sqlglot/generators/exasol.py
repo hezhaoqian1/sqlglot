@@ -102,6 +102,20 @@ def _trunc_sql(
     self._warn_unsupported_arg(expression, "zone")
     unit = weekstart_unit_to_str(self, expression)
     node = expression.this.this if isinstance(expression.this, exp.Cast) else expression.this
+    if kind == "DATE" and (
+        (
+            isinstance(expression.this, exp.Cast)
+            and expression.this.to.is_type(
+                exp.DType.TIMESTAMP,
+                exp.DType.TIMESTAMPNTZ,
+                exp.DType.TIMESTAMPTZ,
+                exp.DType.TIMESTAMPLTZ,
+                exp.DType.DATETIME,
+            )
+        )
+        or (isinstance(node, exp.Literal) and node.is_string and ":" in node.this)
+    ):
+        kind = "TIMESTAMP"
     expr_sql = self.sql(node)
     if isinstance(node, exp.Literal) and node.is_string:
         text = node.this.replace("T", " ") if kind == "TIMESTAMP" else node.this

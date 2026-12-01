@@ -1027,10 +1027,14 @@ class PostgresGenerator(generator.Generator):
             and dow != 1
         ):
             target: exp.Expr = expression.this.copy()
+            zone_expr: exp.Expr | None = None
             if zone:
                 if isinstance(target, exp.Binary):
                     target = exp.Paren(this=target)
-                target = exp.AtTimeZone(this=target, zone=zone.copy())
+                zone_expr = (
+                    exp.Paren(this=zone.copy()) if isinstance(zone, exp.Binary) else zone.copy()
+                )
+                target = exp.AtTimeZone(this=target, zone=zone_expr)
 
             if dow == 7:
                 shifted: exp.Expr = exp.DateAdd(
@@ -1050,10 +1054,14 @@ class PostgresGenerator(generator.Generator):
                     this=trunc, expression=exp.Literal.number(delta), unit=exp.var("DAY")
                 )
 
-            if zone:
-                return self.sql(exp.AtTimeZone(this=exp.Paren(this=unshifted), zone=zone.copy()))
+            if zone_expr is not None:
+                return self.sql(
+                    exp.AtTimeZone(this=exp.Paren(this=unshifted), zone=zone_expr.copy())
+                )
             if isinstance(expression, exp.DateTrunc):
                 return self.sql(exp.cast(unshifted, exp.DType.DATE))
+            if isinstance(expression.parent, (exp.Binary, exp.Unary, exp.AtTimeZone)):
+                unshifted = exp.Paren(this=unshifted)
             return self.sql(unshifted)
 
         unit = weekstart_unit_to_str(self, expression)
