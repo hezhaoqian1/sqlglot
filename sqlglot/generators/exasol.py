@@ -399,8 +399,6 @@ class ExasolGenerator(generator.Generator):
         exp.Rank: unsupported_args("expressions")(lambda *_: "RANK()"),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/dense_rank.htm
         exp.DenseRank: unsupported_args("expressions")(lambda *_: "DENSE_RANK()"),
-        # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/regexp_replace.htm
-        exp.RegexpReplace: unsupported_args("modifiers")(rename_func("REGEXP_REPLACE")),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/var_pop.htm
         exp.VariancePop: rename_func("VAR_POP"),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/approximate_count_distinct.htm
@@ -1046,3 +1044,54 @@ class ExasolGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            has_g = "g" in unwrapped_mod.name
+            unsupported_flags = sorted({ch for ch in unwrapped_mod.name if ch not in ("c", "g")})
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {unsupported_flags} are not supported in Exasol REGEXP_REPLACE."
+                )
+        elif modifiers is not None:
+            self.unsupported("Exasol REGEXP_REPLACE does not support the modifiers parameter.")
+
+        occ_out = occurrence
+        if occ_out is None and expression.args.get("single_replace") and not has_g:
+            occ_out = exp.Literal.number(1)
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if occ_out is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out,
+                ]
+            )
+        elif position is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position,
+                ]
+            )
+        elif replacement is not None:
+            args.append(replacement)
+
+        return self.func("REGEXP_REPLACE", *args)

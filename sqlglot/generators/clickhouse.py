@@ -874,3 +874,96 @@ class ClickHouseGenerator(generator.Generator):
             exp.UnixToTime(this=expression.this.copy()),
             self.format_time(expression) or self.dialect.TIME_FORMAT,
         )
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        if position is not None:
+            sign = 1
+            cur: exp.Expr | None = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val != 1:
+                self.unsupported(
+                    "ClickHouse REGEXP_REPLACE does not support the position parameter."
+                )
+
+        occ_val: int | None = None
+        if occurrence is not None:
+            sign = 1
+            cur = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val not in (0, 1):
+                self.unsupported(
+                    "ClickHouse REGEXP_REPLACE does not support the occurrence parameter."
+                )
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        re2_flags = ""
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            flags = unwrapped_mod.name
+            has_g = "g" in flags
+            unsupported_flags = sorted({ch for ch in flags if ch not in "cimsg"})
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {unsupported_flags} are not supported in ClickHouse REGEXP_REPLACE."
+                )
+            if flags.rfind("c") > flags.rfind("i"):
+                flags = flags.replace("i", "")
+            dedup: list[str] = []
+            for ch in flags:
+                if ch in "ims" and ch not in dedup:
+                    dedup.append(ch)
+            re2_flags = "".join(dedup)
+        elif modifiers is not None:
+            self.unsupported(
+                "ClickHouse REGEXP_REPLACE only supports literal 'c', 'i', 'm', 's', and 'g' regexp flags."
+            )
+
+        pat_out: exp.Expr | str = pattern
+        if re2_flags:
+            unwrapped_pat: exp.Expr | None = pattern
+            while isinstance(unwrapped_pat, exp.Paren):
+                unwrapped_pat = unwrapped_pat.this
+            if unwrapped_pat is not None and unwrapped_pat.is_string:
+                pat_out = exp.Literal.string(f"(?{re2_flags}){unwrapped_pat.name}")
+            elif isinstance(unwrapped_pat, exp.RawString):
+                pat_out = exp.RawString(this=f"(?{re2_flags}){unwrapped_pat.name}")
+            else:
+                pat_out = self.func("CONCAT", exp.Literal.string(f"(?{re2_flags})"), pattern)
+
+        if occurrence is not None:
+            is_single = occ_val == 1
+        else:
+            is_single = bool(expression.args.get("single_replace")) and not has_g
+
+        repl_out = replacement if replacement is not None else exp.Literal.string("")
+        func_name = "replaceRegexpOne" if is_single else "replaceRegexpAll"
+        return self.func(func_name, this, pat_out, repl_out)

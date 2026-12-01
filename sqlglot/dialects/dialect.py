@@ -505,6 +505,11 @@ class Dialect(metaclass=_Dialect):
     Possible values: `True`, `False`, `None` (two arguments are not supported by `LOG`)
     """
 
+    LOG_REQUIRES_BASE: bool = False
+    """
+    Whether 1-argument `LOG(x)` is unsupported and must be emitted with an explicit base `10`.
+    """
+
     NULL_ORDERING = "nulls_are_small"
     """
     Default `NULL` ordering method to use if not explicitly set.
@@ -1768,37 +1773,79 @@ def strposition_sql(
     supports_position: bool = False,
     supports_occurrence: bool = False,
     use_ansi_position: bool = True,
+    supports_clamp_position: bool = False,
 ) -> str:
     string = expression.this
     substr = expression.args.get("substr")
+    if string is None or substr is None:
+        return self.function_fallback_sql(expression)
+
     position = expression.args.get("position")
     occurrence = expression.args.get("occurrence")
+    clamp_position = bool(expression.args.get("clamp_position"))
     zero = exp.Literal.number(0)
     one = exp.Literal.number(1)
 
-    if supports_occurrence and occurrence and supports_position and not position:
-        position = one
+    if occurrence and not supports_occurrence:
+        self.unsupported(f"{func_name} does not support the occurrence parameter.")
 
-    transpile_position = position and not supports_position
-    if transpile_position:
-        string = exp.Substring(this=string, start=position)
-
-    if func_name == "POSITION" and use_ansi_position:
-        func = exp.Anonymous(this=func_name, expressions=[exp.In(this=substr, field=string)])
-    else:
-        args = [substr, string] if func_name in ("LOCATE", "CHARINDEX") else [string, substr]
-        if supports_position:
-            args.append(position)
-        if occurrence:
-            if supports_occurrence:
-                args.append(occurrence)
+    pos_val: int | None = None
+    if position:
+        sign = 1
+        cur: exp.Expr | None = position
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
             else:
-                self.unsupported(f"{func_name} does not support the occurrence parameter.")
+                break
+        if cur is not None and cur.is_int:
+            pos_val = sign * int(cur.to_py())
+
+    pos_expr: exp.Expr | None = position.copy() if position else None
+    if pos_expr is not None and clamp_position and not supports_clamp_position:
+        if pos_val is None or pos_val <= 0:
+            pos_expr = exp.If(
+                this=exp.LTE(this=pos_expr.copy(), expression=zero.copy()),
+                true=one.copy(),
+                false=pos_expr.copy(),
+            )
+
+    if supports_occurrence and occurrence and supports_position and not pos_expr:
+        pos_expr = one.copy()
+
+    transpile_position = pos_expr is not None and not supports_position
+    if transpile_position and not clamp_position and pos_val is not None and pos_val <= 0:
+        self.unsupported(f"{func_name} does not support non-positive position.")
+
+    string_expr: exp.Expr = string.copy()
+    if transpile_position:
+        assert pos_expr is not None
+        string_expr = exp.Substring(this=string_expr, start=pos_expr.copy())
+
+    substr_expr = substr.copy()
+    if func_name == "POSITION" and use_ansi_position:
+        func = exp.Anonymous(
+            this=func_name, expressions=[exp.In(this=substr_expr, field=string_expr)]
+        )
+    else:
+        args: list[exp.Expr | None] = (
+            [substr_expr, string_expr]
+            if func_name in ("LOCATE", "CHARINDEX")
+            else [string_expr, substr_expr]
+        )
+        if supports_position:
+            args.append(pos_expr)
+        if occurrence and supports_occurrence:
+            args.append(occurrence.copy())
         func = exp.Anonymous(this=func_name, expressions=args)
 
     if transpile_position:
-        func_with_offset = exp.Sub(this=func + position, expression=one)
-        func_wrapped = exp.If(this=func.eq(zero), true=zero, false=func_with_offset)
+        assert pos_expr is not None
+        func_with_offset = exp.Sub(this=func.copy() + pos_expr.copy(), expression=one.copy())
+        func_wrapped = exp.If(this=func.eq(zero), true=zero.copy(), false=func_with_offset)
         return self.sql(func_wrapped)
 
     return self.sql(func)
@@ -2380,13 +2427,69 @@ def regexp_extract_sql(
     return self.func(expression.sql_name(), expression.this, expression.expression, group)
 
 
-@unsupported_args("position", "occurrence", "modifiers")
 def regexp_replace_sql(self: Generator, expression: exp.RegexpReplace) -> str:
+    if expression.this is None or expression.expression is None:
+        return self.function_fallback_sql(expression)
+
+    position = expression.args.get("position")
+    occurrence = expression.args.get("occurrence")
+    modifiers = expression.args.get("modifiers")
+
+    unwrapped_mod: exp.Expr | None = modifiers
+    while isinstance(unwrapped_mod, exp.Paren):
+        unwrapped_mod = unwrapped_mod.this
+
+    has_g = False
+    if unwrapped_mod is not None and unwrapped_mod.is_string:
+        has_g = "g" in unwrapped_mod.name
+        extra_flags = sorted({ch for ch in unwrapped_mod.name if ch != "g"})
+        if extra_flags:
+            self.unsupported(
+                f"Argument 'modifiers' with flags {extra_flags} is not supported for expression 'RegexpReplace'."
+            )
+    elif modifiers is not None:
+        self.unsupported("Argument 'modifiers' is not supported for expression 'RegexpReplace'.")
+
+    if position is not None:
+        sign = 1
+        cur: exp.Expr | None = position
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+        if pos_val != 1:
+            self.unsupported("Argument 'position' is not supported for expression 'RegexpReplace'.")
+
+    if occurrence is not None:
+        sign = 1
+        cur = occurrence
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+        if occ_val != 0:
+            self.unsupported(
+                "Argument 'occurrence' is not supported for expression 'RegexpReplace'."
+            )
+    elif expression.args.get("single_replace") and not has_g:
+        self.unsupported("REGEXP_REPLACE always replaces all occurrences in this dialect.")
+
+    replacement = expression.args.get("replacement")
     return self.func(
         "REGEXP_REPLACE",
         expression.this,
         expression.expression,
-        expression.args.get("replacement") or exp.Literal.string(""),
+        replacement if replacement is not None else exp.Literal.string(""),
     )
 
 

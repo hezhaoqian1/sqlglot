@@ -2861,56 +2861,79 @@ class DuckDBGenerator(generator.Generator):
 
     def strposition_sql(self, expression: exp.StrPosition) -> str:
         this = expression.this
-        substr = expression.args["substr"]
-        position = expression.args.get("position")
-        clamp_position = expression.args.get("clamp_position")
-
-        if clamp_position and position:
-            position = exp.If(
-                this=exp.LTE(this=position, expression=exp.Literal.number(0)),
-                true=exp.Literal.number(1),
-                false=position.copy(),
-            )
+        substr = expression.args.get("substr")
+        if this is None or substr is None:
+            return self.function_fallback_sql(expression)
 
         # For BINARY/BLOB: DuckDB's STRPOS doesn't support BLOB types
         if _is_binary(this):
-            haystack: exp.Expr = exp.Hex(this=this)
-            offset: exp.Expr = exp.Literal.number(0)
+            if expression.args.get("occurrence"):
+                self.unsupported("STRPOS does not support the occurrence parameter.")
+
+            position = expression.args.get("position")
+            pos_val: int | None = None
             if position:
+                sign = 1
+                cur: exp.Expr | None = position
+                while True:
+                    if isinstance(cur, exp.Paren):
+                        cur = cur.this
+                    elif isinstance(cur, exp.Neg):
+                        sign = -sign
+                        cur = cur.this
+                    else:
+                        break
+                if cur is not None and cur.is_int:
+                    pos_val = sign * int(cur.to_py())
+
+            pos_expr: exp.Expr | None = position.copy() if position else None
+            if pos_expr is not None:
+                if expression.args.get("clamp_position"):
+                    if pos_val is None or pos_val <= 0:
+                        pos_expr = exp.If(
+                            this=exp.LTE(this=pos_expr.copy(), expression=exp.Literal.number(0)),
+                            true=exp.Literal.number(1),
+                            false=pos_expr.copy(),
+                        )
+                elif pos_val is not None and pos_val <= 0:
+                    self.unsupported("STRPOS does not support non-positive position.")
+
+            haystack: exp.Expr = exp.Hex(this=this.copy())
+            offset: exp.Expr = exp.Literal.number(0)
+            if pos_expr is not None:
                 # Bound the arithmetic too: DuckDB may fold unreachable CASE branches.
-                limit = exp.func("COALESCE", exp.ByteLength(this=this), 0) + 1
-                offset = exp.Least(this=position, expressions=[limit], ignore_nulls=True) - 1
-                haystack = exp.Substring(this=haystack, start=offset * 2 + 1)
+                limit = exp.func("COALESCE", exp.ByteLength(this=this.copy()), 0) + 1
+                offset = exp.Least(this=pos_expr.copy(), expressions=[limit], ignore_nulls=True) - 1
+                haystack = exp.Substring(this=haystack, start=offset.copy() * 2 + 1)
 
             # Match whole bytes, counting a two-character sentinel as the first byte.
             prefix = exp.RegexpExtract(
                 this=exp.DPipe(this=exp.Literal.string("xx"), expression=haystack),
                 expression=exp.DPipe(
-                    this=exp.Literal.string("^(xx(?:..)*?)"), expression=exp.Hex(this=substr)
+                    this=exp.Literal.string("^(xx(?:..)*?)"),
+                    expression=exp.Hex(this=substr.copy()),
                 ),
                 group=exp.Literal.number(1),
             )
             result: exp.Expr = exp.paren(exp.Length(this=prefix) // 2)
-            if position:
+            if pos_expr is not None:
                 result = (
                     exp.case()
                     .when(
                         exp.or_(
-                            this.is_(exp.null()), substr.is_(exp.null()), position.is_(exp.null())
+                            this.copy().is_(exp.null()),
+                            substr.copy().is_(exp.null()),
+                            pos_expr.copy().is_(exp.null()),
                         ),
                         exp.null(),
                     )
                     .when(
-                        position > exp.func("GREATEST", exp.ByteLength(this=this), 1),
+                        pos_expr.copy() > exp.func("GREATEST", exp.ByteLength(this=this.copy()), 1),
                         exp.Literal.number(0),
                     )
                     .else_(exp.func("COALESCE", exp.func("NULLIF", result, 0) + offset, 0))
                 )
             return self.sql(result)
-
-        if clamp_position and position:
-            expression = expression.copy()
-            expression.set("position", position)
 
         return strposition_sql(self, expression)
 
@@ -3770,50 +3793,88 @@ class DuckDBGenerator(generator.Generator):
     def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
         subject = expression.this
         pattern = expression.expression
+        if subject is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
         replacement = expression.args.get("replacement") or exp.Literal.string("")
         position = expression.args.get("position")
         occurrence = expression.args.get("occurrence")
         modifiers = expression.args.get("modifiers")
 
-        validated_flags = self._validate_regexp_flags(modifiers, supported_flags="cimsg") or ""
-
-        # Handle occurrence (only literals supported)
-        if occurrence and not occurrence.is_int:
-            self.unsupported("REGEXP_REPLACE with non-literal occurrence")
-        else:
-            occurrence = occurrence.to_py() if occurrence and occurrence.is_int else 0
-            if occurrence > 1:
-                self.unsupported(f"REGEXP_REPLACE occurrence={occurrence} not supported")
-            # flag duckdb to do either all or none, single_replace check is for duckdb round trip
-            elif (
-                occurrence == 0
-                and "g" not in validated_flags
-                and not expression.args.get("single_replace")
-            ):
-                validated_flags += "g"
-
-        # Handle position (only literals supported)
-        prefix = None
-        if position and not position.is_int:
-            self.unsupported("REGEXP_REPLACE with non-literal position")
-        elif position and position.is_int and position.to_py() > 1:
-            pos = position.to_py()
-            prefix = exp.Substring(
-                this=subject, start=exp.Literal.number(1), length=exp.Literal.number(pos - 1)
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+        validated_flags = (
+            self._validate_regexp_flags(
+                unwrapped_mod if unwrapped_mod is not None else modifiers,
+                supported_flags="cimsg",
             )
-            subject = exp.Substring(this=subject, start=exp.Literal.number(pos))
+            or ""
+        )
+
+        # Handle occurrence (only literals 0 and 1 supported)
+        if occurrence is not None:
+            sign = 1
+            cur: exp.Expr | None = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val is None:
+                self.unsupported("REGEXP_REPLACE with non-literal occurrence")
+            elif occ_val not in (0, 1):
+                self.unsupported(f"REGEXP_REPLACE occurrence={occ_val} not supported")
+            elif occ_val == 0 and "g" not in validated_flags:
+                validated_flags += "g"
+            elif occ_val == 1 and "g" in validated_flags:
+                # PostgreSQL 15+ ignores 'g' when N is specified; strip it so DuckDB replaces only 1st match
+                validated_flags = validated_flags.replace("g", "")
+        elif "g" not in validated_flags and not expression.args.get("single_replace"):
+            validated_flags += "g"
+
+        # Handle position (only positive integer literals supported)
+        prefix: exp.Expr | None = None
+        subject_expr: exp.Expr = subject.copy()
+        if position is not None:
+            sign = 1
+            cur = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val is None:
+                self.unsupported("REGEXP_REPLACE with non-literal position")
+            elif pos_val <= 0:
+                self.unsupported(f"REGEXP_REPLACE position={pos_val} not supported")
+            elif pos_val > 1:
+                prefix = exp.Substring(
+                    this=subject.copy(),
+                    start=exp.Literal.number(1),
+                    length=exp.Literal.number(pos_val - 1),
+                )
+                subject_expr = exp.Substring(this=subject.copy(), start=exp.Literal.number(pos_val))
 
         result: exp.Expr = exp.Anonymous(
             this="REGEXP_REPLACE",
             expressions=[
-                subject,
-                pattern,
-                replacement,
+                subject_expr,
+                pattern.copy(),
+                replacement.copy(),
                 exp.Literal.string(validated_flags) if validated_flags else None,
             ],
         )
 
-        if prefix:
+        if prefix is not None:
             result = exp.Concat(expressions=[prefix, result])
 
         return self.sql(result)
@@ -4491,59 +4552,59 @@ class DuckDBGenerator(generator.Generator):
     def splitpart_sql(self, expression: exp.SplitPart) -> str:
         string_arg = expression.this
         delimiter_arg = expression.args.get("delimiter")
-        part_index_arg = expression.args.get("part_index")
+        raw_part_index = expression.args.get("part_index")
 
-        if delimiter_arg and part_index_arg:
+        if string_arg is not None and delimiter_arg is not None and raw_part_index is not None:
+            part_index_arg: exp.Expr = raw_part_index.copy()
+
             # Handle Snowflake's "index 0 and 1 both return first element" behavior
             if expression.args.get("part_index_zero_as_one"):
                 # Convert 0 to 1 for compatibility
-
                 part_index_arg = exp.Paren(
                     this=exp.case()
-                    .when(part_index_arg.eq(exp.Literal.number("0")), exp.Literal.number("1"))
-                    .else_(part_index_arg)
+                    .when(
+                        part_index_arg.copy().eq(exp.Literal.number("0")), exp.Literal.number("1")
+                    )
+                    .else_(part_index_arg.copy())
                 )
 
             # Use Anonymous to avoid recursion
             base_func_expr: exp.Expr = exp.Anonymous(
-                this="SPLIT_PART", expressions=[string_arg, delimiter_arg, part_index_arg]
+                this="SPLIT_PART",
+                expressions=[string_arg.copy(), delimiter_arg.copy(), part_index_arg.copy()],
             )
             needs_case_transform = False
             case_expr = exp.case().else_(base_func_expr)
 
             if expression.args.get("empty_delimiter_returns_whole"):
                 # When delimiter is empty string:
+                # - Propagate NULL when input or part_index is NULL
                 # - Return whole string if part_index is 1 or -1
                 # - Return empty string otherwise
+                empty_inner = exp.case()
+                null_checks: list[exp.Expr] = []
+                if not string_arg.is_string:
+                    null_checks.append(string_arg.copy().is_(exp.null()))
+                if not raw_part_index.is_int:
+                    null_checks.append(raw_part_index.copy().is_(exp.null()))
+                if null_checks:
+                    empty_inner = empty_inner.when(exp.or_(*null_checks), exp.null())
+
                 empty_case = exp.Paren(
-                    this=exp.case()
-                    .when(
+                    this=empty_inner.when(
                         exp.or_(
-                            part_index_arg.eq(exp.Literal.number("1")),
-                            part_index_arg.eq(exp.Literal.number("-1")),
+                            part_index_arg.copy().eq(exp.Literal.number("1")),
+                            part_index_arg.copy().eq(exp.Literal.number("-1")),
                         ),
-                        string_arg,
-                    )
-                    .else_(exp.Literal.string(""))
+                        string_arg.copy(),
+                    ).else_(exp.Literal.string(""))
                 )
 
-                case_expr = case_expr.when(delimiter_arg.eq(exp.Literal.string("")), empty_case)
+                case_expr = case_expr.when(
+                    delimiter_arg.copy().eq(exp.Literal.string("")), empty_case
+                )
                 needs_case_transform = True
 
-            """
-            Output looks something like this:
-
-            CASE
-            WHEN delimiter is '' THEN
-                (
-                    CASE
-                    WHEN adjusted_part_index = 1 OR adjusted_part_index = -1 THEN input
-                    ELSE '' END
-                )
-            ELSE SPLIT_PART(input, delimiter, adjusted_part_index)
-            END
-
-            """
             return self.sql(case_expr if needs_case_transform else base_func_expr)
 
         return self.function_fallback_sql(expression)

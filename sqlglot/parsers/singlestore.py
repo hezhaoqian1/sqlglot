@@ -14,6 +14,18 @@ from sqlglot.parser import IsPredicatePrecedence
 from sqlglot.tokens import TokenType
 
 
+def _build_regexp_replace(args: list) -> exp.RegexpReplace | exp.Anonymous:
+    if len(args) > 4:
+        return exp.Anonymous(this="REGEXP_REPLACE", expressions=args)
+    return exp.RegexpReplace(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        replacement=seq_get(args, 2),
+        modifiers=seq_get(args, 3),
+        single_replace=True,
+    )
+
+
 def cast_to_time6(expression: exp.Expr | None, time_type: exp.DType = exp.DType.TIME) -> exp.Cast:
     return exp.Cast(
         this=expression,
@@ -139,6 +151,7 @@ class SingleStoreParser(MySQLParser):
             expression=seq_get(args, 1),
             parameters=seq_get(args, 2),
         ),
+        "REGEXP_REPLACE": _build_regexp_replace,
         "REGEXP_SUBSTR": lambda args: exp.RegexpExtract(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),

@@ -1368,3 +1368,173 @@ class BigQueryGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_EXTRACT", *args)
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        zero_as_one = bool(expression.args.get("part_index_zero_as_one"))
+        empty_whole = bool(expression.args.get("empty_delimiter_returns_whole"))
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+        this_is_str = unwrapped_this is not None and unwrapped_this.is_string
+
+        unwrapped_delim: exp.Expr | None = delimiter
+        while isinstance(unwrapped_delim, exp.Paren):
+            unwrapped_delim = unwrapped_delim.this
+        delim_str = (
+            unwrapped_delim.name
+            if unwrapped_delim is not None and unwrapped_delim.is_string
+            else None
+        )
+
+        idx_val: int | None = None
+        sign = 1
+        cur: exp.Expr | None = part_index
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            idx_val = sign * int(cur.to_py())
+
+        if zero_as_one and idx_val == 0:
+            idx_val = 1
+
+        null_checks: list[exp.Expr] = []
+        if not this_is_str:
+            null_checks.append(this.copy().is_(exp.null()))
+        if delim_str is None:
+            null_checks.append(delimiter.copy().is_(exp.null()))
+        if idx_val is None:
+            null_checks.append(part_index.copy().is_(exp.null()))
+
+        def _wrap_null(result_expr: exp.Expr) -> str:
+            if not null_checks:
+                return self.sql(result_expr)
+            return self.sql(exp.case().when(exp.or_(*null_checks), exp.null()).else_(result_expr))
+
+        # Literal part_index = 0 without part_index_zero_as_one -> always '' (unless NULL)
+        if idx_val == 0:
+            return _wrap_null(exp.Literal.string(""))
+
+        # Literal empty delimiter with empty_delimiter_returns_whole=True
+        if empty_whole and delim_str == "":
+            if idx_val is not None:
+                return _wrap_null(this.copy() if idx_val in (1, -1) else exp.Literal.string(""))
+            adj_idx = (
+                exp.If(
+                    this=part_index.copy().eq(0),
+                    true=exp.Literal.number(1),
+                    false=part_index.copy(),
+                )
+                if zero_as_one
+                else part_index.copy()
+            )
+            empty_case = (
+                exp.case()
+                .when(
+                    exp.or_(
+                        adj_idx.copy().eq(exp.Literal.number(1)),
+                        adj_idx.copy().eq(exp.Literal.number(-1)),
+                    ),
+                    this.copy(),
+                )
+                .else_(exp.Literal.string(""))
+            )
+            return _wrap_null(empty_case)
+
+        def _split_expr() -> exp.Expr:
+            return exp.Split(this=this.copy(), expression=delimiter.copy())
+
+        def _pos_lookup(offset_expr: exp.Expr) -> exp.Expr:
+            return exp.Coalesce(
+                this=exp.Bracket(
+                    this=_split_expr(),
+                    expressions=[offset_expr],
+                    offset=0,
+                    safe=True,
+                ),
+                expressions=[exp.Literal.string("")],
+            )
+
+        def _neg_lookup(offset_expr: exp.Expr) -> exp.Expr:
+            return exp.Coalesce(
+                this=exp.Bracket(
+                    this=exp.ArrayReverse(this=_split_expr()),
+                    expressions=[offset_expr],
+                    offset=0,
+                    safe=True,
+                ),
+                expressions=[exp.Literal.string("")],
+            )
+
+        # Known non-empty delimiter or empty_whole=False with literal non-zero idx_val
+        if idx_val is not None and not (empty_whole and delim_str is None):
+            lookup = (
+                _pos_lookup(exp.Literal.number(idx_val - 1))
+                if idx_val > 0
+                else _neg_lookup(exp.Literal.number(-idx_val - 1))
+            )
+            return _wrap_null(lookup)
+
+        case_expr = exp.case()
+        if null_checks:
+            case_expr = case_expr.when(exp.or_(*null_checks), exp.null())
+
+        if idx_val is not None:
+            # Dynamic delimiter with empty_whole=True and known non-zero idx_val
+            case_expr = case_expr.when(
+                delimiter.copy().eq(exp.Literal.string("")),
+                this.copy() if idx_val in (1, -1) else exp.Literal.string(""),
+            )
+            lookup = (
+                _pos_lookup(exp.Literal.number(idx_val - 1))
+                if idx_val > 0
+                else _neg_lookup(exp.Literal.number(-idx_val - 1))
+            )
+            return self.sql(case_expr.else_(lookup))
+
+        # Dynamic part_index
+        eff_idx: exp.Expr = (
+            exp.If(
+                this=part_index.copy().eq(0), true=exp.Literal.number(1), false=part_index.copy()
+            )
+            if zero_as_one
+            else part_index.copy()
+        )
+        if empty_whole and delim_str is None:
+            empty_branch = (
+                exp.case()
+                .when(
+                    exp.or_(
+                        eff_idx.copy().eq(exp.Literal.number(1)),
+                        eff_idx.copy().eq(exp.Literal.number(-1)),
+                    ),
+                    this.copy(),
+                )
+                .else_(exp.Literal.string(""))
+            )
+            case_expr = case_expr.when(delimiter.copy().eq(exp.Literal.string("")), empty_branch)
+
+        if not zero_as_one:
+            case_expr = case_expr.when(eff_idx.copy().eq(0), exp.Literal.string(""))
+
+        neg_eff = (
+            exp.Neg(this=exp.paren(eff_idx.copy(), copy=False))
+            if isinstance(eff_idx, (exp.Binary, exp.Unary)) and not isinstance(eff_idx, exp.Paren)
+            else exp.Neg(this=eff_idx.copy())
+        )
+        case_expr = case_expr.when(
+            eff_idx.copy() > 0, _pos_lookup(eff_idx.copy() - exp.Literal.number(1))
+        ).else_(_neg_lookup(neg_eff - exp.Literal.number(1)))
+        return self.sql(case_expr)

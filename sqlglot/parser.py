@@ -91,12 +91,15 @@ def binary_range_parser(
 
 
 def build_logarithm(args: BuilderArgs, dialect: Dialect) -> exp.Func:
+    if len(args) > 2:
+        return exp.Anonymous(this="LOG", expressions=args)
+
     # Default argument order is base, expression
     this = seq_get(args, 0)
     expression = seq_get(args, 1)
 
     if expression:
-        if not dialect.LOG_BASE_FIRST:
+        if dialect.LOG_BASE_FIRST is False:
             this, expression = expression, this
         return exp.Log(this=this, expression=expression)
 

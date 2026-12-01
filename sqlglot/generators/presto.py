@@ -1052,3 +1052,273 @@ class PrestoGenerator(generator.Generator):
                 _make_neg(count.copy(), None)
             )
         )
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        zero_as_one = bool(expression.args.get("part_index_zero_as_one"))
+        empty_whole = bool(expression.args.get("empty_delimiter_returns_whole"))
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+        this_is_str = unwrapped_this is not None and unwrapped_this.is_string
+
+        unwrapped_delim: exp.Expr | None = delimiter
+        while isinstance(unwrapped_delim, exp.Paren):
+            unwrapped_delim = unwrapped_delim.this
+        delim_str = (
+            unwrapped_delim.name
+            if unwrapped_delim is not None and unwrapped_delim.is_string
+            else None
+        )
+
+        idx_val: int | None = None
+        sign = 1
+        cur: exp.Expr | None = part_index
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            idx_val = sign * int(cur.to_py())
+
+        if zero_as_one and idx_val == 0:
+            idx_val = 1
+
+        # Preserve native Presto/Trino/Athena round-trip and NULL-on-OOB semantics when no
+        # cross-dialect flag is set, delimiter is not '', and index is positive or dynamic.
+        if (
+            not empty_whole
+            and not zero_as_one
+            and delim_str != ""
+            and (idx_val is None or idx_val > 0)
+        ):
+            return self.func("SPLIT_PART", this, delimiter, part_index)
+
+        null_checks: list[exp.Expr] = []
+        if not this_is_str:
+            null_checks.append(this.copy().is_(exp.null()))
+        if delim_str is None:
+            null_checks.append(delimiter.copy().is_(exp.null()))
+        if idx_val is None:
+            null_checks.append(part_index.copy().is_(exp.null()))
+
+        def _wrap_null(result_expr: exp.Expr) -> str:
+            if not null_checks:
+                return self.sql(result_expr)
+            return self.sql(exp.case().when(exp.or_(*null_checks), exp.null()).else_(result_expr))
+
+        if idx_val == 0:
+            return _wrap_null(exp.Literal.string(""))
+
+        def _empty_delim_branch(eff_idx_expr: exp.Expr, known_idx: int | None) -> exp.Expr:
+            if empty_whole:
+                if known_idx is not None:
+                    return this.copy() if known_idx in (1, -1) else exp.Literal.string("")
+                return (
+                    exp.case()
+                    .when(
+                        exp.or_(
+                            eff_idx_expr.copy().eq(exp.Literal.number(1)),
+                            eff_idx_expr.copy().eq(exp.Literal.number(-1)),
+                        ),
+                        this.copy(),
+                    )
+                    .else_(exp.Literal.string(""))
+                )
+            # Presto/Trino SPLIT/SPLIT_PART throw on '' delimiter; emulate char-splitting via SUBSTR
+            if known_idx is not None:
+                if known_idx > 0:
+                    return exp.Substring(
+                        this=this.copy(),
+                        start=exp.Literal.number(known_idx),
+                        length=exp.Literal.number(1),
+                    )
+                neg_start: exp.Expr = (
+                    exp.Length(this=this.copy())
+                    if known_idx == -1
+                    else exp.Length(this=this.copy()) - exp.Literal.number(-(known_idx + 1))
+                )
+                return (
+                    exp.case()
+                    .when(
+                        exp.Length(this=this.copy()) >= exp.Literal.number(-known_idx),
+                        exp.Substring(
+                            this=this.copy(),
+                            start=neg_start,
+                            length=exp.Literal.number(1),
+                        ),
+                    )
+                    .else_(exp.Literal.string(""))
+                )
+            return (
+                exp.case()
+                .when(
+                    eff_idx_expr.copy() > 0,
+                    exp.Substring(
+                        this=this.copy(),
+                        start=eff_idx_expr.copy(),
+                        length=exp.Literal.number(1),
+                    ),
+                )
+                .when(
+                    exp.and_(
+                        eff_idx_expr.copy() < 0,
+                        exp.Length(this=this.copy()) >= exp.Abs(this=eff_idx_expr.copy()),
+                    ),
+                    exp.Substring(
+                        this=this.copy(),
+                        start=exp.Length(this=this.copy()) + eff_idx_expr.copy() + 1,
+                        length=exp.Literal.number(1),
+                    ),
+                )
+                .else_(exp.Literal.string(""))
+            )
+
+        if delim_str == "":
+            eff_idx: exp.Expr = (
+                exp.If(
+                    this=part_index.copy().eq(0),
+                    true=exp.Literal.number(1),
+                    false=part_index.copy(),
+                )
+                if zero_as_one and idx_val is None
+                else (exp.Literal.number(idx_val) if idx_val is not None else part_index.copy())
+            )
+            return _wrap_null(_empty_delim_branch(eff_idx, idx_val))
+
+        def _coalesced_split_part(pos_idx: int) -> exp.Expr:
+            return exp.Coalesce(
+                this=exp.Anonymous(
+                    this="SPLIT_PART",
+                    expressions=[this.copy(), delimiter.copy(), exp.Literal.number(pos_idx)],
+                ),
+                expressions=[exp.Literal.string("")],
+            )
+
+        def _element_at(idx_expr: exp.Expr) -> exp.Expr:
+            return exp.Coalesce(
+                this=exp.func(
+                    "ELEMENT_AT",
+                    exp.Split(this=this.copy(), expression=delimiter.copy()),
+                    idx_expr,
+                ),
+                expressions=[exp.Literal.string("")],
+            )
+
+        if idx_val is not None and delim_str is not None:
+            body = (
+                _coalesced_split_part(idx_val)
+                if idx_val > 0
+                else _element_at(exp.Literal.number(idx_val))
+            )
+            return _wrap_null(body)
+
+        case_expr = exp.case()
+        if null_checks:
+            case_expr = case_expr.when(exp.or_(*null_checks), exp.null())
+
+        if idx_val is not None:
+            # Dynamic delimiter with known non-zero index: guard d = '' before SPLIT/SPLIT_PART
+            case_expr = case_expr.when(
+                delimiter.copy().eq(exp.Literal.string("")),
+                _empty_delim_branch(exp.Literal.number(idx_val), idx_val),
+            )
+            body = (
+                _coalesced_split_part(idx_val)
+                if idx_val > 0
+                else _element_at(exp.Literal.number(idx_val))
+            )
+            return self.sql(case_expr.else_(body))
+
+        eff_idx = (
+            exp.If(
+                this=part_index.copy().eq(0),
+                true=exp.Literal.number(1),
+                false=part_index.copy(),
+            )
+            if zero_as_one
+            else part_index.copy()
+        )
+        if delim_str is None:
+            case_expr = case_expr.when(
+                delimiter.copy().eq(exp.Literal.string("")),
+                _empty_delim_branch(eff_idx, None),
+            )
+        if not zero_as_one:
+            case_expr = case_expr.when(eff_idx.copy().eq(0), exp.Literal.string(""))
+        return self.sql(case_expr.else_(_element_at(eff_idx)))
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            has_g = "g" in unwrapped_mod.name
+            extra_flags = sorted({ch for ch in unwrapped_mod.name if ch != "g"})
+            if extra_flags:
+                self.unsupported(
+                    f"Regexp flags {extra_flags} are not supported in Presto REGEXP_REPLACE."
+                )
+        elif modifiers is not None:
+            self.unsupported("Presto REGEXP_REPLACE does not support the modifiers parameter.")
+
+        if position is not None:
+            sign = 1
+            cur: exp.Expr | None = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val != 1:
+                self.unsupported("Presto REGEXP_REPLACE does not support the position parameter.")
+
+        if occurrence is not None:
+            sign = 1
+            cur = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val != 0:
+                self.unsupported("Presto REGEXP_REPLACE does not support the occurrence parameter.")
+        elif expression.args.get("single_replace") and not has_g:
+            self.unsupported("Presto REGEXP_REPLACE always replaces all occurrences.")
+
+        return self.func(
+            "REGEXP_REPLACE",
+            this,
+            pattern,
+            replacement if replacement is not None else exp.Literal.string(""),
+        )

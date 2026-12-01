@@ -104,6 +104,24 @@ def _build_split(exp_class: Type[E]) -> t.Callable[[list], E]:
     )
 
 
+def _build_regexp_replace(
+    name: str, single_replace: bool = False
+) -> t.Callable[[list], exp.RegexpReplace | exp.Anonymous]:
+    def _builder(args: list) -> exp.RegexpReplace | exp.Anonymous:
+        if len(args) > 3:
+            return exp.Anonymous(this=name, expressions=args)
+        expr = exp.RegexpReplace(
+            this=seq_get(args, 0),
+            expression=seq_get(args, 1),
+            replacement=seq_get(args, 2),
+        )
+        if single_replace:
+            expr.set("single_replace", True)
+        return expr
+
+    return _builder
+
+
 # Skip the 'week' unit since ClickHouse's toStartOfWeek
 # uses an extra mode argument to specify the first day of the week
 TIMESTAMP_TRUNC_UNITS = {
@@ -342,6 +360,9 @@ class ClickHouseParser(parser.Parser):
         "NOTLIKE": build_like(exp.Like, not_like=True),
         "PARSEDATETIME": _build_datetime_format(exp.ParseDatetime),
         "RANDCANONICAL": exp.Rand.from_arg_list,
+        "REGEXP_REPLACE": _build_regexp_replace("REGEXP_REPLACE"),
+        "REPLACEREGEXPALL": _build_regexp_replace("replaceRegexpAll"),
+        "REPLACEREGEXPONE": _build_regexp_replace("replaceRegexpOne", single_replace=True),
         "STR_TO_DATE": _build_str_to_date,
         "TIMESTAMP_SUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),

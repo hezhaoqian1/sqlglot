@@ -6,6 +6,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import (
     approx_count_distinct_sql,
     property_sql,
+    regexp_replace_sql,
     rename_func,
     time_format,
     weekstart_unit_to_str,
@@ -672,3 +673,37 @@ class DorisGenerator(MySQLGenerator):
         if group is None:
             group = exp.Literal.number(0)
         return self.func("REGEXP_EXTRACT", expression.this, expression.expression, group)
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        if expression.args.get("part_index_zero_as_one"):
+            sign = 1
+            cur: exp.Expr | None = part_index
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            if cur is not None and cur.is_int:
+                if sign * int(cur.to_py()) == 0:
+                    return self.func("SPLIT_PART", this, delimiter, exp.Literal.number(1))
+            else:
+                adjusted = exp.If(
+                    this=part_index.copy().eq(0),
+                    true=exp.Literal.number(1),
+                    false=part_index.copy(),
+                )
+                return self.func("SPLIT_PART", this, delimiter, adjusted)
+
+        return self.func("SPLIT_PART", this, delimiter, part_index)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        return regexp_replace_sql(self, expression)

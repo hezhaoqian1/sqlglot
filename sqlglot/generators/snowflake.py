@@ -577,7 +577,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.EndsWith: rename_func("ENDSWITH"),
         exp.Rand: lambda self, e: self.func("RANDOM", e.this),
         exp.StrPosition: lambda self, e: strposition_sql(
-            self, e, func_name="CHARINDEX", supports_position=True
+            self, e, func_name="CHARINDEX", supports_position=True, supports_clamp_position=True
         ),
         exp.StrToDate: lambda self, e: self.func("DATE", e.this, self.format_time(e)),
         exp.StringToArray: rename_func("STRTOK_TO_ARRAY"),
@@ -781,12 +781,6 @@ class SnowflakeGenerator(generator.Generator):
             return super().trycast_sql(expression)
 
         return self.cast_sql(expression)
-
-    def log_sql(self, expression: exp.Log) -> str:
-        if not expression.expression:
-            return self.func("LN", expression.this)
-
-        return super().log_sql(expression)
 
     def greatest_sql(self, expression: exp.Greatest) -> str:
         name = "GREATEST_IGNORE_NULLS" if expression.args.get("ignore_nulls") else "GREATEST"
@@ -1173,14 +1167,12 @@ class SnowflakeGenerator(generator.Generator):
         return self.function_fallback_sql(expression)
 
     def splitpart_sql(self, expression: exp.SplitPart) -> str:
-        # Set part_index to 1 if missing
-        if not expression.args.get("delimiter"):
-            expression.set("delimiter", exp.Literal.string(" "))
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
 
-        if not expression.args.get("part_index"):
-            expression.set("part_index", exp.Literal.number(1))
-
-        return rename_func("SPLIT_PART")(self, expression)
+        delimiter = expression.args.get("delimiter") or exp.Literal.string(" ")
+        part_index = expression.args.get("part_index") or exp.Literal.number(1)
+        return self.func("SPLIT_PART", expression.this, delimiter, part_index)
 
     def uniform_sql(self, expression: exp.Uniform) -> str:
         gen = expression.args.get("gen")
@@ -1377,3 +1369,73 @@ class SnowflakeGenerator(generator.Generator):
                 _make_neg(count.copy(), None)
             )
         )
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        params_out: exp.Expr | None
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_mod.name:
+                if ch == "g":
+                    has_g = True
+                elif ch in ("c", "i", "m", "e", "s"):
+                    if ch not in translated:
+                        translated.append(ch)
+                else:
+                    unsupported_flags.append(ch)
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Snowflake REGEXP_REPLACE."
+                )
+            params_out = exp.Literal.string("".join(translated)) if translated else None
+        else:
+            params_out = modifiers
+
+        occ_out = occurrence
+        if occ_out is None and expression.args.get("single_replace") and not has_g:
+            occ_out = exp.Literal.number(1)
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if params_out is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out if occ_out is not None else exp.Literal.number(0),
+                    params_out,
+                ]
+            )
+        elif occ_out is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out,
+                ]
+            )
+        elif position is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position,
+                ]
+            )
+        elif replacement is not None:
+            args.append(replacement)
+
+        return self.func("REGEXP_REPLACE", *args)

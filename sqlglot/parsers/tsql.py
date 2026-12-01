@@ -467,6 +467,7 @@ class TSQLParser(parser.Parser):
             this=seq_get(args, 1),
             substr=seq_get(args, 0),
             position=seq_get(args, 2),
+            clamp_position=True,
         ),
         "COUNT": lambda args: exp.Count(this=seq_get(args, 0), expressions=args[1:], big_int=False),
         "COUNT_BIG": lambda args: exp.Count(

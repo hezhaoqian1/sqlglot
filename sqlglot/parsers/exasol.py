@@ -27,6 +27,18 @@ def _build_nullifzero(args: list) -> exp.If:
     return exp.If(this=cond, true=exp.Null(), false=exp.maybe_copy(seq_get(args, 0)))
 
 
+def _build_regexp_replace(args: list) -> exp.RegexpReplace | exp.Anonymous:
+    if len(args) > 5:
+        return exp.Anonymous(this="REGEXP_REPLACE", expressions=args)
+    return exp.RegexpReplace(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        replacement=seq_get(args, 2),
+        position=seq_get(args, 3),
+        occurrence=seq_get(args, 4),
+    )
+
+
 class ExasolParser(parser.Parser):
     STRING_AGG_DEFAULT_SEPARATOR = ""
 
@@ -78,13 +90,7 @@ class ExasolParser(parser.Parser):
             full_match=True,
         ),
         "REGEXP_SUBSTR": exp.RegexpExtract.from_arg_list,
-        "REGEXP_REPLACE": lambda args: exp.RegexpReplace(
-            this=seq_get(args, 0),
-            expression=seq_get(args, 1),
-            replacement=seq_get(args, 2),
-            position=seq_get(args, 3),
-            occurrence=seq_get(args, 4),
-        ),
+        "REGEXP_REPLACE": _build_regexp_replace,
         "TRUNC": build_formatted_trunc,
         "TRUNCATE": build_formatted_trunc,
         "TO_CHAR": build_timetostr_or_tochar,

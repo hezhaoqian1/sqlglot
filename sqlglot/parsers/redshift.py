@@ -30,6 +30,18 @@ def _build_date_delta(expr_type: Type[E]) -> t.Callable[[list], E]:
     return _builder
 
 
+def _build_regexp_replace(args: list) -> exp.RegexpReplace | exp.Anonymous:
+    if len(args) > 5:
+        return exp.Anonymous(this="REGEXP_REPLACE", expressions=args)
+    return exp.RegexpReplace(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        replacement=seq_get(args, 2),
+        position=seq_get(args, 3),
+        modifiers=seq_get(args, 4),
+    )
+
+
 class RedshiftParser(PostgresParser):
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.HIGH
     STRING_AGG_DEFAULT_SEPARATOR = ""
@@ -53,6 +65,7 @@ class RedshiftParser(PostgresParser):
         "DATE_DIFF": _build_date_delta(exp.TsOrDsDiff),
         "GETDATE": exp.CurrentTimestamp.from_arg_list,
         "LISTAGG": exp.GroupConcat.from_arg_list,
+        "REGEXP_REPLACE": _build_regexp_replace,
         "REGEXP_SUBSTR": lambda args: exp.RegexpExtract(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),

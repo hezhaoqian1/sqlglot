@@ -471,15 +471,6 @@ class PostgresGenerator(generator.Generator):
         exp.Pivot: no_pivot_sql,
         exp.Rand: rename_func("RANDOM"),
         exp.RegexpILike: lambda self, e: self.binary(e, "~*"),
-        exp.RegexpReplace: lambda self, e: self.func(
-            "REGEXP_REPLACE",
-            e.this,
-            e.expression,
-            e.args.get("replacement") or exp.Literal.string(""),
-            e.args.get("position"),
-            e.args.get("occurrence"),
-            regexp_replace_global_modifier(e),
-        ),
         exp.Right: _left_right_sql,
         exp.Round: _round_sql,
         exp.Select: transforms.preprocess(
@@ -1292,4 +1283,109 @@ class PostgresGenerator(generator.Generator):
             )
         return self.func(
             "DATE_PART", exp.Literal.string("epoch"), self.func("TO_TIMESTAMP", this, fmt)
+        )
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        idx_val: int | None = None
+        sign = 1
+        cur: exp.Expr | None = part_index
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            idx_val = sign * int(cur.to_py())
+
+        if expression.args.get("part_index_zero_as_one"):
+            if idx_val == 0:
+                return self.func("SPLIT_PART", this, delimiter, exp.Literal.number(1))
+            if idx_val is None:
+                adjusted = (
+                    exp.case()
+                    .when(part_index.copy().eq(0), exp.Literal.number(1))
+                    .else_(part_index.copy())
+                )
+                return self.func("SPLIT_PART", this, delimiter, adjusted)
+        elif idx_val == 0:
+            # Postgres SPLIT_PART raises an error for part_index = 0.
+            null_checks: list[exp.Expr] = []
+            if not this.is_string:
+                null_checks.append(this.copy().is_(exp.null()))
+            if not delimiter.is_string:
+                null_checks.append(delimiter.copy().is_(exp.null()))
+            if not null_checks:
+                return self.sql(exp.Literal.string(""))
+            return self.sql(
+                exp.case().when(exp.or_(*null_checks), exp.null()).else_(exp.Literal.string(""))
+            )
+
+        return self.func("SPLIT_PART", this, delimiter, part_index)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        if expression.this is None or expression.expression is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement") or exp.Literal.string("")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        raw_mod = expression.args.get("modifiers")
+        single_replace = bool(expression.args.get("single_replace"))
+
+        unwrapped_mod: exp.Expr | None = raw_mod
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+        mod_is_str = unwrapped_mod is not None and unwrapped_mod.is_string
+        has_g = mod_is_str and unwrapped_mod is not None and "g" in unwrapped_mod.name
+
+        # PostgreSQL 15+ overloads are strictly:
+        #   (source, pattern, replacement [, flags])
+        #   (source, pattern, replacement, start [, N [, flags]])
+        # Never emit 5-arg (..., start, flags) or shift occurrence into start.
+        if position is not None or occurrence is not None:
+            pos_out: exp.Expr = position if position is not None else exp.Literal.number(1)
+            occ_out: exp.Expr | None = occurrence
+            mod_out: exp.Expr | None
+
+            if occurrence is not None:
+                mod_out = raw_mod if has_g else regexp_replace_global_modifier(expression)
+            elif not single_replace or has_g:
+                occ_out = exp.Literal.number(0)
+                if mod_is_str and unwrapped_mod is not None:
+                    stripped = unwrapped_mod.name.replace("g", "")
+                    mod_out = exp.Literal.string(stripped) if stripped else None
+                else:
+                    mod_out = raw_mod
+            elif raw_mod is not None:
+                occ_out = exp.Literal.number(1)
+                mod_out = raw_mod
+            else:
+                mod_out = None
+
+            return self.func(
+                "REGEXP_REPLACE",
+                expression.this,
+                expression.expression,
+                replacement,
+                pos_out,
+                occ_out,
+                mod_out,
+            )
+
+        modifiers = raw_mod if has_g else regexp_replace_global_modifier(expression)
+        return self.func(
+            "REGEXP_REPLACE",
+            expression.this,
+            expression.expression,
+            replacement,
+            modifiers,
         )
