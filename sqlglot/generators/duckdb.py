@@ -2861,56 +2861,79 @@ class DuckDBGenerator(generator.Generator):
 
     def strposition_sql(self, expression: exp.StrPosition) -> str:
         this = expression.this
-        substr = expression.args["substr"]
-        position = expression.args.get("position")
-        clamp_position = expression.args.get("clamp_position")
-
-        if clamp_position and position:
-            position = exp.If(
-                this=exp.LTE(this=position, expression=exp.Literal.number(0)),
-                true=exp.Literal.number(1),
-                false=position.copy(),
-            )
+        substr = expression.args.get("substr")
+        if this is None or substr is None:
+            return self.function_fallback_sql(expression)
 
         # For BINARY/BLOB: DuckDB's STRPOS doesn't support BLOB types
         if _is_binary(this):
-            haystack: exp.Expr = exp.Hex(this=this)
-            offset: exp.Expr = exp.Literal.number(0)
+            if expression.args.get("occurrence"):
+                self.unsupported("STRPOS does not support the occurrence parameter.")
+
+            position = expression.args.get("position")
+            pos_val: int | None = None
             if position:
+                sign = 1
+                cur: exp.Expr | None = position
+                while True:
+                    if isinstance(cur, exp.Paren):
+                        cur = cur.this
+                    elif isinstance(cur, exp.Neg):
+                        sign = -sign
+                        cur = cur.this
+                    else:
+                        break
+                if cur is not None and cur.is_int:
+                    pos_val = sign * int(cur.to_py())
+
+            pos_expr: exp.Expr | None = position.copy() if position else None
+            if pos_expr is not None:
+                if expression.args.get("clamp_position"):
+                    if pos_val is None or pos_val <= 0:
+                        pos_expr = exp.If(
+                            this=exp.LTE(this=pos_expr.copy(), expression=exp.Literal.number(0)),
+                            true=exp.Literal.number(1),
+                            false=pos_expr.copy(),
+                        )
+                elif pos_val is not None and pos_val <= 0:
+                    self.unsupported("STRPOS does not support non-positive position.")
+
+            haystack: exp.Expr = exp.Hex(this=this.copy())
+            offset: exp.Expr = exp.Literal.number(0)
+            if pos_expr is not None:
                 # Bound the arithmetic too: DuckDB may fold unreachable CASE branches.
-                limit = exp.func("COALESCE", exp.ByteLength(this=this), 0) + 1
-                offset = exp.Least(this=position, expressions=[limit], ignore_nulls=True) - 1
-                haystack = exp.Substring(this=haystack, start=offset * 2 + 1)
+                limit = exp.func("COALESCE", exp.ByteLength(this=this.copy()), 0) + 1
+                offset = exp.Least(this=pos_expr.copy(), expressions=[limit], ignore_nulls=True) - 1
+                haystack = exp.Substring(this=haystack, start=offset.copy() * 2 + 1)
 
             # Match whole bytes, counting a two-character sentinel as the first byte.
             prefix = exp.RegexpExtract(
                 this=exp.DPipe(this=exp.Literal.string("xx"), expression=haystack),
                 expression=exp.DPipe(
-                    this=exp.Literal.string("^(xx(?:..)*?)"), expression=exp.Hex(this=substr)
+                    this=exp.Literal.string("^(xx(?:..)*?)"),
+                    expression=exp.Hex(this=substr.copy()),
                 ),
                 group=exp.Literal.number(1),
             )
             result: exp.Expr = exp.paren(exp.Length(this=prefix) // 2)
-            if position:
+            if pos_expr is not None:
                 result = (
                     exp.case()
                     .when(
                         exp.or_(
-                            this.is_(exp.null()), substr.is_(exp.null()), position.is_(exp.null())
+                            this.copy().is_(exp.null()),
+                            substr.copy().is_(exp.null()),
+                            pos_expr.copy().is_(exp.null()),
                         ),
                         exp.null(),
                     )
                     .when(
-                        position > exp.func("GREATEST", exp.ByteLength(this=this), 1),
+                        pos_expr.copy() > exp.func("GREATEST", exp.ByteLength(this=this.copy()), 1),
                         exp.Literal.number(0),
                     )
                     .else_(exp.func("COALESCE", exp.func("NULLIF", result, 0) + offset, 0))
                 )
             return self.sql(result)
-
-        if clamp_position and position:
-            expression = expression.copy()
-            expression.set("position", position)
 
         return strposition_sql(self, expression)
 
