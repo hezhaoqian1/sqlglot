@@ -4288,15 +4288,20 @@ class Generator:
         return self.func("CONCAT", *expressions)
 
     def concatws_sql(self, expression: exp.ConcatWs) -> str:
-        if self.dialect.CONCAT_WS_COALESCE and not expression.args.get("coalesce"):
+        if (
+            self.dialect.CONCAT_WS_COALESCE
+            and not expression.args.get("coalesce")
+            and expression.expressions
+        ):
             # Dialect's CONCAT_WS function skips NULL args, but the expression does not.
             # Wrap the entire call in a CASE expression that returns NULL if any input IS NULL.
             all_args = expression.expressions
-            expression.set("coalesce", True)
+            coalesced = expression.copy()
+            coalesced.set("coalesce", True)
             return self.sql(
                 exp.case()
-                .when(exp.or_(*(arg.is_(exp.null()) for arg in all_args)), exp.null())
-                .else_(expression)
+                .when(exp.or_(*(arg.copy().is_(exp.null()) for arg in all_args)), exp.null())
+                .else_(coalesced)
             )
 
         return self.func(

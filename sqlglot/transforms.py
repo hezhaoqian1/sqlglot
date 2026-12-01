@@ -35,12 +35,11 @@ def preprocess(
     def _to_sql(self: Generator, expression: exp.Expr) -> str:
         expression_type = type(expression)
 
-        try:
-            expression = transforms[0](expression)
-            for transform in transforms[1:]:
+        for transform in transforms:
+            try:
                 expression = transform(expression)
-        except UnsupportedError as unsupported_error:
-            self.unsupported(str(unsupported_error))
+            except UnsupportedError as unsupported_error:
+                self.unsupported(str(unsupported_error))
 
         if generator:
             return generator(self, expression)
@@ -471,13 +470,14 @@ def unqualify_unnest(expression: exp.Expr) -> exp.Expr:
         unnest_aliases = {
             unnest.alias
             for unnest in find_all_in_scope(expression, exp.Unnest)
-            if isinstance(unnest.parent, (exp.From, exp.Join))
+            if unnest.alias and isinstance(unnest.parent, (exp.From, exp.Join))
         }
         if unnest_aliases:
-            for column in expression.find_all(exp.Column):
-                leftmost_part = column.parts[0]
-                if leftmost_part.arg_key != "this" and leftmost_part.this in unnest_aliases:
-                    leftmost_part.pop()
+            for column in find_all_in_scope(expression, exp.Column, include_udtfs=True):
+                if column.parts:
+                    leftmost_part = column.parts[0]
+                    if leftmost_part.arg_key != "this" and leftmost_part.this in unnest_aliases:
+                        leftmost_part.pop()
 
     return expression
 
@@ -819,12 +819,15 @@ def add_within_group_for_percentiles(expression: exp.Expr) -> exp.Expr:
     if (
         isinstance(expression, exp.PERCENTILES)
         and not isinstance(expression.parent, exp.WithinGroup)
+        and expression.this
         and expression.expression
     ):
-        column = expression.this.pop()
-        expression.set("this", expression.expression.pop())
+        column = expression.this.copy()
+        percentile = expression.copy()
+        percentile.set("this", expression.expression.copy())
+        percentile.set("expression", None)
         order = exp.Order(expressions=[exp.Ordered(this=column)])
-        expression = exp.WithinGroup(this=expression, expression=order)
+        return exp.WithinGroup(this=percentile, expression=order)
 
     return expression
 
@@ -836,9 +839,15 @@ def remove_within_group_for_percentiles(expression: exp.Expr) -> exp.Expr:
         and isinstance(expression.this, exp.PERCENTILES)
         and isinstance(expression.expression, exp.Order)
     ):
+        ordered = expression.expression.find(exp.Ordered)
+        if not ordered:
+            return expression
+
         quantile = expression.this.this
-        input_value = t.cast(exp.Ordered, expression.find(exp.Ordered)).this
-        return expression.replace(exp.ApproxQuantile(this=input_value, quantile=quantile))
+        return exp.ApproxQuantile(
+            this=ordered.this.copy() if ordered.this else None,
+            quantile=quantile.copy() if quantile is not None else None,
+        )
 
     return expression
 
@@ -846,18 +855,31 @@ def remove_within_group_for_percentiles(expression: exp.Expr) -> exp.Expr:
 def add_recursive_cte_column_names(expression: exp.Expr) -> exp.Expr:
     """Uses projection output names in recursive CTE definitions to define the CTEs' columns."""
     if isinstance(expression, exp.With) and expression.recursive:
-        next_name = name_sequence("_c_")
-
         for cte in expression.expressions:
-            if not cte.args["alias"].columns:
-                query = cte.this
-                if isinstance(query, exp.SetOperation):
-                    query = query.this
+            alias = cte.args.get("alias")
+            if not alias or alias.columns:
+                continue
 
-                cte.args["alias"].set(
-                    "columns",
-                    [exp.to_identifier(s.alias_or_name or next_name()) for s in query.selects],
-                )
+            query = cte.this
+            while isinstance(query, (exp.SetOperation, exp.Subquery)):
+                query = query.this
+
+            selects = query.selects if isinstance(query, exp.Query) else []
+            if not selects or any(s.is_star for s in selects):
+                continue
+
+            next_name = name_sequence("_c_")
+            taken = {s.alias_or_name.lower() for s in selects if s.alias_or_name}
+            columns: list[exp.Identifier] = []
+            for s in selects:
+                name = s.alias_or_name
+                if not name:
+                    name = next_name()
+                    while name.lower() in taken:
+                        name = next_name()
+                    taken.add(name.lower())
+                columns.append(exp.to_identifier(name))
+            alias.set("columns", columns)
 
     return expression
 
@@ -866,10 +888,13 @@ def epoch_cast_to_ts(expression: exp.Expr) -> exp.Expr:
     """Replace 'epoch' in casts by the equivalent date literal."""
     if (
         isinstance(expression, (exp.Cast, exp.TryCast))
+        and expression.this
+        and expression.this.is_string
         and expression.name.lower() == "epoch"
         and expression.to.this in exp.DataType.TEMPORAL_TYPES
     ):
-        expression.this.replace(exp.Literal.string("1970-01-01 00:00:00"))
+        expression = expression.copy()
+        expression.set("this", exp.Literal.string("1970-01-01 00:00:00"))
 
     return expression
 
@@ -1047,8 +1072,10 @@ def ctas_with_tmp_tables_to_create_tmp_view(
         if expression.expression:
             return exp.Create(
                 kind="TEMPORARY VIEW",
-                this=expression.this,
-                expression=expression.expression,
+                this=expression.this.copy() if expression.this else None,
+                expression=expression.expression.copy(),
+                replace=expression.args.get("replace"),
+                exists=expression.args.get("exists"),
             )
         return tmp_storage_provider(expression)
 
@@ -1251,16 +1278,27 @@ def any_to_exists(expression: exp.Expr) -> exp.Expr:
     """
     if isinstance(expression, exp.Select):
         for any_expr in expression.find_all(exp.Any):
-            this: exp.Expr = any_expr.this
-            if isinstance(this, exp.Query) or isinstance(any_expr.parent, (exp.Like, exp.ILike)):
+            this: exp.Expr | None = any_expr.this
+            if not this:
+                continue
+            unwrapped = this.unnest()
+            if isinstance(unwrapped, (exp.Query, exp.Values)) or isinstance(
+                any_expr.parent, (exp.Like, exp.ILike)
+            ):
                 continue
 
             binop = any_expr.parent
             if isinstance(binop, exp.Binary):
-                lambda_arg = exp.to_identifier("x")
+                other = binop.expression if binop.this is any_expr else binop.this
+                taken = (
+                    {ident.name.lower() for ident in other.find_all(exp.Identifier)}
+                    if other
+                    else set()
+                )
+                lambda_arg = exp.to_identifier(find_new_name(taken, "x"))
                 any_expr.replace(lambda_arg)
-                lambda_expr = exp.Lambda(this=binop.copy(), expressions=[lambda_arg])
-                binop.replace(exp.Exists(this=this.unnest(), expression=lambda_expr))
+                lambda_expr = exp.Lambda(this=binop.copy(), expressions=[lambda_arg.copy()])
+                binop.replace(exp.Exists(this=unwrapped, expression=lambda_expr))
 
     return expression
 
