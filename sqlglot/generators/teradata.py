@@ -41,6 +41,8 @@ def _date_add_sql(
 
 class TeradataGenerator(generator.Generator):
     DAYOFWEEK_NAME = "DAYOFWEEK"
+    EXTRACT_DOW_IS_ZERO_BASED = False
+    EXTRACT_ISODOW_SUPPORTED = False
     SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
@@ -231,6 +233,13 @@ class TeradataGenerator(generator.Generator):
 
         to_char = exp.func("to_char", expression.expression, exp.Literal.string("Q"))
         return self.sql(exp.cast(to_char, exp.DType.INT))
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        zero_based_expr = exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))
 
     def interval_sql(self, expression: exp.Interval) -> str:
         multiplier = 0

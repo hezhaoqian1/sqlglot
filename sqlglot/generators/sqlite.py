@@ -145,6 +145,8 @@ class SQLiteGenerator(generator.Generator):
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
+    DAYOFWEEK_ZERO_BASED = True
+    EXTRACT_DOW_IS_ZERO_BASED = False
     JOIN_HINTS = False
     TABLE_HINTS = False
     QUERY_HINTS = False
@@ -547,12 +549,49 @@ class SQLiteGenerator(generator.Generator):
             return self.func("STRFTIME", "'%Y-%m-%d %H:%M:%f'", "'now'")
         return super().attimezone_sql(expression)
 
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        if not expression.this:
+            return self.func("DAYOFWEEK")
+        return self.sql(
+            exp.cast(
+                exp.TimeToStr(this=expression.this.copy(), format=exp.Literal.string("%w")),
+                exp.DType.INT,
+                copy=False,
+            )
+        )
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        if not expression.this:
+            return self.func("DAYOFWEEK_ISO")
+        dow = exp.cast(
+            exp.TimeToStr(this=expression.this.copy(), format=exp.Literal.string("%w")),
+            exp.DType.INT,
+            copy=False,
+        )
+        zero_based_expr = exp.paren(exp.paren(dow + 6, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         part = expression.name.upper()
-        fmt = DATE_PART_FORMATS.get(part)
         value = expression.expression
+        if value:
+            if expression.args.get("zero_based_dow"):
+                return self.dayofweek_sql(exp.DayOfWeek(this=value.copy(), zero_based=True))
+            if part in ("DOW", "DAYOFWEEK", "WEEKDAY"):
+                return self.dayofweek_sql(exp.DayOfWeek(this=value.copy(), zero_based=False))
+            if part in ("ISODOW", "DAYOFWEEKISO", "DOW_ISO"):
+                return self.dayofweekiso_sql(exp.DayOfWeekIso(this=value.copy()))
+
+        fmt = DATE_PART_FORMATS.get(part)
         # PostgreSQL DATE_PART returns double precision even for integral fields.
-        if fmt and value.unnest().is_type(exp.DType.DATE) and not expression.args.get("date_part"):
+        if (
+            fmt
+            and value
+            and value.unnest().is_type(exp.DType.DATE)
+            and not expression.args.get("date_part")
+        ):
             field: exp.Expr = exp.TimeToStr(this=value.copy(), format=exp.Literal.string(fmt))
             if part == "QUARTER":
                 # Adding 2 to the two-digit month coerces it to an integer before division.

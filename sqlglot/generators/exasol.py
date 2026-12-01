@@ -272,6 +272,8 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
 
 
 class ExasolGenerator(generator.Generator):
+    EXTRACT_DOW_IS_ZERO_BASED = False
+    EXTRACT_ISODOW_SUPPORTED = False
     DATA_TYPE_SPECIFIERS_ALLOWED = True
     SELECT_KINDS = ()
     TRY_SUPPORTED = False
@@ -328,6 +330,13 @@ class ExasolGenerator(generator.Generator):
 
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return f"CAST(TO_CHAR({self.sql(expression, 'this')}, 'D') AS INTEGER)"
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        zero_based_expr = exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))
 
     def datatype_sql(self, expression: exp.DataType) -> str:
         # Exasol supports a fixed default precision of 3 for TIMESTAMP WITH LOCAL TIME ZONE

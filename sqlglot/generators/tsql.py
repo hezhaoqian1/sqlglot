@@ -471,6 +471,13 @@ class TSQLGenerator(generator.Generator):
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return self.func("DATEPART", "WEEKDAY", expression.this)
 
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        zero_based_expr = exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         if (
             expression.args.get("uses_session_timezone")
@@ -498,6 +505,8 @@ class TSQLGenerator(generator.Generator):
                 not expression.args.get("date_part") or isinstance(part, (exp.Var, exp.Literal))
             ):
                 name = part.name.upper()
+            if name in ("ISODOW", "DAYOFWEEKISO", "DOW_ISO") and expression.expression:
+                return self.dayofweekiso_sql(exp.DayOfWeekIso(this=expression.expression.copy()))
             if name != "DOY":
                 return self.func(
                     "DATEPART", DATE_PART_UNMAPPING.get(name) or part, expression.expression
