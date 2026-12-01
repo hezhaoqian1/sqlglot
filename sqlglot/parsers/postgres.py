@@ -205,6 +205,12 @@ class PostgresParser(parser.Parser):
             this=seq_get(args, 0), length=exp.Literal.number(512)
         ),
         "LEVENSHTEIN_LESS_EQUAL": _build_levenshtein_less_equal,
+        "SPLIT_PART": lambda args: exp.SplitPart(
+            this=seq_get(args, 0),
+            delimiter=seq_get(args, 1),
+            part_index=seq_get(args, 2),
+            empty_delimiter_returns_whole=True,
+        ),
         "JSON_OBJECT_AGG": lambda args: exp.JSONObjectAgg(expressions=args),
         "JSONB_OBJECT_AGG": exp.JSONBObjectAgg.from_arg_list,
         "WIDTH_BUCKET": lambda args: (

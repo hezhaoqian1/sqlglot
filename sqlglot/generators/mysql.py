@@ -1082,3 +1082,213 @@ class MySQLGenerator(generator.Generator):
             return self.func("SUBSTRING", expression.this, start, expression.args.get("length"))
 
         return self.function_fallback_sql(expression)
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        zero_as_one = bool(expression.args.get("part_index_zero_as_one"))
+        empty_whole = bool(expression.args.get("empty_delimiter_returns_whole"))
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+        this_is_str = unwrapped_this is not None and unwrapped_this.is_string
+
+        unwrapped_delim: exp.Expr | None = delimiter
+        while isinstance(unwrapped_delim, exp.Paren):
+            unwrapped_delim = unwrapped_delim.this
+        delim_str = (
+            unwrapped_delim.name
+            if unwrapped_delim is not None and unwrapped_delim.is_string
+            else None
+        )
+
+        idx_val: int | None = None
+        sign = 1
+        cur: exp.Expr | None = part_index
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            idx_val = sign * int(cur.to_py())
+
+        if zero_as_one and idx_val == 0:
+            idx_val = 1
+
+        # Clean fast-path for known non-empty delimiter with part_index 1 or -1
+        if delim_str is not None and delim_str != "" and idx_val in (1, -1):
+            return self.func("SUBSTRING_INDEX", this, delimiter, exp.Literal.number(idx_val))
+
+        null_checks: list[exp.Expr] = []
+        if not this_is_str:
+            null_checks.append(this.copy().is_(exp.null()))
+        if delim_str is None:
+            null_checks.append(delimiter.copy().is_(exp.null()))
+        if idx_val is None:
+            null_checks.append(part_index.copy().is_(exp.null()))
+
+        def _wrap_null(result_expr: exp.Expr) -> str:
+            if not null_checks:
+                return self.sql(result_expr)
+            return self.sql(exp.case().when(exp.or_(*null_checks), exp.null()).else_(result_expr))
+
+        if idx_val == 0:
+            return _wrap_null(exp.Literal.string(""))
+
+        def _empty_delim_branch(eff_idx_expr: exp.Expr, known_idx: int | None) -> exp.Expr:
+            if empty_whole:
+                if known_idx is not None:
+                    return this.copy() if known_idx in (1, -1) else exp.Literal.string("")
+                return (
+                    exp.case()
+                    .when(
+                        exp.or_(
+                            eff_idx_expr.copy().eq(exp.Literal.number(1)),
+                            eff_idx_expr.copy().eq(exp.Literal.number(-1)),
+                        ),
+                        this.copy(),
+                    )
+                    .else_(exp.Literal.string(""))
+                )
+            if known_idx is not None:
+                if known_idx > 0:
+                    return exp.Substring(
+                        this=this.copy(),
+                        start=exp.Literal.number(known_idx),
+                        length=exp.Literal.number(1),
+                    )
+                neg_start: exp.Expr = (
+                    exp.Length(this=this.copy())
+                    if known_idx == -1
+                    else exp.Length(this=this.copy()) - exp.Literal.number(-(known_idx + 1))
+                )
+                return (
+                    exp.case()
+                    .when(
+                        exp.Length(this=this.copy()) >= exp.Literal.number(-known_idx),
+                        exp.Substring(
+                            this=this.copy(),
+                            start=neg_start,
+                            length=exp.Literal.number(1),
+                        ),
+                    )
+                    .else_(exp.Literal.string(""))
+                )
+            return (
+                exp.case()
+                .when(
+                    eff_idx_expr.copy() > 0,
+                    exp.Substring(
+                        this=this.copy(),
+                        start=eff_idx_expr.copy(),
+                        length=exp.Literal.number(1),
+                    ),
+                )
+                .when(
+                    exp.and_(
+                        eff_idx_expr.copy() < 0,
+                        exp.Length(this=this.copy()) >= exp.Abs(this=eff_idx_expr.copy()),
+                    ),
+                    exp.Substring(
+                        this=this.copy(),
+                        start=exp.Length(this=this.copy()) + eff_idx_expr.copy() + 1,
+                        length=exp.Literal.number(1),
+                    ),
+                )
+                .else_(exp.Literal.string(""))
+            )
+
+        if delim_str == "":
+            eff_idx: exp.Expr = (
+                exp.If(
+                    this=part_index.copy().eq(0),
+                    true=exp.Literal.number(1),
+                    false=part_index.copy(),
+                )
+                if zero_as_one and idx_val is None
+                else (exp.Literal.number(idx_val) if idx_val is not None else part_index.copy())
+            )
+            return _wrap_null(_empty_delim_branch(eff_idx, idx_val))
+
+        def _parts_count() -> exp.Expr:
+            replaced = exp.func("REPLACE", this.copy(), delimiter.copy(), exp.Literal.string(""))
+            diff = exp.Length(this=this.copy()) - exp.Length(this=replaced)
+            if delim_str is not None and len(delim_str) == 1:
+                return diff + exp.Literal.number(1)
+            denom: exp.Expr = (
+                exp.Literal.number(len(delim_str))
+                if delim_str is not None
+                else exp.Length(this=delimiter.copy())
+            )
+            return exp.Div(this=exp.paren(diff, copy=False), expression=denom) + exp.Literal.number(
+                1
+            )
+
+        def _extract_part(idx_expr: exp.Expr, positive: bool) -> exp.Expr:
+            inner = exp.SubstringIndex(this=this.copy(), delimiter=delimiter.copy(), count=idx_expr)
+            return exp.SubstringIndex(
+                this=inner,
+                delimiter=delimiter.copy(),
+                count=exp.Literal.number(-1 if positive else 1),
+            )
+
+        case_expr = exp.case()
+        if null_checks:
+            case_expr = case_expr.when(exp.or_(*null_checks), exp.null())
+
+        if idx_val is not None:
+            if delim_str is None:
+                case_expr = case_expr.when(
+                    delimiter.copy().eq(exp.Literal.string("")),
+                    _empty_delim_branch(exp.Literal.number(idx_val), idx_val),
+                )
+            if idx_val in (1, -1):
+                return self.sql(
+                    case_expr.else_(
+                        exp.SubstringIndex(
+                            this=this.copy(),
+                            delimiter=delimiter.copy(),
+                            count=exp.Literal.number(idx_val),
+                        )
+                    )
+                )
+            return self.sql(
+                case_expr.when(
+                    _parts_count() < exp.Literal.number(abs(idx_val)),
+                    exp.Literal.string(""),
+                ).else_(_extract_part(exp.Literal.number(idx_val), idx_val > 0))
+            )
+
+        eff_idx = (
+            exp.If(
+                this=part_index.copy().eq(0),
+                true=exp.Literal.number(1),
+                false=part_index.copy(),
+            )
+            if zero_as_one
+            else part_index.copy()
+        )
+        if delim_str is None:
+            case_expr = case_expr.when(
+                delimiter.copy().eq(exp.Literal.string("")),
+                _empty_delim_branch(eff_idx, None),
+            )
+        if not zero_as_one:
+            case_expr = case_expr.when(eff_idx.copy().eq(0), exp.Literal.string(""))
+        return self.sql(
+            case_expr.when(
+                _parts_count() < exp.Abs(this=eff_idx.copy()),
+                exp.Literal.string(""),
+            )
+            .when(eff_idx.copy() > 0, _extract_part(eff_idx.copy(), True))
+            .else_(_extract_part(eff_idx.copy(), False))
+        )
