@@ -890,6 +890,105 @@ class SQLiteGenerator(generator.Generator):
     def trunc_sql(self, expression: exp.Trunc) -> str:
         return self.func("TRUNC", expression.this)
 
+    def round_sql(self, expression: exp.Round) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        decimals = expression.args.get("decimals")
+        truncate = expression.args.get("truncate")
+
+        if truncate is not None:
+            unwrapped_trunc: exp.Expr | None = truncate
+            while isinstance(unwrapped_trunc, exp.Paren):
+                unwrapped_trunc = unwrapped_trunc.this
+            is_default_mode = unwrapped_trunc is not None and (
+                (
+                    unwrapped_trunc.is_string
+                    and unwrapped_trunc.name.upper()
+                    in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO")
+                )
+                or (unwrapped_trunc.is_int and int(unwrapped_trunc.to_py()) == 0)
+            )
+            if not is_default_mode:
+                self.unsupported(
+                    "SQLite ROUND does not support custom rounding or truncation modes."
+                )
+
+        if decimals is None or expression.args.get("negative_decimals_are_zero"):
+            return self.func("ROUND", this, decimals)
+
+        sign = 1
+        cur: exp.Expr | None = decimals
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+
+        if cur is not None and cur.is_int:
+            dec_val = sign * int(cur.to_py())
+            if dec_val >= 0:
+                return self.func("ROUND", this, decimals)
+
+            k = -dec_val
+            if k >= 309:
+                return self.sql(
+                    exp.case()
+                    .when(this.copy().is_(exp.null()), exp.null())
+                    .else_(exp.Literal.number("0.0"))
+                )
+            factor: exp.Expr = (
+                exp.Literal.number(f"{10**k}.0")
+                if k <= 15
+                else exp.Pow(this=exp.Literal.number("10.0"), expression=exp.Literal.number(k))
+            )
+            scaled: exp.Expr = exp.Mul(
+                this=exp.Round(this=exp.Div(this=this.copy(), expression=factor.copy())),
+                expression=factor,
+            )
+            if isinstance(expression.parent, (exp.Binary, exp.Unary)):
+                scaled = exp.paren(scaled, copy=False)
+            return self.sql(scaled)
+
+        neg_inner = (
+            exp.paren(decimals.copy(), copy=False)
+            if isinstance(decimals, (exp.Binary, exp.Unary))
+            else decimals.copy()
+        )
+        factor = exp.Pow(this=exp.Literal.number("10.0"), expression=exp.Neg(this=neg_inner))
+        cond_lhs = (
+            exp.paren(decimals.copy(), copy=False)
+            if isinstance(decimals, exp.Binary)
+            else decimals.copy()
+        )
+        return self.sql(
+            exp.case()
+            .when(
+                exp.LTE(this=cond_lhs.copy(), expression=exp.Literal.number(-309)),
+                exp.case()
+                .when(this.copy().is_(exp.null()), exp.null())
+                .else_(exp.Literal.number("0.0")),
+            )
+            .when(
+                exp.LT(this=cond_lhs, expression=exp.Literal.number(0)),
+                exp.Mul(
+                    this=exp.Round(this=exp.Div(this=this.copy(), expression=factor.copy())),
+                    expression=factor,
+                ),
+            )
+            .else_(
+                exp.Round(
+                    this=this.copy(),
+                    decimals=decimals.copy(),
+                    negative_decimals_are_zero=True,
+                )
+            )
+        )
+
     def generateseries_sql(self, expression: exp.GenerateSeries) -> str:
         parent = expression.parent
         alias = parent and parent.args.get("alias")

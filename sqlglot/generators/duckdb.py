@@ -5175,12 +5175,24 @@ class DuckDBGenerator(generator.Generator):
 
     def round_sql(self, expression: exp.Round) -> str:
         this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
         decimals = expression.args.get("decimals")
         truncate = expression.args.get("truncate")
 
         if decimals is not None and expression.args.get("negative_decimals_are_zero"):
-            if decimals.is_int:
-                decimals = exp.Literal.number(max(0, decimals.to_py()))
+            sign = 1
+            cur: exp.Expr | None = decimals
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            if cur is not None and cur.is_int:
+                decimals = exp.Literal.number(max(0, sign * int(cur.to_py())))
             else:
                 # DuckDB's DECIMAL overload requires constant precision; SQLite rounds doubles.
                 this = exp.cast(this, exp.DType.DOUBLE)

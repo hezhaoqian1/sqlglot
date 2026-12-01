@@ -5295,6 +5295,44 @@ class Generator:
 
         return self.func("LOG", this, expr)
 
+    def round_sql(self, expression: exp.Round) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+
+        decimals = expression.args.get("decimals")
+        if decimals is not None and expression.args.get("negative_decimals_are_zero"):
+            sign = 1
+            cur: exp.Expr | None = decimals
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            if cur is not None and cur.is_int:
+                if sign * int(cur.to_py()) < 0:
+                    decimals = exp.Literal.number(0)
+            else:
+                cond_lhs = (
+                    exp.paren(decimals.copy(), copy=False)
+                    if isinstance(decimals, exp.Binary)
+                    else decimals.copy()
+                )
+                decimals = exp.If(
+                    this=exp.LT(this=cond_lhs, expression=exp.Literal.number(0)),
+                    true=exp.Literal.number(0),
+                    false=decimals.copy(),
+                )
+
+        return self.func(
+            self.function_name(expression),
+            expression.this,
+            decimals,
+            expression.args.get("truncate"),
+        )
+
     def use_sql(self, expression: exp.Use) -> str:
         kind = self.sql(expression, "kind")
         kind = f" {kind}" if kind else ""

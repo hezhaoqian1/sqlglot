@@ -283,20 +283,68 @@ def _versioned_anyvalue_sql(self: PostgresGenerator, expression: exp.AnyValue) -
 
 
 def _round_sql(self: PostgresGenerator, expression: exp.Round) -> str:
-    this = self.sql(expression, "this")
-    decimals = self.sql(expression, "decimals")
+    if expression.this is None:
+        return self.function_fallback_sql(expression)
 
-    if not decimals:
+    truncate = expression.args.get("truncate")
+    if truncate is not None:
+        unwrapped_trunc: exp.Expr | None = truncate
+        while isinstance(unwrapped_trunc, exp.Paren):
+            unwrapped_trunc = unwrapped_trunc.this
+        is_default_mode = unwrapped_trunc is not None and (
+            (
+                unwrapped_trunc.is_string
+                and unwrapped_trunc.name.upper()
+                in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO")
+            )
+            or (unwrapped_trunc.is_int and int(unwrapped_trunc.to_py()) == 0)
+        )
+        if not is_default_mode:
+            self.unsupported("Postgres ROUND does not support custom rounding or truncation modes.")
+
+    this = self.sql(expression, "this")
+    decimals_expr = expression.args.get("decimals")
+
+    if decimals_expr is None:
         return self.func("ROUND", this)
 
-    if not expression.type:
+    if expression.args.get("negative_decimals_are_zero"):
+        sign = 1
+        cur: exp.Expr | None = decimals_expr
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int:
+            if sign * int(cur.to_py()) < 0:
+                decimals_expr = exp.Literal.number(0)
+        else:
+            cond_lhs = (
+                exp.paren(decimals_expr.copy(), copy=False)
+                if isinstance(decimals_expr, exp.Binary)
+                else decimals_expr.copy()
+            )
+            decimals_expr = exp.If(
+                this=exp.LT(this=cond_lhs, expression=exp.Literal.number(0)),
+                true=exp.Literal.number(0),
+                false=decimals_expr.copy(),
+            )
+
+    decimals = self.sql(decimals_expr)
+
+    annotated = expression
+    if not annotated.type:
         from sqlglot.optimizer.annotate_types import annotate_types
 
-        expression = annotate_types(expression, dialect=self.dialect)
+        annotated = annotate_types(expression.copy(), dialect=self.dialect)
 
     # ROUND(double precision, integer) is not permitted in Postgres
     # so it's necessary to cast to decimal before rounding.
-    if expression.this.is_type(exp.DType.DOUBLE):
+    if annotated.this.is_type(exp.DType.DOUBLE):
         decimal_type = exp.DType.DECIMAL.into_expr(expressions=expression.expressions)
         this = self.sql(exp.Cast(this=this, to=decimal_type))
 
