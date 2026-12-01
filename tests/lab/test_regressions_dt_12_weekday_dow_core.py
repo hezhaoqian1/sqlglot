@@ -82,6 +82,46 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
             "SELECT DAY_OF_WEEK_ISO(d)",
         )
 
+    def test_b3_hive_spark2_spark_databricks_weekday_and_iso(self) -> None:
+        for src in ("spark2", "spark", "databricks"):
+            for target in ("spark2", "spark", "databricks", "mysql"):
+                with self.subTest(src=src, target=target):
+                    self.assertEqual(
+                        sqlglot.transpile("SELECT WEEKDAY(d)", read=src, write=target)[0],
+                        "SELECT WEEKDAY(d)",
+                    )
+            self.assertEqual(
+                sqlglot.transpile("SELECT WEEKDAY(d)", read=src, write="hive")[0],
+                "SELECT ((DAYOFWEEK(TO_DATE(d)) + 5) % 7)",
+            )
+
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="postgres", write="spark")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="postgres", write="hive")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="spark")[0],
+            "SELECT EXTRACT(DOW_ISO FROM d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="spark2")[0],
+            "SELECT (((DAYOFWEEK(d) + 5) % 7) + 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="hive")[0],
+            "SELECT (((DAYOFWEEK(d) + 5) % 7) + 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile(
+                "SELECT EXTRACT(DAYOFWEEKISO FROM d)", read="snowflake", write="spark"
+            )[0],
+            "SELECT EXTRACT(DOW_ISO FROM d)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

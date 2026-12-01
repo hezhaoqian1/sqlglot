@@ -55,6 +55,7 @@ def _dateadd_sql(self: SparkGenerator, expression: exp.TsOrDsAdd | exp.Timestamp
 
 
 class SparkGenerator(Spark2Generator):
+    EXTRACT_ISODOW_SUPPORTED = True
     SUPPORTS_TO_NUMBER = True
     PAD_FILL_PATTERN_IS_REQUIRED = False
     SUPPORTS_CONVERT_TIMEZONE = True

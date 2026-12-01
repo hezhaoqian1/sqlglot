@@ -151,6 +151,7 @@ class Spark2Generator(HiveGenerator):
         *HIVE_TS_OR_DS_EXPRESSIONS,
         exp.DayOfMonth,
         exp.DayOfWeek,
+        exp.DayOfWeekIso,
         exp.DayOfYear,
         exp.WeekOfYear,
     )
@@ -331,8 +332,6 @@ class Spark2Generator(HiveGenerator):
         return self.func("TRUNC", expression.this, weekstart_unit_to_str(self, expression))
 
     def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
-        # Spark DAYOFWEEK is Sunday=1..Saturday=7; ISO is Monday=1..Sunday=7
-        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
-        return self.sql(
-            exp.paren(exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False) + 1, copy=False)
-        )
+        if expression.args.get("zero_based"):
+            return self.func("WEEKDAY", expression.this)
+        return super().dayofweekiso_sql(expression)

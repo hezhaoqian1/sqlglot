@@ -230,6 +230,8 @@ def _to_date_sql(self: HiveGenerator, expression: exp.TsOrDsToDate) -> str:
 
 class HiveGenerator(generator.Generator):
     DAYOFWEEK_NAME = "DAYOFWEEK"
+    EXTRACT_DOW_IS_ZERO_BASED = False
+    EXTRACT_ISODOW_SUPPORTED = False
     BYTE_STRING_FUNCTION = "UNHEX"
     SELECT_KINDS = ()
     TRY_SUPPORTED = False
@@ -632,6 +634,14 @@ class HiveGenerator(generator.Generator):
             this = this.this
 
         return self.func("DATE_FORMAT", this, self.format_time(expression))
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        # Hive/Spark DAYOFWEEK is Sunday=1..Saturday=7; ISO is Monday=1..Sunday=7 (or 0..6 if zero_based)
+        dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
+        zero_based_expr = exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False)
+        if expression.args.get("zero_based"):
+            return self.sql(zero_based_expr)
+        return self.sql(exp.paren(zero_based_expr + 1, copy=False))
 
     def usingproperty_sql(self, expression: exp.UsingProperty) -> str:
         kind = expression.args.get("kind")

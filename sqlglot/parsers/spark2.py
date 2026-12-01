@@ -18,10 +18,10 @@ def build_as_cast(to_type: str) -> t.Callable[[list], exp.Expr]:
     return lambda args: exp.Cast(this=seq_get(args, 0), to=exp.DataType.from_str(to_type))
 
 
-def _build_ts_or_ds_to_date(klass: type[exp.Expr]) -> t.Callable[[list], exp.Expr]:
+def _build_ts_or_ds_to_date(klass: type[exp.Expr], **kwargs: t.Any) -> t.Callable[[list], exp.Expr]:
     def _builder(args: list) -> exp.Expr:
         arg = seq_get(args, 0)
-        return klass(this=exp.TsOrDsToDate(this=arg) if arg else None)
+        return klass(this=exp.TsOrDsToDate(this=arg) if arg else None, **kwargs)
 
     return _builder
 
@@ -118,6 +118,7 @@ class Spark2Parser(HiveParser):
             zone=seq_get(args, 1),
         ),
         "TRUNC": lambda args: exp.DateTrunc(unit=seq_get(args, 1), this=seq_get(args, 0)),
+        "WEEKDAY": _build_ts_or_ds_to_date(exp.DayOfWeekIso, zero_based=True),
         "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),
     }
 
