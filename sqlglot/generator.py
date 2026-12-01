@@ -5130,25 +5130,69 @@ class Generator:
             if divisor is not None:
                 divisor.replace(exp.Nullif(this=divisor.copy(), expression=exp.Literal.number(0)))
 
+    def _is_integer_expr(self, expression: exp.Expr | None) -> bool:
+        while isinstance(expression, (exp.Paren, exp.Neg)):
+            expression = expression.this
+        if expression is None:
+            return False
+        if expression.is_type(*exp.DataType.INTEGER_TYPES):
+            return True
+        if expression.is_type(*exp.DataType.REAL_TYPES):
+            return False
+        if isinstance(expression, exp.Literal) and expression.is_int:
+            return int(expression.to_py()) < (1 << 63)
+        if isinstance(expression, exp.Abs):
+            return self._is_integer_expr(expression.this)
+        if isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.IntDiv, exp.Mod, exp.Nullif)):
+            return self._is_integer_expr(expression.this) and self._is_integer_expr(
+                expression.expression
+            )
+        if isinstance(expression, exp.Div):
+            return (
+                bool(expression.args.get("typed"))
+                and self._is_integer_expr(expression.this)
+                and self._is_integer_expr(expression.expression)
+            )
+        return False
+
     def div_sql(self, expression: exp.Div) -> str:
         l, r = expression.left, expression.right
-        self.nullif_zero_divisor(expression)
+        if l is None or r is None:
+            return self.binary(expression, "/")
+
+        rhs: exp.Expr = r
+        if not self.dialect.SAFE_DIVISION and expression.args.get("safe"):
+            rhs = exp.Nullif(this=r.copy(), expression=exp.Literal.number(0))
 
         if self.dialect.TYPED_DIVISION and not expression.args.get("typed"):
             if not l.is_type(*exp.DataType.REAL_TYPES) and not r.is_type(*exp.DataType.REAL_TYPES):
-                l.replace(exp.cast(l.copy(), to=exp.DType.DOUBLE))
+                lhs = self.sql(exp.cast(l.copy(), to=exp.DType.DOUBLE))
+                return (
+                    f"{lhs} {self.maybe_comment('/', comments=expression.comments)} {self.sql(rhs)}"
+                )
 
         elif not self.dialect.TYPED_DIVISION and expression.args.get("typed"):
-            if l.is_type(*exp.DataType.INTEGER_TYPES) and r.is_type(*exp.DataType.INTEGER_TYPES):
+            if self._is_integer_expr(l) and self._is_integer_expr(r):
                 # Native integer division depends on the target's operand types, which may differ
                 # from the source's (e.g. FLOOR(int) is DOUBLE in DuckDB), unless the operands are
                 # integer literals or casts
-                if all(e.is_int or isinstance(e, exp.Cast) for e in (l, r)) and (
-                    expression.args.get("safe") or not self.SAFE_INT_DIVISION
-                ):
-                    return self.sql(exp.IntDiv(this=l, expression=expression.right))
-                return self._truncated_div_sql(l, expression.right)
+                if all(
+                    (u := (e.unnest() or e)).is_int or isinstance(u, exp.Cast) for e in (l, r)
+                ) and (expression.args.get("safe") or not self.SAFE_INT_DIVISION):
+                    intdiv = exp.IntDiv(this=l.copy(), expression=rhs.copy())
+                    intdiv.comments = expression.comments
+                    sql = self.sql(intdiv)
+                    parent = expression.parent
+                    if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
+                        isinstance(parent, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod))
+                        and parent.expression is expression
+                    ):
+                        return f"({sql})"
+                    return sql
+                return self._truncated_div_sql(l, rhs)
 
+        if rhs is not r or bool(self.dialect.TYPED_DIVISION) != bool(expression.args.get("typed")):
+            return f"{self.sql(l)} {self.maybe_comment('/', comments=expression.comments)} {self.sql(rhs)}"
         return self.binary(expression, "/")
 
     def safedivide_sql(self, expression: exp.SafeDivide) -> str:

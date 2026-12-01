@@ -315,7 +315,6 @@ class HiveGenerator(generator.Generator):
         exp.GenerateDateArray: sequence_sql,
         exp.If: if_sql(),
         exp.ILike: no_ilike_sql,
-        exp.IntDiv: lambda self, e: self.binary(e, "DIV"),
         exp.IsNan: rename_func("ISNAN"),
         exp.JSONExtract: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
         exp.JSONExtractScalar: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
@@ -656,3 +655,22 @@ class HiveGenerator(generator.Generator):
             this = expression.name.upper()
 
         return f"STORED AS {this}"
+
+    def intdiv_sql(self, expression: exp.IntDiv) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.binary(expression, "DIV")
+
+        lhs = self.sql(exp._wrap(this.copy(), exp.Binary))
+        rhs = self.sql(exp._wrap(divisor.copy(), exp.Binary))
+        sql = f"{lhs} {self.maybe_comment('DIV', comments=expression.comments)} {rhs}"
+
+        parent = expression.parent
+        if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
+            isinstance(parent, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod))
+            and parent.expression is expression
+        ):
+            return f"({sql})"
+
+        return sql

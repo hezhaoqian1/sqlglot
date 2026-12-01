@@ -691,8 +691,13 @@ class MySQLGenerator(generator.Generator):
         return self.func("CONCAT", *expression.flatten())
 
     def intdiv_sql(self, expression: exp.IntDiv) -> str:
-        this = self.sql(exp._wrap(expression.this, exp.Binary))
-        divisor = self.sql(exp._wrap(expression.expression, exp.Binary))
+        this_expr = expression.this
+        divisor_expr = expression.expression
+        if this_expr is None or divisor_expr is None:
+            return self.binary(expression, "DIV")
+
+        this = self.sql(exp._wrap(this_expr.copy(), exp.Binary))
+        divisor = self.sql(exp._wrap(divisor_expr.copy(), exp.Binary))
         sql = f"{this} {self.maybe_comment('DIV', comments=expression.comments)} {divisor}"
 
         parent = expression.parent
