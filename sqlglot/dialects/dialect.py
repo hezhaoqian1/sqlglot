@@ -2415,13 +2415,69 @@ def regexp_extract_sql(
     return self.func(expression.sql_name(), expression.this, expression.expression, group)
 
 
-@unsupported_args("position", "occurrence", "modifiers")
 def regexp_replace_sql(self: Generator, expression: exp.RegexpReplace) -> str:
+    if expression.this is None or expression.expression is None:
+        return self.function_fallback_sql(expression)
+
+    position = expression.args.get("position")
+    occurrence = expression.args.get("occurrence")
+    modifiers = expression.args.get("modifiers")
+
+    unwrapped_mod: exp.Expr | None = modifiers
+    while isinstance(unwrapped_mod, exp.Paren):
+        unwrapped_mod = unwrapped_mod.this
+
+    has_g = False
+    if unwrapped_mod is not None and unwrapped_mod.is_string:
+        has_g = "g" in unwrapped_mod.name
+        extra_flags = sorted({ch for ch in unwrapped_mod.name if ch != "g"})
+        if extra_flags:
+            self.unsupported(
+                f"Argument 'modifiers' with flags {extra_flags} is not supported for expression 'RegexpReplace'."
+            )
+    elif modifiers is not None:
+        self.unsupported("Argument 'modifiers' is not supported for expression 'RegexpReplace'.")
+
+    if position is not None:
+        sign = 1
+        cur: exp.Expr | None = position
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+        if pos_val != 1:
+            self.unsupported("Argument 'position' is not supported for expression 'RegexpReplace'.")
+
+    if occurrence is not None:
+        sign = 1
+        cur = occurrence
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+        if occ_val != 0:
+            self.unsupported(
+                "Argument 'occurrence' is not supported for expression 'RegexpReplace'."
+            )
+    elif expression.args.get("single_replace") and not has_g:
+        self.unsupported("REGEXP_REPLACE always replaces all occurrences in this dialect.")
+
+    replacement = expression.args.get("replacement")
     return self.func(
         "REGEXP_REPLACE",
         expression.this,
         expression.expression,
-        expression.args.get("replacement") or exp.Literal.string(""),
+        replacement if replacement is not None else exp.Literal.string(""),
     )
 
 

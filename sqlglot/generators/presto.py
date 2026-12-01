@@ -1257,3 +1257,68 @@ class PrestoGenerator(generator.Generator):
         if not zero_as_one:
             case_expr = case_expr.when(eff_idx.copy().eq(0), exp.Literal.string(""))
         return self.sql(case_expr.else_(_element_at(eff_idx)))
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            has_g = "g" in unwrapped_mod.name
+            extra_flags = sorted({ch for ch in unwrapped_mod.name if ch != "g"})
+            if extra_flags:
+                self.unsupported(
+                    f"Regexp flags {extra_flags} are not supported in Presto REGEXP_REPLACE."
+                )
+        elif modifiers is not None:
+            self.unsupported("Presto REGEXP_REPLACE does not support the modifiers parameter.")
+
+        if position is not None:
+            sign = 1
+            cur: exp.Expr | None = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val != 1:
+                self.unsupported("Presto REGEXP_REPLACE does not support the position parameter.")
+
+        if occurrence is not None:
+            sign = 1
+            cur = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val != 0:
+                self.unsupported("Presto REGEXP_REPLACE does not support the occurrence parameter.")
+        elif expression.args.get("single_replace") and not has_g:
+            self.unsupported("Presto REGEXP_REPLACE always replaces all occurrences.")
+
+        return self.func(
+            "REGEXP_REPLACE",
+            this,
+            pattern,
+            replacement if replacement is not None else exp.Literal.string(""),
+        )

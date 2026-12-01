@@ -307,3 +307,78 @@ class OracleGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        params_out: exp.Expr | None
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_mod.name:
+                if ch == "g":
+                    has_g = True
+                    continue
+                if ch == "s":
+                    mapped = "n"
+                elif ch in ("c", "i", "m", "n", "x"):
+                    mapped = ch
+                else:
+                    unsupported_flags.append(ch)
+                    continue
+                if mapped not in translated:
+                    translated.append(mapped)
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Oracle REGEXP_REPLACE."
+                )
+            params_out = exp.Literal.string("".join(translated)) if translated else None
+        else:
+            params_out = modifiers
+
+        occ_out = occurrence
+        if occ_out is None and expression.args.get("single_replace") and not has_g:
+            occ_out = exp.Literal.number(1)
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if params_out is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out if occ_out is not None else exp.Literal.number(0),
+                    params_out,
+                ]
+            )
+        elif occ_out is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position if position is not None else exp.Literal.number(1),
+                    occ_out,
+                ]
+            )
+        elif position is not None:
+            args.extend(
+                [
+                    replacement if replacement is not None else exp.Literal.string(""),
+                    position,
+                ]
+            )
+        elif replacement is not None:
+            args.append(replacement)
+
+        return self.func("REGEXP_REPLACE", *args)
