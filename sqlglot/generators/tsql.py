@@ -957,3 +957,83 @@ class TSQLGenerator(generator.Generator):
 
     def timestampsub_sql(self, expression: exp.TimestampSub) -> str:
         return self._date_sub_sql(expression)
+
+    def substring_sql(self, expression: exp.Substring) -> str:
+        this = expression.this
+        start = expression.args.get("start")
+        length = expression.args.get("length")
+        if not this or start is None:
+            return self.func("SUBSTRING", this, start, length)
+
+        zero_start = bool(expression.args.get("zero_start"))
+        unwrapped_start = start
+        while isinstance(unwrapped_start, exp.Paren):
+            unwrapped_start = unwrapped_start.this
+
+        start_expr: exp.Expr = start
+        if length is None:
+            # T-SQL SUBSTRING requires 3 args; clamp start >= 1 so virtual start <= 0
+            # does not consume the supplied LEN(this) budget before index 1.
+            if unwrapped_start and unwrapped_start.is_int:
+                val = unwrapped_start.to_py()
+                if zero_start and val < 0:
+                    len_expr = exp.Length(this=this.copy())
+                    shifted = len_expr if val == -1 else len_expr - (-(val + 1))
+                    start_expr = exp.If(
+                        this=shifted.copy() < 1,
+                        true=exp.Literal.number(1),
+                        false=shifted,
+                    )
+                elif val < 1:
+                    start_expr = exp.Literal.number(1)
+            elif zero_start:
+                shifted = exp.Length(this=this.copy()) + 1 + start.copy()
+                start_expr = (
+                    exp.case()
+                    .when(
+                        exp.and_(start.copy() < 0, shifted.copy() >= 1, copy=False),
+                        shifted,
+                    )
+                    .when(start.copy() <= 0, exp.Literal.number(1))
+                    .else_(start.copy())
+                )
+            else:
+                start_expr = exp.If(
+                    this=start.copy() < 1,
+                    true=exp.Literal.number(1),
+                    false=start.copy(),
+                )
+            length_expr: exp.Expr = exp.Length(this=this.copy())
+        else:
+            if zero_start:
+                if unwrapped_start and unwrapped_start.is_int:
+                    val = unwrapped_start.to_py()
+                    if val == 0:
+                        start_expr = exp.Literal.number(1)
+                    elif val < 0:
+                        len_expr = exp.Length(this=this.copy())
+                        start_expr = len_expr if val == -1 else len_expr - (-(val + 1))
+                else:
+                    start_expr = (
+                        exp.case()
+                        .when(start.copy().eq(0), exp.Literal.number(1))
+                        .when(start.copy() < 0, exp.Length(this=this.copy()) + 1 + start.copy())
+                        .else_(start.copy())
+                    )
+
+            length_expr = length
+            if zero_start:
+                unwrapped_length = length
+                while isinstance(unwrapped_length, exp.Paren):
+                    unwrapped_length = unwrapped_length.this
+                if unwrapped_length and unwrapped_length.is_int:
+                    if unwrapped_length.to_py() < 0:
+                        length_expr = exp.Literal.number(0)
+                else:
+                    length_expr = exp.If(
+                        this=length.copy() < 0,
+                        true=exp.Literal.number(0),
+                        false=length.copy(),
+                    )
+
+        return self.func("SUBSTRING", this, start_expr, length_expr)

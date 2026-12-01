@@ -482,7 +482,6 @@ class PrestoGenerator(generator.Generator):
         exp.SHA: rename_func("SHA1"),
         exp.SHA1Digest: rename_func("SHA1"),
         exp.SHA2Digest: _sha2_digest_sql,
-        exp.Substring: rename_func("SUBSTR"),
     }
 
     RESERVED_KEYWORDS = {
@@ -944,3 +943,20 @@ class PrestoGenerator(generator.Generator):
 
     def timestamptrunc_sql(self, expression: exp.TimestampTrunc) -> str:
         return self._trunc_sql(expression)
+
+    def substring_sql(self, expression: exp.Substring) -> str:
+        start = expression.args.get("start")
+        if expression.args.get("zero_start") and start is not None:
+            unwrapped_start = start
+            while isinstance(unwrapped_start, exp.Paren):
+                unwrapped_start = unwrapped_start.this
+            if unwrapped_start and unwrapped_start.is_int:
+                if unwrapped_start.to_py() == 0:
+                    start = exp.Literal.number(1)
+            else:
+                start = exp.If(
+                    this=start.copy().eq(0),
+                    true=exp.Literal.number(1),
+                    false=start.copy(),
+                )
+        return self.func("SUBSTR", expression.this, start, expression.args.get("length"))

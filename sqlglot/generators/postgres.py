@@ -184,17 +184,6 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
     return f"CAST({unit} AS BIGINT)"
 
 
-def _substring_sql(self: PostgresGenerator, expression: exp.Substring) -> str:
-    this = self.sql(expression, "this")
-    start = self.sql(expression, "start")
-    length = self.sql(expression, "length")
-
-    from_part = f" FROM {start}" if start else ""
-    for_part = f" FOR {length}" if length else ""
-
-    return f"SUBSTRING({this}{from_part}{for_part})"
-
-
 def _auto_increment_to_serial(expression: exp.Expr) -> exp.Expr:
     auto = expression.find(exp.AutoIncrementColumnConstraint)
 
@@ -507,7 +496,6 @@ class PostgresGenerator(generator.Generator):
         exp.StrToDate: lambda self, e: self.func("TO_DATE", e.this, self.format_time(e)),
         exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
         exp.StructExtract: struct_extract_sql,
-        exp.Substring: _substring_sql,
         exp.TimeFromParts: rename_func("MAKE_TIME"),
         exp.TimestampFromParts: rename_func("MAKE_TIMESTAMP"),
         exp.TimestampAdd: _date_add_sql("+"),
@@ -986,6 +974,54 @@ class PostgresGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def substring_sql(self, expression: exp.Substring) -> str:
+        this = expression.this
+        start = expression.args.get("start")
+        length = expression.args.get("length")
+
+        if this and expression.args.get("zero_start"):
+            if start is not None:
+                unwrapped_start = start
+                while isinstance(unwrapped_start, exp.Paren):
+                    unwrapped_start = unwrapped_start.this
+                if unwrapped_start and unwrapped_start.is_int:
+                    val = unwrapped_start.to_py()
+                    if val == 0:
+                        start = exp.Literal.number(1)
+                    elif val < 0:
+                        len_expr = exp.Length(this=this.copy())
+                        start = len_expr if val == -1 else len_expr - (-(val + 1))
+                else:
+                    start = (
+                        exp.case()
+                        .when(start.copy().eq(0), exp.Literal.number(1))
+                        .when(start.copy() < 0, exp.Length(this=this.copy()) + 1 + start.copy())
+                        .else_(start.copy())
+                    )
+
+            if length is not None:
+                unwrapped_length = length
+                while isinstance(unwrapped_length, exp.Paren):
+                    unwrapped_length = unwrapped_length.this
+                if unwrapped_length and unwrapped_length.is_int:
+                    if unwrapped_length.to_py() < 0:
+                        length = exp.Literal.number(0)
+                else:
+                    length = exp.If(
+                        this=length.copy() < 0,
+                        true=exp.Literal.number(0),
+                        false=length.copy(),
+                    )
+
+        this_sql = self.sql(this)
+        start_sql = self.sql(start)
+        length_sql = self.sql(length)
+
+        from_part = f" FROM {start_sql}" if start_sql else ""
+        for_part = f" FOR {length_sql}" if length_sql else ""
+
+        return f"SUBSTRING({this_sql}{from_part}{for_part})"
 
     def regexplike_sql(self, expression: exp.RegexpLike) -> str:
         flag = expression.args.get("flag")

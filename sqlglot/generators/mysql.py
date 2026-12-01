@@ -1062,3 +1062,23 @@ class MySQLGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def substring_sql(self, expression: exp.Substring) -> str:
+        if expression.args.get("zero_start"):
+            start = expression.args.get("start")
+            if start is not None:
+                unwrapped_start = start
+                while isinstance(unwrapped_start, exp.Paren):
+                    unwrapped_start = unwrapped_start.this
+                if unwrapped_start and unwrapped_start.is_int:
+                    if unwrapped_start.to_py() == 0:
+                        start = exp.Literal.number(1)
+                else:
+                    start = exp.If(
+                        this=start.copy().eq(0),
+                        true=exp.Literal.number(1),
+                        false=start.copy(),
+                    )
+            return self.func("SUBSTRING", expression.this, start, expression.args.get("length"))
+
+        return self.function_fallback_sql(expression)
