@@ -190,7 +190,7 @@ class TestRegressionsMath2aRoundNegativeDecimals(unittest.TestCase):
         for src, sql in (
             ("bigquery", "SELECT ROUND(2.5, 0, 'ROUND_HALF_EVEN')"),
             ("snowflake", "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')"),
-            ("tsql", "SELECT ROUND(3.7, 0, 1)"),
+            ("tsql", "SELECT ROUND(3.7, 0, flag_col)"),
         ):
             for target in ("sqlite", "postgres"):
                 with self.assertRaises(UnsupportedError, msg=f"{src}->{target}: {sql}"):
@@ -208,11 +208,23 @@ class TestRegressionsMath2aRoundNegativeDecimals(unittest.TestCase):
         for src, sql in (
             ("postgres", "SELECT 100 / ROUND(x, -1), ROUND(x, n - 1) FROM t"),
             ("sqlite", "SELECT ROUND(x, -1), ROUND(x, n - 1) FROM t"),
+            ("bigquery", "SELECT ROUND(x, 0, 'ROUND_HALF_EVEN') FROM t"),
+            ("snowflake", "SELECT ROUND(x, 0, 'HALF_TO_EVEN') FROM t"),
+            ("tsql", "SELECT ROUND(x, 0, 0), ROUND(x, 0, flag_col) FROM t"),
         ):
             tree = sqlglot.parse_one(sql, read=src)
             before = repr(tree)
             children = [(node, node.parent) for node in tree.walk() if node is not tree]
-            for target in ("sqlite", "duckdb", "postgres", "mysql", "snowflake", "bigquery"):
+            for target in (
+                "sqlite",
+                "duckdb",
+                "postgres",
+                "mysql",
+                "snowflake",
+                "bigquery",
+                "tsql",
+                "fabric",
+            ):
                 first = tree.sql(dialect=target, copy=False, unsupported_level=ErrorLevel.IGNORE)
                 second = tree.sql(dialect=target, copy=False, unsupported_level=ErrorLevel.IGNORE)
                 self.assertEqual(first, second, f"{src}->{target}")
@@ -228,8 +240,196 @@ class TestRegressionsMath2aRoundNegativeDecimals(unittest.TestCase):
             exp.Round(decimals=exp.Literal.number(-1)),
             exp.Round(decimals=exp.column("n"), negative_decimals_are_zero=True),
         ):
-            for target in ("sqlite", "duckdb", "postgres", "mysql"):
+            for target in (
+                "sqlite",
+                "duckdb",
+                "postgres",
+                "mysql",
+                "bigquery",
+                "snowflake",
+                "tsql",
+            ):
                 self.assertIsInstance(malformed.sql(target), str)
+
+    def test_round_modes_tsql_bigquery_snowflake_and_duckdb(self) -> None:
+        con = duckdb.connect(":memory:")
+        try:
+            # 1. T-SQL ROUND(x, n, non_zero_int) parses as exp.Trunc -> live DuckDB 2.0.1 parity
+            for tsql_sql, exp_duck, exp_val in (
+                ("SELECT ROUND(3.7, 0, 1)", "SELECT TRUNC(3.7, 0)", 3.0),
+                ("SELECT ROUND(3.78, 1, 1)", "SELECT TRUNC(3.78, 1)", 3.7),
+                ("SELECT ROUND(-3.7, 0, -1)", "SELECT TRUNC(-3.7, 0)", -3.0),
+                ("SELECT ROUND(3.7, 0, (2))", "SELECT TRUNC(3.7, 0)", 3.0),
+            ):
+                q_duck = sqlglot.transpile(
+                    tsql_sql, read="tsql", write="duckdb", unsupported_level=ErrorLevel.RAISE
+                )[0]
+                self.assertEqual(q_duck, exp_duck, tsql_sql)
+                row = con.execute(q_duck).fetchone()
+                assert row is not None
+                self.assertAlmostEqual(float(row[0]), exp_val, places=9, msg=tsql_sql)
+
+            # T-SQL ROUND(3.7, 0, 1) -> Postgres/MySQL/Snowflake/BigQuery/Oracle/Presto/ClickHouse/T-SQL
+            for dst, expected in (
+                ("tsql", "SELECT ROUND(3.7, 0, 1)"),
+                ("postgres", "SELECT TRUNC(3.7, 0)"),
+                ("mysql", "SELECT TRUNCATE(3.7, 0)"),
+                ("snowflake", "SELECT TRUNC(3.7, 0)"),
+                ("bigquery", "SELECT TRUNC(3.7, 0)"),
+                ("oracle", "SELECT TRUNC(3.7, 0)"),
+                ("presto", "SELECT TRUNCATE(3.7, 0)"),
+                ("clickhouse", "SELECT trunc(3.7, 0)"),
+            ):
+                self.assertEqual(
+                    sqlglot.transpile(
+                        "SELECT ROUND(3.7, 0, 1)",
+                        read="tsql",
+                        write=dst,
+                        unsupported_level=ErrorLevel.RAISE,
+                    )[0],
+                    expected,
+                    f"tsql->{dst}",
+                )
+
+            # 2. Live DuckDB 2.0.1: ROUND_HALF_EVEN (2.5 -> 2) vs ROUND_HALF_AWAY_FROM_ZERO / T-SQL 0 (2.5 -> 3)
+            for src, sql_in, exp_duck, exp_val in (
+                (
+                    "bigquery",
+                    "SELECT ROUND(2.5, 0, 'ROUND_HALF_EVEN')",
+                    "SELECT ROUND_EVEN(2.5, 0)",
+                    2.0,
+                ),
+                (
+                    "snowflake",
+                    "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')",
+                    "SELECT ROUND_EVEN(2.5, 0)",
+                    2.0,
+                ),
+                (
+                    "snowflake",
+                    "SELECT ROUND(2.5, 0, ('half_to_even'))",
+                    "SELECT ROUND_EVEN(2.5, 0)",
+                    2.0,
+                ),
+                (
+                    "bigquery",
+                    "SELECT ROUND(2.5, 0, 'ROUND_HALF_AWAY_FROM_ZERO')",
+                    "SELECT ROUND(2.5, 0)",
+                    3.0,
+                ),
+                (
+                    "snowflake",
+                    "SELECT ROUND(2.5, 0, 'HALF_AWAY_FROM_ZERO')",
+                    "SELECT ROUND(2.5, 0)",
+                    3.0,
+                ),
+                ("tsql", "SELECT ROUND(2.5, 0, 0)", "SELECT ROUND(2.5, 0)", 3.0),
+                ("tsql", "SELECT ROUND(2.5, 0, (-0))", "SELECT ROUND(2.5, 0)", 3.0),
+                (
+                    "snowflake",
+                    "SELECT ROUND(EXPR => 2.5, ROUNDING_MODE => 'HALF_TO_EVEN')",
+                    "SELECT ROUND_EVEN(2.5, 0)",
+                    2.0,
+                ),
+            ):
+                q_duck = sqlglot.transpile(
+                    sql_in, read=src, write="duckdb", unsupported_level=ErrorLevel.RAISE
+                )[0]
+                self.assertEqual(q_duck, exp_duck, f"{src}->duckdb: {sql_in}")
+                row = con.execute(q_duck).fetchone()
+                assert row is not None
+                self.assertAlmostEqual(float(row[0]), exp_val, places=9, msg=sql_in)
+        finally:
+            con.close()
+
+        # 3. BigQuery <-> Snowflake rounding mode translation & T-SQL 0 / 1-arg handling
+        for src, sql_in, dst, expected in (
+            (
+                "snowflake",
+                "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')",
+                "bigquery",
+                "SELECT ROUND(2.5, 0, 'ROUND_HALF_EVEN')",
+            ),
+            (
+                "snowflake",
+                "SELECT ROUND(2.5, 0, 'HALF_AWAY_FROM_ZERO')",
+                "bigquery",
+                "SELECT ROUND(2.5, 0, 'ROUND_HALF_AWAY_FROM_ZERO')",
+            ),
+            (
+                "bigquery",
+                "SELECT ROUND(2.5, 0, 'ROUND_HALF_EVEN')",
+                "snowflake",
+                "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')",
+            ),
+            (
+                "bigquery",
+                "SELECT ROUND(2.5, 0, 'ROUND_HALF_AWAY_FROM_ZERO')",
+                "snowflake",
+                "SELECT ROUND(2.5, 0, 'HALF_AWAY_FROM_ZERO')",
+            ),
+            ("tsql", "SELECT ROUND(2.5, 0, 0)", "bigquery", "SELECT ROUND(2.5, 0)"),
+            ("tsql", "SELECT ROUND(2.5, 0, 0)", "snowflake", "SELECT ROUND(2.5, 0)"),
+            ("postgres", "SELECT ROUND(3.14)", "tsql", "SELECT ROUND(3.14, 0)"),
+            ("postgres", "SELECT ROUND(3.14)", "fabric", "SELECT ROUND(3.14, 0)"),
+            ("tsql", "SELECT ROUND(x, 1, 0)", "tsql", "SELECT ROUND(x, 1, 0)"),
+            (
+                "bigquery",
+                "SELECT ROUND(2.5, 0, 'ROUND_HALF_AWAY_FROM_ZERO')",
+                "tsql",
+                "SELECT ROUND(2.5, 0)",
+            ),
+            (
+                "snowflake",
+                "SELECT ROUND(2.5, 0, 'HALF_AWAY_FROM_ZERO')",
+                "tsql",
+                "SELECT ROUND(2.5, 0)",
+            ),
+        ):
+            self.assertEqual(
+                sqlglot.transpile(sql_in, read=src, write=dst, unsupported_level=ErrorLevel.RAISE)[
+                    0
+                ],
+                expected,
+                f"{src}->{dst}: {sql_in}",
+            )
+
+        # Missing decimals padded to 0 when BigQuery/Snowflake/DuckDB emit a mode / ROUND_EVEN
+        mode_no_dec = exp.Round(
+            this=exp.Literal.number("2.5"),
+            truncate=exp.Literal.string("HALF_TO_EVEN"),
+        )
+        self.assertEqual(
+            mode_no_dec.sql("bigquery", unsupported_level=ErrorLevel.RAISE),
+            "ROUND(2.5, 0, 'ROUND_HALF_EVEN')",
+        )
+        self.assertEqual(
+            mode_no_dec.sql("snowflake", unsupported_level=ErrorLevel.RAISE),
+            "ROUND(2.5, 0, 'HALF_TO_EVEN')",
+        )
+        self.assertEqual(
+            mode_no_dec.sql("duckdb", unsupported_level=ErrorLevel.RAISE),
+            "ROUND_EVEN(2.5, 0)",
+        )
+
+        # Unsupported modes warn cleanly (never emit crashing 3-arg SQL)
+        for src, sql_in, dst in (
+            ("tsql", "SELECT ROUND(x, 0, flag_col)", "duckdb"),
+            ("tsql", "SELECT ROUND(x, 0, flag_col)", "bigquery"),
+            ("tsql", "SELECT ROUND(x, 0, flag_col)", "snowflake"),
+            ("bigquery", "SELECT ROUND(2.5, 0, 'ROUND_HALF_EVEN')", "tsql"),
+            ("snowflake", "SELECT ROUND(2.5, 0, 'HALF_TO_EVEN')", "tsql"),
+            ("bigquery", "SELECT ROUND(2.5, 0, 'UNKNOWN_MODE')", "duckdb"),
+            ("bigquery", "SELECT ROUND(2.5, 0, 'UNKNOWN_MODE')", "snowflake"),
+            ("snowflake", "SELECT ROUND(2.5, 0, 'UNKNOWN_MODE')", "bigquery"),
+        ):
+            with self.assertRaises(UnsupportedError, msg=f"{src}->{dst}: {sql_in}"):
+                sqlglot.transpile(sql_in, read=src, write=dst, unsupported_level=ErrorLevel.RAISE)
+
+        # T-SQL >3-arg over-arity falls back to exp.Anonymous without dropping args
+        over_arity = sqlglot.parse_one("SELECT ROUND(x, 1, 0, 99)", read="tsql")
+        self.assertIsInstance(over_arity.expressions[0], exp.Anonymous)
+        self.assertEqual(over_arity.sql("tsql"), "SELECT ROUND(x, 1, 0, 99)")
 
 
 if __name__ == "__main__":

@@ -1538,3 +1538,52 @@ class BigQueryGenerator(generator.Generator):
             eff_idx.copy() > 0, _pos_lookup(eff_idx.copy() - exp.Literal.number(1))
         ).else_(_neg_lookup(neg_eff - exp.Literal.number(1)))
         return self.sql(case_expr)
+
+    def round_sql(self, expression: exp.Round) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        truncate = expression.args.get("truncate")
+        if truncate is None:
+            return super().round_sql(expression)
+
+        sign = 1
+        cur: exp.Expr | None = truncate
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+
+        trunc_out: exp.Expr | None = None
+        if cur is not None and cur.is_string:
+            mode = cur.name.upper()
+            if mode in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO"):
+                trunc_out = exp.Literal.string("ROUND_HALF_AWAY_FROM_ZERO")
+            elif mode in ("ROUND_HALF_EVEN", "HALF_TO_EVEN"):
+                trunc_out = exp.Literal.string("ROUND_HALF_EVEN")
+            else:
+                self.unsupported(f"BigQuery ROUND does not support rounding mode {cur.name!r}.")
+        elif cur is not None and cur.is_int and sign * int(cur.to_py()) == 0:
+            trunc_out = None
+        else:
+            self.unsupported("BigQuery ROUND does not support this rounding or truncation mode.")
+
+        decimals = expression.args.get("decimals")
+        decimals_out = (
+            decimals.copy()
+            if decimals is not None
+            else (exp.Literal.number(0) if trunc_out is not None else None)
+        )
+        return super().round_sql(
+            exp.Round(
+                this=this.copy(),
+                decimals=decimals_out,
+                truncate=trunc_out,
+                negative_decimals_are_zero=expression.args.get("negative_decimals_are_zero"),
+            )
+        )

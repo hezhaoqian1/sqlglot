@@ -1037,3 +1037,36 @@ class TSQLGenerator(generator.Generator):
                     )
 
         return self.func("SUBSTRING", this, start_expr, length_expr)
+
+    def round_sql(self, expression: exp.Round) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        decimals = expression.args.get("decimals")
+        truncate = expression.args.get("truncate")
+        trunc_out: exp.Expr | None = truncate.copy() if truncate is not None else None
+
+        if truncate is not None:
+            unwrapped: exp.Expr | None = truncate
+            while isinstance(unwrapped, exp.Paren):
+                unwrapped = unwrapped.this
+            if unwrapped is not None and unwrapped.is_string:
+                if unwrapped.name.upper() not in (
+                    "ROUND_HALF_AWAY_FROM_ZERO",
+                    "HALF_AWAY_FROM_ZERO",
+                ):
+                    self.unsupported(
+                        f"T-SQL ROUND does not support rounding mode {unwrapped.name!r}."
+                    )
+                trunc_out = None
+
+        decimals_out = decimals.copy() if decimals is not None else exp.Literal.number(0)
+        return super().round_sql(
+            exp.Round(
+                this=this.copy(),
+                decimals=decimals_out,
+                truncate=trunc_out,
+                negative_decimals_are_zero=expression.args.get("negative_decimals_are_zero"),
+            )
+        )

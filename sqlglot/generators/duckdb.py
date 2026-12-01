@@ -5208,14 +5208,30 @@ class DuckDBGenerator(generator.Generator):
                 decimals = exp.cast(decimals, exp.DType.INT)
 
         func = "ROUND"
-        if truncate:
-            # BigQuery uses ROUND_HALF_EVEN; Snowflake uses HALF_TO_EVEN
-            if truncate.this in ("ROUND_HALF_EVEN", "HALF_TO_EVEN"):
-                func = "ROUND_EVEN"
-                truncate = None
-            # BigQuery uses ROUND_HALF_AWAY_FROM_ZERO; Snowflake uses HALF_AWAY_FROM_ZERO
-            elif truncate.this in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO"):
-                truncate = None
+        if truncate is not None:
+            sign = 1
+            cur_t: exp.Expr | None = truncate
+            while True:
+                if isinstance(cur_t, exp.Paren):
+                    cur_t = cur_t.this
+                elif isinstance(cur_t, exp.Neg):
+                    sign = -sign
+                    cur_t = cur_t.this
+                else:
+                    break
+            if cur_t is not None and cur_t.is_string:
+                mode = cur_t.name.upper()
+                if mode in ("ROUND_HALF_EVEN", "HALF_TO_EVEN"):
+                    func = "ROUND_EVEN"
+                    if decimals is None:
+                        decimals = exp.Literal.number(0)
+                elif mode not in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO"):
+                    self.unsupported(f"DuckDB ROUND does not support rounding mode {cur_t.name!r}.")
+            elif not (cur_t is not None and cur_t.is_int and sign * int(cur_t.to_py()) == 0):
+                self.unsupported(
+                    "DuckDB ROUND does not support custom rounding or truncation modes."
+                )
+            truncate = None
 
         return self.func(func, this, decimals, truncate)
 
