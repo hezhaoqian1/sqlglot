@@ -230,6 +230,9 @@ class DayOfWeek(Expression, Func):
 
 
 class DayOfWeekIso(Expression, Func):
+    """Monday is 1 by default, or 0 when zero_based is set."""
+
+    arg_types = {"this": True, "zero_based": False}
     _sql_names = ["DAYOFWEEK_ISO", "ISODOW"]
 
 

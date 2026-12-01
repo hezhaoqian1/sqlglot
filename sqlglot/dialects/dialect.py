@@ -2283,6 +2283,10 @@ def build_dayofweek_zero_based(args: BuilderArgs) -> exp.DayOfWeek:
     return exp.DayOfWeek(this=seq_get(args, 0), zero_based=True)
 
 
+def build_dayofweek_iso_zero_based(args: BuilderArgs) -> exp.DayOfWeekIso:
+    return exp.DayOfWeekIso(this=seq_get(args, 0), zero_based=True)
+
+
 def datestrtodate_sql(self: Generator, expression: exp.DateStrToDate) -> str:
     return self.sql(exp.cast(expression.this, exp.DType.DATE))
 

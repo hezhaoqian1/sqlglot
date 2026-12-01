@@ -648,6 +648,10 @@ class Generator:
 
     DAYOFWEEK_NAME = ""
     DAYOFWEEK_ZERO_BASED = False
+    DAYOFWEEK_ISO_NAME = ""
+    DAYOFWEEK_ISO_ZERO_BASED = False
+    EXTRACT_DOW_IS_ZERO_BASED = True
+    EXTRACT_ISODOW_SUPPORTED = True
 
     # Override for sample variance; otherwise use the expression's function name.
     VARIANCE_NAME: str = ""
@@ -4176,6 +4180,19 @@ class Generator:
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return self.func(self.DAYOFWEEK_NAME or self.function_name(expression), expression.this)
 
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        if bool(expression.args.get("zero_based")) == self.DAYOFWEEK_ISO_ZERO_BASED:
+            return self._native_dayofweekiso_sql(expression)
+
+        adjusted = expression + 1 if self.DAYOFWEEK_ISO_ZERO_BASED else expression - 1
+        adjusted.this.set("zero_based", self.DAYOFWEEK_ISO_ZERO_BASED)
+        # The outer DayOfWeekIso already emits the function's comments.
+        adjusted.this.pop_comments()
+        return self.sql(exp.paren(adjusted, copy=False))
+
+    def _native_dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        return self.func(self.DAYOFWEEK_ISO_NAME or self.function_name(expression), expression.this)
+
     def extract_date_part(self, part: exp.Expr) -> exp.Expr:
         mapping = self.dialect.EXTRACT_DATE_PART_MAPPING
         if self.NORMALIZE_EXTRACT_DATE_PARTS and part.name.upper() not in mapping:
@@ -4187,6 +4204,18 @@ class Generator:
         return part
 
     def extract_sql(self, expression: exp.Extract) -> str:
+        if expression.expression:
+            if expression.args.get("zero_based_dow") and not self.EXTRACT_DOW_IS_ZERO_BASED:
+                return self.dayofweek_sql(
+                    exp.DayOfWeek(this=expression.expression.copy(), zero_based=True)
+                )
+            if not self.EXTRACT_ISODOW_SUPPORTED and expression.name.upper() in (
+                "ISODOW",
+                "DAYOFWEEKISO",
+                "DOW_ISO",
+            ):
+                return self.dayofweekiso_sql(exp.DayOfWeekIso(this=expression.expression.copy()))
+
         this = self.extract_date_part(expression.this)
         if self.EXTRACT_ALLOWS_QUOTES:
             this_sql = self.sql(this)
