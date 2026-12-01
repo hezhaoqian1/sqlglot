@@ -1828,7 +1828,6 @@ class DuckDBGenerator(generator.Generator):
         exp.Getbit: getbit_sql,
         exp.Explode: rename_func("UNNEST"),
         exp.IcebergProperty: lambda *_: "",
-        exp.IntDiv: lambda self, e: self.binary(e, "//"),
         exp.IsInf: rename_func("ISINF"),
         exp.IsNan: rename_func("ISNAN"),
         exp.IsNullValue: lambda self, e: self.sql(
@@ -5175,12 +5174,24 @@ class DuckDBGenerator(generator.Generator):
 
     def round_sql(self, expression: exp.Round) -> str:
         this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
         decimals = expression.args.get("decimals")
         truncate = expression.args.get("truncate")
 
         if decimals is not None and expression.args.get("negative_decimals_are_zero"):
-            if decimals.is_int:
-                decimals = exp.Literal.number(max(0, decimals.to_py()))
+            sign = 1
+            cur: exp.Expr | None = decimals
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            if cur is not None and cur.is_int:
+                decimals = exp.Literal.number(max(0, sign * int(cur.to_py())))
             else:
                 # DuckDB's DECIMAL overload requires constant precision; SQLite rounds doubles.
                 this = exp.cast(this, exp.DType.DOUBLE)
@@ -5196,14 +5207,30 @@ class DuckDBGenerator(generator.Generator):
                 decimals = exp.cast(decimals, exp.DType.INT)
 
         func = "ROUND"
-        if truncate:
-            # BigQuery uses ROUND_HALF_EVEN; Snowflake uses HALF_TO_EVEN
-            if truncate.this in ("ROUND_HALF_EVEN", "HALF_TO_EVEN"):
-                func = "ROUND_EVEN"
-                truncate = None
-            # BigQuery uses ROUND_HALF_AWAY_FROM_ZERO; Snowflake uses HALF_AWAY_FROM_ZERO
-            elif truncate.this in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO"):
-                truncate = None
+        if truncate is not None:
+            sign = 1
+            cur_t: exp.Expr | None = truncate
+            while True:
+                if isinstance(cur_t, exp.Paren):
+                    cur_t = cur_t.this
+                elif isinstance(cur_t, exp.Neg):
+                    sign = -sign
+                    cur_t = cur_t.this
+                else:
+                    break
+            if cur_t is not None and cur_t.is_string:
+                mode = cur_t.name.upper()
+                if mode in ("ROUND_HALF_EVEN", "HALF_TO_EVEN"):
+                    func = "ROUND_EVEN"
+                    if decimals is None:
+                        decimals = exp.Literal.number(0)
+                elif mode not in ("ROUND_HALF_AWAY_FROM_ZERO", "HALF_AWAY_FROM_ZERO"):
+                    self.unsupported(f"DuckDB ROUND does not support rounding mode {cur_t.name!r}.")
+            elif not (cur_t is not None and cur_t.is_int and sign * int(cur_t.to_py()) == 0):
+                self.unsupported(
+                    "DuckDB ROUND does not support custom rounding or truncation modes."
+                )
+            truncate = None
 
         return self.func(func, this, decimals, truncate)
 
@@ -5789,3 +5816,25 @@ class DuckDBGenerator(generator.Generator):
         return self.sql(
             case.when(count.copy() > 0, _make_pos(count.copy())).else_(_make_neg(count.copy()))
         )
+
+    def intdiv_sql(self, expression: exp.IntDiv) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.binary(expression, "//")
+
+        if self._is_non_integer_expr(this) or self._is_non_integer_expr(divisor):
+            return self._truncated_div_sql(this, divisor)
+
+        lhs = self.sql(exp._wrap(this.copy(), exp.Binary))
+        rhs = self.sql(exp._wrap(divisor.copy(), exp.Binary))
+        sql = f"{lhs} {self.maybe_comment('//', comments=expression.comments)} {rhs}"
+
+        parent = expression.parent
+        if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
+            isinstance(parent, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod))
+            and parent.expression is expression
+        ):
+            return f"({sql})"
+
+        return sql

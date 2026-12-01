@@ -355,6 +355,29 @@ def _build_with_arg_as_text(
 
 
 # https://learn.microsoft.com/en-us/sql/t-sql/functions/parsename-transact-sql?view=sql-server-ver16
+def _build_round(args: list) -> exp.Round | exp.Trunc | exp.Anonymous:
+    if len(args) > 3:
+        return exp.Anonymous(this="ROUND", expressions=args)
+    if len(args) == 3:
+        sign = 1
+        cur: exp.Expr | None = args[2]
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if cur is not None and cur.is_int and sign * int(cur.to_py()) != 0:
+            return exp.Trunc(this=args[0], decimals=args[1])
+    return exp.Round(
+        this=seq_get(args, 0),
+        decimals=seq_get(args, 1),
+        truncate=seq_get(args, 2),
+    )
+
+
 def _build_parsename(args: list) -> exp.SplitPart | exp.Anonymous:
     # PARSENAME(...) will be stored into exp.SplitPart if:
     # - All args are literals (string object_name and int object_piece)
@@ -503,6 +526,7 @@ class TSQLParser(parser.Parser):
         "RIGHT": _build_with_arg_as_text(exp.Right),
         "PARSENAME": _build_parsename,
         "REPLICATE": exp.Repeat.from_arg_list,
+        "ROUND": _build_round,
         "SCHEMA_NAME": exp.CurrentSchema.from_arg_list,
         "SQUARE": lambda args: exp.Pow(this=seq_get(args, 0), expression=exp.Literal.number(2)),
         "SYSDATETIME": exp.CurrentTimestamp.from_arg_list,
