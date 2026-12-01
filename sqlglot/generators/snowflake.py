@@ -26,6 +26,7 @@ from sqlglot.dialects.dialect import (
     timestamptrunc_sql,
     timestrtotime_sql,
     unit_to_str,
+    unit_to_var,
     var_map_sql,
 )
 from sqlglot.generator import unsupported_args
@@ -980,14 +981,29 @@ class SnowflakeGenerator(generator.Generator):
             self.format_time(expression),
         )
 
-    def timestampsub_sql(self, expression: exp.TimestampSub):
-        return self.sql(
-            exp.TimestampAdd(
-                this=expression.this,
-                expression=expression.expression * -1,
-                unit=expression.unit,
+    def _sub_delta_sql(
+        self, expression: exp.DateSub | exp.DatetimeSub | exp.TimestampSub, name: str
+    ) -> str:
+        if not expression.this:
+            return self.function_fallback_sql(expression)
+        amount = expression.expression
+        unit = unit_to_var(expression)
+        if isinstance(amount, exp.Interval) and amount.this is not None:
+            if not expression.args.get("unit") and amount.unit:
+                unit = unit_to_var(amount)
+            amount = amount.this
+        if amount is None:
+            self.unsupported(
+                f"{expression.__class__.__name__} cannot be transpiled if the subtracted count is unknown"
             )
-        )
+            return self.function_fallback_sql(expression)
+        return self.func(name, unit, amount.copy() * -1, expression.this)
+
+    def timestampsub_sql(self, expression: exp.TimestampSub) -> str:
+        return self._sub_delta_sql(expression, "TIMESTAMPADD")
+
+    def datetimesub_sql(self, expression: exp.DatetimeSub) -> str:
+        return self._sub_delta_sql(expression, "TIMESTAMPADD")
 
     def jsonextract_sql(self, expression: exp.JSONExtract):
         this = expression.this
@@ -1013,13 +1029,7 @@ class SnowflakeGenerator(generator.Generator):
         return self.func("TO_CHAR", this, self.format_time(expression))
 
     def datesub_sql(self, expression: exp.DateSub) -> str:
-        value = expression.expression
-        if value:
-            value.replace(value * (-1))
-        else:
-            self.unsupported("DateSub cannot be transpiled if the subtracted count is unknown")
-
-        return date_delta_sql("DATEADD")(self, expression)
+        return self._sub_delta_sql(expression, "DATEADD")
 
     def select_sql(self, expression: exp.Select) -> str:
         limit = expression.args.get("limit")

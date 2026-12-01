@@ -19,7 +19,7 @@ from sqlglot.dialects.dialect import (
     unit_to_var,
     week_unit_to_dow,
 )
-from sqlglot.helper import seq_get
+from sqlglot.helper import is_int, seq_get
 from sqlglot.parsers.tsql import OPTIONS_THAT_REQUIRE_EQUAL
 from sqlglot.time import format_time
 from collections import defaultdict
@@ -228,6 +228,7 @@ class TSQLGenerator(generator.Generator):
         exp.Ceil: rename_func("CEILING"),
         exp.Chr: lambda self, e: self.chr_sql(e, "CHAR"),
         exp.DateAdd: date_delta_sql("DATEADD"),
+        exp.DatetimeAdd: date_delta_sql("DATEADD"),
         exp.CTE: transforms.preprocess([qualify_derived_table_outputs]),
         exp.CurrentDate: rename_func("GETDATE"),
         exp.CurrentTimestamp: rename_func("GETDATE"),
@@ -886,3 +887,37 @@ class TSQLGenerator(generator.Generator):
 
         self.unsupported(f"Unsupported date part '{unit_expr}' in LAST_DAY function")
         return self.function_fallback_sql(expression)
+
+    def _date_sub_sql(self, expression: exp.DateSub | exp.DatetimeSub | exp.TimestampSub) -> str:
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+
+        amount: exp.Expr = expression.expression
+        unit = unit_to_var(expression)
+        if isinstance(amount, exp.Interval) and amount.this is not None:
+            if not expression.args.get("unit") and amount.unit:
+                unit = unit_to_var(amount)
+            amount = amount.this
+
+        cur = amount.unnest()
+        if isinstance(cur, exp.Neg) and cur.this is not None:
+            negated: exp.Expr = cur.this.copy()
+        elif isinstance(cur, exp.Literal) and is_int(cur.name):
+            negated = exp.Literal.number(-int(cur.name))
+        elif cur.is_string:
+            negated = exp.Neg(this=exp.cast(cur.copy(), exp.DType.INT))
+        elif isinstance(cur, (exp.Column, exp.Func, exp.Literal, exp.Null)):
+            negated = exp.Neg(this=cur.copy())
+        else:
+            negated = exp.Neg(this=exp.paren(cur.copy(), copy=False))
+
+        return self.func("DATEADD", unit, negated, expression.this)
+
+    def datesub_sql(self, expression: exp.DateSub) -> str:
+        return self._date_sub_sql(expression)
+
+    def datetimesub_sql(self, expression: exp.DatetimeSub) -> str:
+        return self._date_sub_sql(expression)
+
+    def timestampsub_sql(self, expression: exp.TimestampSub) -> str:
+        return self._date_sub_sql(expression)

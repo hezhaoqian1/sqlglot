@@ -36,7 +36,14 @@ from sqlglot.helper import is_float
 from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.transforms import unqualify_columns
 
-DATE_ADD_OR_SUB = t.Union[exp.DateAdd, exp.TimestampAdd, exp.DateSub]
+DATE_ADD_OR_SUB = t.Union[
+    exp.DateAdd,
+    exp.DateSub,
+    exp.DatetimeAdd,
+    exp.DatetimeSub,
+    exp.TimestampAdd,
+    exp.TimestampSub,
+]
 
 
 def _sha2_digest_sql(self: PrestoGenerator, expression: exp.SHA2Digest) -> str:
@@ -169,10 +176,20 @@ def _date_delta_sql(
     name: str, negate_interval: bool = False
 ) -> t.Callable[[PrestoGenerator, DATE_ADD_OR_SUB], str]:
     def _delta_sql(self: PrestoGenerator, expression: DATE_ADD_OR_SUB) -> str:
-        interval = _to_int(self, expression.expression)
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+
+        amount = expression.expression
+        unit = unit_to_str(expression)
+        if isinstance(amount, exp.Interval) and amount.this is not None:
+            if not expression.args.get("unit") and amount.unit:
+                unit = unit_to_str(amount)
+            amount = amount.this
+
+        interval = _to_int(self, amount.copy())
         return self.func(
             name,
-            unit_to_str(expression),
+            unit,
             interval * (-1) if negate_interval else interval,
             expression.this,
         )
@@ -365,6 +382,8 @@ class PrestoGenerator(generator.Generator):
         exp.CurrentUser: lambda *_: "CURRENT_USER",
         exp.DateAdd: _date_delta_sql("DATE_ADD"),
         exp.DateDiff: _date_diff_sql,
+        exp.DatetimeAdd: _date_delta_sql("DATE_ADD"),
+        exp.DatetimeSub: _date_delta_sql("DATE_ADD", negate_interval=True),
         exp.DatetimeDiff: _date_diff_sql,
         exp.TimestampDiff: _date_diff_sql,
         exp.DateStrToDate: datestrtodate_sql,
@@ -424,6 +443,7 @@ class PrestoGenerator(generator.Generator):
         exp.Table: transforms.preprocess([transforms.unnest_generate_series]),
         exp.Timestamp: no_timestamp_sql,
         exp.TimestampAdd: _date_delta_sql("DATE_ADD"),
+        exp.TimestampSub: _date_delta_sql("DATE_ADD", negate_interval=True),
         exp.TimeStrToDate: timestrtotime_sql,
         exp.TimeStrToTime: timestrtotime_sql,
         exp.TimeStrToUnix: lambda self, e: self.func(

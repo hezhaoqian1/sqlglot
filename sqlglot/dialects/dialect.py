@@ -2169,10 +2169,22 @@ def date_trunc_to_time(args: BuilderArgs) -> exp.DateTrunc | exp.TimestampTrunc:
     return exp.TimestampTrunc(this=this, unit=unit)
 
 
-def date_add_interval_sql(data_type: str, kind: str) -> t.Callable[[Generator, exp.Expr], str]:
-    def func(self: Generator, expression: exp.Expr) -> str:
+def date_add_interval_sql(data_type: str, kind: str) -> t.Callable[[Generator, exp.Func], str]:
+    def func(self: Generator, expression: exp.Func) -> str:
+        amount = expression.expression
+        if amount is None:
+            return self.function_fallback_sql(expression)
         this = self.sql(expression, "this")
-        interval = exp.Interval(this=expression.expression, unit=unit_to_var(expression))
+        if isinstance(amount, exp.Interval) and amount.unit:
+            interval: exp.Expr = amount
+        else:
+            amount_this = (
+                amount.this
+                if isinstance(amount, exp.Interval) and amount.this is not None
+                else amount
+            )
+            unit = unit_to_var(expression)
+            interval = exp.Interval(this=amount_this.copy(), unit=unit.copy() if unit else None)
         return f"{data_type}_{kind}({this}, {self.sql(interval)})"
 
     return func
@@ -2642,13 +2654,23 @@ def remove_ts_or_ds_to_date(
 
 def date_delta_sql(name: str, cast: bool = False) -> t.Callable[[Generator, DATE_ADD_OR_DIFF], str]:
     def _delta_sql(self: Generator, expression: DATE_ADD_OR_DIFF) -> str:
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+
         if cast and isinstance(expression, exp.TsOrDsAdd):
             expression = ts_or_ds_add_cast(expression)
 
+        amount = expression.expression
+        unit = unit_to_var(expression)
+        if isinstance(amount, exp.Interval) and amount.this is not None:
+            if not expression.args.get("unit") and amount.unit:
+                unit = unit_to_var(amount)
+            amount = amount.this
+
         return self.func(
             name,
-            unit_to_var(expression),
-            expression.expression,
+            unit,
+            amount,
             expression.this,
         )
 

@@ -81,12 +81,25 @@ def _unix_to_time_sql(self: MySQLGenerator, expression: exp.UnixToTime) -> str:
 
 def date_add_sql(
     kind: str,
-) -> t.Callable[[generator.Generator, exp.Expr], str]:
-    def func(self: generator.Generator, expression: exp.Expr) -> str:
+) -> t.Callable[[generator.Generator, exp.Func], str]:
+    def func(self: generator.Generator, expression: exp.Func) -> str:
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+        amount = expression.expression
+        if isinstance(amount, exp.Interval) and amount.unit:
+            interval: exp.Expr = amount
+        else:
+            amount_this = (
+                amount.this
+                if isinstance(amount, exp.Interval) and amount.this is not None
+                else amount
+            )
+            unit = unit_to_var(expression)
+            interval = exp.Interval(this=amount_this.copy(), unit=unit.copy() if unit else None)
         return self.func(
             f"DATE_{kind}",
             expression.this,
-            exp.Interval(this=expression.expression, unit=unit_to_var(expression)),
+            interval,
         )
 
     return func
@@ -170,6 +183,8 @@ class MySQLGenerator(generator.Generator):
         exp.DateAdd: date_add_sql("ADD"),
         exp.DateStrToDate: datestrtodate_sql,
         exp.DateSub: date_add_sql("SUB"),
+        exp.DatetimeAdd: date_add_sql("ADD"),
+        exp.DatetimeSub: date_add_sql("SUB"),
         exp.DateTrunc: _date_trunc_sql,
         exp.Day: remove_ts_or_ds_to_date(),
         exp.DayOfMonth: remove_ts_or_ds_to_date(rename_func("DAYOFMONTH")),

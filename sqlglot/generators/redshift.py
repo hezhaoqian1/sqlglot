@@ -287,11 +287,18 @@ class RedshiftGenerator(PostgresGenerator):
     }
 
     def _date_delta_sql(self, expression: DATE_ADD_OR_DIFF, name: str) -> str:
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+        amount = expression.expression
         unit = unit_to_var(expression)
+        if isinstance(amount, exp.Interval) and amount.this is not None:
+            if not expression.args.get("unit") and amount.unit:
+                unit = unit_to_var(amount)
+            amount = amount.this
         if unit and not isinstance(unit, (exp.Var, exp.WeekStart)):
             # The underscored functions accept date-part expressions instead of keywords.
             name = name.replace("DATE", "DATE_")
-        return self.func(name, unit, expression.expression, expression.this)
+        return self.func(name, unit, amount, expression.this)
 
     def bytestring_sql(self, expression: exp.ByteString) -> str:
         if not expression.args.get("is_bytes"):

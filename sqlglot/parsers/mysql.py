@@ -132,6 +132,7 @@ class MySQLParser(parser.Parser):
 
     FUNCTIONS = {
         **parser.Parser.FUNCTIONS,
+        "ADDDATE": build_date_delta_with_interval(exp.DateAdd, default_unit="DAY"),
         "BIT_AND": exp.BitwiseAndAgg.from_arg_list,
         "BIT_OR": exp.BitwiseOrAgg.from_arg_list,
         "BIT_XOR": exp.BitwiseXorAgg.from_arg_list,
@@ -183,6 +184,7 @@ class MySQLParser(parser.Parser):
         "STD": exp.StddevPop.from_arg_list,
         "STDDEV": exp.StddevPop.from_arg_list,
         "STR_TO_DATE": _str_to_date,
+        "SUBDATE": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "TIMESTAMPADD": _build_timestampadd,
         "TIMESTAMPDIFF": build_date_delta(exp.TimestampDiff),
         "TO_DAYS": lambda args: (

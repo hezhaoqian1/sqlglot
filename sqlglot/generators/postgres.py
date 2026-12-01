@@ -74,13 +74,17 @@ DATE_DIFF_BOUNDARY_UNITS = {
 
 def _date_add_sql(kind: str) -> t.Callable[[PostgresGenerator, DATE_ADD_OR_SUB], str]:
     def func(self: PostgresGenerator, expression: DATE_ADD_OR_SUB) -> str:
+        if not expression.this or expression.expression is None:
+            return self.function_fallback_sql(expression)
+
         if isinstance(expression, exp.TsOrDsAdd):
             expression = ts_or_ds_add_cast(expression)
 
-        this = expression.this
+        this = expression.this.copy()
         unit = expression.args.get("unit")
+        unit = unit.copy() if unit else None
 
-        e = self._simplify_unless_literal(expression.expression)
+        e = self._simplify_unless_literal(expression.expression.copy())
         interval: exp.Expr
         if isinstance(e, exp.Interval):
             interval = e
