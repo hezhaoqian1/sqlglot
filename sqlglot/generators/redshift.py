@@ -523,3 +523,7 @@ class RedshiftGenerator(PostgresGenerator):
             args.append(position)
 
         return self.func("REGEXP_SUBSTR", *args)
+
+    def substringindex_sql(self, expression: exp.SubstringIndex) -> str:
+        self.unsupported("Redshift does not support SUBSTRING_INDEX.")
+        return self.function_fallback_sql(expression)

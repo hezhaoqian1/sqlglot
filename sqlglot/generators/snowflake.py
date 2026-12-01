@@ -1291,3 +1291,89 @@ class SnowflakeGenerator(generator.Generator):
                 exp.cast(this, exp.DType.TIMESTAMP, copy=True),
             )
         return self.func("DATE_PART", exp.var("epoch_second"), self.func("TO_TIMESTAMP", this, fmt))
+
+    def substringindex_sql(self, expression: exp.SubstringIndex) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        count = expression.args.get("count")
+        if not this or delimiter is None or count is None:
+            return self.function_fallback_sql(expression)
+
+        unwrapped_delim = delimiter
+        while isinstance(unwrapped_delim, exp.Paren):
+            unwrapped_delim = unwrapped_delim.this
+        unwrapped_count = count
+        while isinstance(unwrapped_count, exp.Paren):
+            unwrapped_count = unwrapped_count.this
+
+        delim_is_str = unwrapped_delim is not None and unwrapped_delim.is_string
+        delim_is_empty = delim_is_str and unwrapped_delim.name == ""
+        delim_is_nonempty = delim_is_str and unwrapped_delim.name != ""
+        count_val = (
+            unwrapped_count.to_py()
+            if unwrapped_count is not None and unwrapped_count.is_int
+            else None
+        )
+
+        if count_val == 0 or delim_is_empty:
+            null_conds: list[exp.Expr] = [this.copy().is_(exp.null())]
+            if not delim_is_str:
+                null_conds.append(delimiter.copy().is_(exp.null()))
+            if count_val is None:
+                null_conds.append(count.copy().is_(exp.null()))
+            return self.sql(
+                exp.case()
+                .when(exp.or_(*null_conds, copy=False), exp.null())
+                .else_(exp.Literal.string(""))
+            )
+
+        delim_expr = unwrapped_delim if delim_is_str else delimiter
+
+        def _make_pos(end_expr: exp.Expr) -> exp.Expr:
+            arr = exp.Split(this=this.copy(), expression=delim_expr.copy())
+            sliced = exp.ArraySlice(this=arr, start=exp.Literal.number(0), end=end_expr)
+            return exp.ArrayToString(this=sliced, expression=delim_expr.copy())
+
+        def _make_neg(count_expr: exp.Expr, known_val: int | None) -> exp.Expr:
+            arr = exp.Split(this=this.copy(), expression=delim_expr.copy())
+            size = exp.ArraySize(this=exp.Split(this=this.copy(), expression=delim_expr.copy()))
+            start_offset: exp.Expr = (
+                size.copy() - (-known_val) if known_val is not None else size.copy() + count_expr
+            )
+            start_idx = exp.Greatest(this=exp.Literal.number(0), expressions=[start_offset])
+            sliced = exp.ArraySlice(this=arr, start=start_idx, end=size)
+            return exp.ArrayToString(this=sliced, expression=delim_expr.copy())
+
+        if delim_is_nonempty and count_val is not None:
+            if count_val > 0:
+                return self.sql(_make_pos(exp.Literal.number(count_val)))
+            return self.sql(_make_neg(exp.Literal.number(count_val), count_val))
+
+        null_conds = [this.copy().is_(exp.null())]
+        if not delim_is_str:
+            null_conds.append(delimiter.copy().is_(exp.null()))
+        if count_val is None:
+            null_conds.append(count.copy().is_(exp.null()))
+
+        case = exp.case().when(exp.or_(*null_conds, copy=False), exp.null())
+        empty_conds: list[exp.Expr] = []
+        if count_val is None:
+            empty_conds.append(count.copy().eq(0))
+        if not delim_is_nonempty:
+            empty_conds.append(delimiter.copy().eq(exp.Literal.string("")))
+        if empty_conds:
+            case = case.when(exp.or_(*empty_conds, copy=False), exp.Literal.string(""))
+
+        if count_val is not None:
+            body = (
+                _make_pos(exp.Literal.number(count_val))
+                if count_val > 0
+                else _make_neg(exp.Literal.number(count_val), count_val)
+            )
+            return self.sql(case.else_(body))
+
+        return self.sql(
+            case.when(count.copy() > 0, _make_pos(count.copy())).else_(
+                _make_neg(count.copy(), None)
+            )
+        )
