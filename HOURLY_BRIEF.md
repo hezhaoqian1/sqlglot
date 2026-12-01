@@ -1,12 +1,12 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-12-01 17:55 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `993cbee` — **157 local commits**, full `unittest` **`2,310/2,310` OK**)
+**Updated**: 2026-12-01 19:08 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `028c919` — **161 local commits**, full `unittest` **`2,322/2,322` OK**)
 
 ---
 
 ## 0. 跨方言日期/时间函数修复汇总表（实测 DuckDB 2.0.1 & SQLite 3.53.1）
 
-> 本阶段共落盘 **25 个独立小提交**（其中 4 个含单处上游错误断言修正，均在真实库验证并写入 commit message；其余仅“保守”的上游断言一概未动）。
+> 本阶段日期/时间专题全部收官，共落盘 **28 个独立小提交**（其中 4 个含单处上游错误断言修正，均在真实库验证并写入 commit message；其余仅“保守”的上游断言一概未动）。
 
 | Commit | 涉及方言 | 函数 / 语法 | 原来错成什么样 | 修复与真实库验证结果 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -28,15 +28,19 @@
 | `2a1dee3` *(DT-7.3)* | MySQL / Presto / Redshift / Snowflake / 通用 | `DateSub` / `Datetime*` / `TimestampSub` / `ADDDATE` / `SUBDATE` | `exp.Interval` 包装未被解包、多方言缺 `DateSub`/`TimestampSub` 处理器、残缺 0/1 参 AST 崩溃 | 统一解包 `Interval`、补全缺失生成器与 MySQL `ADDDATE`/`SUBDATE` 解析并兜底残缺 AST |
 | `29a6182` *(DT-7.4)* | 跨方言 → **DuckDB** | 18 个日期时间函数 + `EXTRACT`/`DATE_TRUNC`/`TIMESTAMP_TRUNC` 字符串字面量 | 字符串字面量传入 DuckDB 触发高频 Binder 崩溃；`EXTRACT(NANOSECOND)` 截断微秒或对 `TIME` 崩溃；`Z`/`UTC` 时区漏识别 | 扩展 `_implicit_datetime_cast`（支持 `Paren`/`TIME`/`TIMETZ`/`Z`/`UTC` 且 `copy=True`），`NANOSECOND` 直转 `TIMESTAMP_NS` / `MICROSECOND * 1000`；DuckDB 2.0.1 实测全过 |
 | `f869e11`..`993cbee` *(DT-12.1–12.8, 8 批小提交)* | **全 33 方言**（MySQL/Hive/Spark/DuckDB/Snowflake/PG/Redshift/Presto/ClickHouse/BQ/SQLite/T-SQL/Exasol/Teradata） | `WEEKDAY`（周一=0..周日=6） / `DAYOFWEEK_ISO`（周一=1..周日=7） / `EXTRACT(DOW\|ISODOW)` | `WEEKDAY` 与 `DAYOFWEEK`/`DAYOFWEEK_ISO` 混用致 7 天全错；Snowflake/Redshift `EXTRACT(DOW)` 0 基错位；Redshift 输出非法 `ISODOW`；ClickHouse `toDayOfWeek` 模式丢失；SQLite/Postgres/Presto 等缺映射 | 新增 `exp.DayOfWeekIso(zero_based)` 与 `Generator` 钩子，按每批 ≤6 文件分 8 批覆盖全 33 方言（0 处改原生测试），DuckDB 2.0.1 & SQLite 3.53.1 7 天全矩阵实测一致 |
+| `5fc329e` *(DT-13a)* | BigQuery / Snowflake / Exasol → **DuckDB / Postgres / T-SQL / Exasol** | `DATE(ts[, tz])` 条件/括号分支、`WeekStart` 截断优先级、`LAST_DAY(NULL, ...)`、`Exasol DateTrunc` | 含未标注列分支的 `COALESCE`/`IF`/`CASE`/`NULLIF(..., TIMESTAMPTZ)` 与内层括号 `CAST(('...') AS TIMESTAMP)` 发生会话时区漂移；`WeekStart` 移位后二元运算/`AT TIME ZONE` 缺括号；DuckDB 对常量折叠 `NULL` 的 `LAST_DAY(..., YEAR\|QUARTER)` 报 `MAKE_DATE(DOUBLE, ...)` Binder 崩溃；Exasol `DateTrunc` 把时间戳误标为 `DATE` | `_is_duckdb_timestamptz` 短路 `_is_explicit_timestamptz` 并双层解包括号；为移位截断与二元 `zone` 补括号；DuckDB `lastday_sql` 除精确 `Cast(Literal)` 外统一转 `BIGINT`；T-SQL `NULL`/字符串转 `DATE`；Exasol 升级 `TIMESTAMP`；DuckDB 2.0.1 四时区全矩阵实测通过 |
+| `731c5ca` *(DT-13b)* | Spark / Postgres / Presto → **DuckDB / SQLite / BigQuery** | Spark 3 参亚天级 `DATEDIFF`、`Dialect.format_time('')`、SQLite 经过 `QUARTER` 差、Postgres `am`/`pm`/`FMHH`、BigQuery `timetostr_sql` | Spark 3 参 `DATEDIFF(HOUR/MINUTE/SECOND/...)` 误包 `TsOrDsToDate` 截断为日期（`5` 变 `0`）；空格式串 `''` 产出字面量 `'None'`；SQLite `JULIANDAY / 90.0` 对 `2024-01-01 -> 2024-03-31` 误算成 `1`（应为 `0`）；Postgres 缺 `am`/`pm`/`FMHH`；BigQuery 对 `TIMESTAMP`/`TIMESTAMPTZ`/`TIME` 误发 `FORMAT_DATE` | Spark 亚天单位保留原操作数；`format_time(...) or ""`；SQLite `>= 3.46` 用日历月 + `'floor'`/`'subsec'`（1,369 对 DuckDB vs SQLite 差分 **0 偏差**，`< 3.46` 回退 `JULIANDAY`）；补 Postgres 映射（保 `AM`/`FMHH12`/`PM` 引脚）；BigQuery 利用已有 `this.type` 分发 `FORMAT_DATETIME`/`TIMESTAMP`/`TIME` |
+| `028c919` *(DT-13c)* | 跨方言 → **T-SQL / BigQuery / Teradata / Oracle** | `CAST(x AS <temporal> FORMAT '')`、T-SQL `FORMAT` / `DATENAME` 空格式串 | 直接调用 `exp.Literal.string(format_time(...))` 导致 `TO_CHAR/STRFTIME -> T-SQL` 输出 `FORMAT(x, 'None')`、`DATENAME('', ...)` 与 `CAST(x AS DATE FORMAT '')` 输出 `'None'`、缺失格式串 `CAST(x AS DATE FORMAT)` 绕过 `RAISE` | 全仓剩余直接调用点补 `or ""`；缺失格式串显式 `raise_error` 并传 `format=None`（保 Teradata `'59595959'XC` 引脚），彻底清零全仓 `'None'` 格式串泄露 |
 
 ---
 
-## 0b. Commits #105–#157 阶段增量摘要（均经 `8d939364` `APPROVE` + 全量 `unittest` 通过）
+## 0b. Commits #105–#161 阶段增量摘要（均经只读审查 `APPROVE` + 全量 `unittest` 通过）
 
 - **优化器语义修复（#105–#111）**：`31f6c82`（`eliminate_joins` 要求单射等值且无 `COLLATE` 覆盖）、`8d76d66` / `c5437fb` / `4df28d7`（`ORDER BY`/`GROUP BY`/`DISTINCT ON` 常量位置序号防折叠/防内联/保留包裹）、`cb6a79c`（未知连接键类型安全回退与 `PIVOT` 别名类型传播）。
 - **数组与 JSON 跨方言语义修复（#115–#130）**：`4d9aeb9`（BigQuery 动态 `OFFSET`/负 `SAFE_OFFSET`/链式下标）、`26977d1`（`ARRAY_SLICE` 边界对齐）、`419ee7f`（0 基 `ARRAY_POSITION`/`ARRAYS_OVERLAP`）、`409104f`（`LEFT JOIN UNNEST` 与 0 基 `WITH OFFSET`）、`3ad9b83` / `603824f` / `2e2d35f` / `6bd6c97` / `75cdac1` / `76367ef` / `0fdd37e`（BigQuery/Snowflake/SQLite/DuckDB/Postgres JSON 类型提取、`TRY_PARSE_JSON`、`OBJECT_AGG` + `FILTER`、非数组 `ARRAY_SIZE -> NULL`、SQLite `TO_JSON` SQL `NULL` 保留）、`9a536ec`（`GenerateSeries` 负/动态步长边界）、`01af330`（`TYPE_LITERAL_PARSERS` 优先级与 JSON 链式类型）、`653f1bd`（`annotate_types` 保留 1 基下标偏移）、`943081b`（`unnest_to_explode` 两阶段原子化）、`3fd4661`（消除 DuckDB `copy=False` AST 篡改与全局 `MAX_BIT_POSITION` 污染）。
 - **四类深水区审计修复（#144–#148）**：`cd09b79`（优化器非确定性函数与 `TABLESAMPLE` 语义保护）、`19de988`（非 ClickHouse 方言 `PREWHERE` 并入 `WHERE`，含单处实测确错断言修正 `test_clickhouse.py:495`）、`cfa2f71`（`QUALIFY`/`DISTINCT ON` 子句保留 + `FETCH`/`LIMIT` 选项与 `MERGE BY SOURCE` 告警）、`ee36819`（分词器 ClickHouse `$` heredoc、`EXPLAIN` 注释、`$param` 关键字粘连、T-SQL `!<`/`!>`、`\r` 快路径）、`895a8dd`（`MappingSchema` 缓存隔离、`exp.DataType` 深拷贝、`no_identify` `try...finally`、`TypeAnnotator` 临时字典清理）。
-- **跨方言日期/时间主线（#109, #112–#114, #131–#139, #141–#143, #149–#157）**：见上方 §0 汇总表；工作区当前遗留进行中的 `DT-13a`（5 文件，已收 Round 1 审查意见，详见 `MEMORY.md` 顶部会话交接）。
+- **跨方言日期/时间主线（#109, #112–#114, #131–#139, #141–#143, #149–#161）**：全部 28 个独立小提交收官，见上方 §0 汇总表。
+- **下一主攻专题（用户最常抱怨的跨方言转写问题 — 字符串与正则 `STR-*` 专题，5–6 文件/批）**：重点攻克 `Postgres SUBSTRING(s FROM pattern)` 转 DuckDB 崩溃、`SUBSTR`/`SUBSTRING` 0 索引与负索引（BigQuery/Oracle/Snowflake/Spark vs DuckDB/SQLite/Postgres/T-SQL）、`Oracle` `CONCAT`/`||` NULL 语义、MySQL `SUBSTRING_INDEX` 跨方言转写、`SPLIT_PART` / `REGEXP_REPLACE` / `REGEXP_EXTRACT` / `INSTR` / `LEFT` / `RIGHT` / `LPAD` / `RPAD` 实库对齐，并结合 `sqlglot/transforms.py` 原子性审计结果择优落盘。
 
 ---
 
@@ -155,4 +159,4 @@ Executed serially across all 5 invariant/differential fuzzers at **5x scale on b
    - **`W4-2`** (`eliminate_joins.py` `COLLATE` & implicit cross-type 50% row loss in DuckDB/SQLite) -> **`W4-10`** (`simplify.py` `ORDER BY 2 + 0 -> ORDER BY 2` ordinal fold) -> **`OPT-QUAL-1`/`OPT-QUAL-2`** (shadowed outer alias stamping & `LATERAL` base/CTE alias lists in `qualify_columns`) -> **`W4-3`..`W4-9`** (T-SQL `DATEPART(WEEKDAY)` / `DATETRUNC(WEEK)`, DuckDB `STRFTIME(fmt, date)`, Oracle `CONCAT_COALESCE`, SQLite `DAYOFWEEK`, Bonus Bug 4 `DECIMAL_LITERALS_ARE_EXACT`, Presto `DATE_DIFF`) -> **`AUD3-7a/b`** -> **`W4-11`**.
 3. **Queued Tier-2 Crashes & Perf**: **`PAR-18`** (Dremio 3 crashes) -> DuckDB `INSERT BY POSITION` -> **`F6`** (bare-`e` `isidentifier()`) -> Pillar 3 Batch 3 (`perf_batch3_expr_core.patch`).
 
-- **Full `unittest` (pure Python)**: **2,310 / 2,310 PASS** (`ruff` / `mypy` 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps; working tree holds only in-progress `DT-13a` 5 files documented in `MEMORY.md`).
+- **Full `unittest` (pure Python)**: **2,322 / 2,322 PASS** (`ruff` / `mypy` 0 issues; 0 `# type: ignore` added; 0 third-party runtime deps; working tree clean; local-only commits, not pushed per user directive).

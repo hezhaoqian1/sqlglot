@@ -1,7 +1,7 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `993cbee` — **157 local commits**, local-only — NEVER `git push`; full `unittest` **`2,310/2,310` OK**)
-**Last Updated**: 2026-12-01 17:55 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `028c919` — **161 local commits**, local-only — NEVER `git push`; full `unittest` **`2,322/2,322` OK**)
+**Last Updated**: 2026-12-01 19:08 +08:00
 
 ---
 
@@ -23,22 +23,18 @@
     - `895a8dd`（共享可变状态/缓存污染）：隔离 `MappingSchema` 缓存的 `quoted` 与方言维度、深拷贝 `exp.DataType` 与嵌套表结构（保护全局 `EXPRESSION_METADATA` 单例）、`Generator.no_identify` 加 `try...finally`、清理 `TypeAnnotator` 临时字典。
   - **`DT-12` 33 方言 `WEEKDAY` / `DAYOFWEEK_ISO` / `EXTRACT(DOW|ISODOW)`（拆分为 8 个 ≤6 文件小提交，0 处改动原生测试）**：
     - `f869e11`（核心 `DayOfWeekIso(zero_based)` 与 `Generator` 钩子）→ `771900a`（MySQL/Doris/StarRocks/SingleStore）→ `0159510`（Hive/Spark2/Spark/Databricks）→ `b546d38`（DuckDB）→ `1bc03b0`（Snowflake）→ `1b1d5fc`（Postgres + Redshift 算术模拟 `ISODOW`）→ `54c7da1`（Presto/Trino/ClickHouse）→ `993cbee`（BigQuery/SQLite/T-SQL/Exasol/Teradata + 33 方言实测 7 天回归套件 `tests/lab/test_regressions_dt_12_weekday_dow_33_dialects.py`）。
-  - 文档同步：`f20de48`。
+  - 文档同步：`f20de48`、`9b14fa5`。
+  - **`DT-13a`–`DT-13c`（日期/时间专题全部收官，共 28 个独立小提交，全部经 `766f0a09` 只读审查 `APPROVE` + 全量 `unittest` 通过，0 处改动原生测试）**：
+    - `5fc329e`（`DT-13a`，5 文件）：DuckDB `_is_duckdb_timestamptz` 短路 `_is_explicit_timestamptz` 与内外双层括号解包、`_project_to_wall_time` 移除 `TEXT_TYPES`、DuckDB/Postgres `WeekStart` 截断与二元 `zone` 括号保护、DuckDB `lastday_sql` 常量折叠 NULL `BIGINT` 转换（保留 `test_snowflake.py:3009,3017`）、T-SQL `lastday_sql` `NULL`/字符串转 `DATE`、Exasol `DateTrunc` 时间戳升级。
+    - `731c5ca`（`DT-13b`，6 文件）：Spark 3 参亚天级 `DATEDIFF`/`DATE_DIFF` 保留原操作数、`Dialect.format_time` 空串回退 `or ""`、SQLite `>= (3, 46)` 日历月 + `'floor'`/`'subsec'` 精确经过 `QUARTER` 差（1,369 对 DuckDB vs SQLite 0 偏差，`< 3.46` 回退 `JULIANDAY / 90.0`）、Postgres `TIME_MAPPING` 补 `"am"`/`"pm"`/`"FMHH"`（保 `AM`/`FMHH12`/`PM` 引脚）、BigQuery `timetostr_sql` 利用已有 `this.type` 分发（保 `test_hive.py:503` 与 `test_trino.py:263`）。
+    - `028c919`（`DT-13c`，4 文件）：关闭全仓剩余直接调用 `exp.Literal.string(format_time(...))` 的 `'None'` 泄露（`generators/tsql.py:46-47`、`parsers/tsql.py:164,195`、`parser.py:9170-9190` 并在缺失 `FORMAT` 格式串时 `raise_error`）。
 
-### 2. 手上未提交 / 进行中的工作（留在工作区，共 5 个文件 — `DT-13a`）
-- **修改（4 个）**：
-  - `sqlglot/generators/duckdb.py`
-  - `sqlglot/generators/postgres.py`
-  - `sqlglot/generators/tsql.py`
-  - `sqlglot/generators/exasol.py`
-- **新增未跟踪（1 个）**：
-  - `tests/lab/test_regressions_dt_13a_tz_precedence_lastday.py`
-- **已完成进度**：实现了 DuckDB `TIMESTAMPTZ` 括号/显式表达式检测与 `TEXT_TYPES` 移除、DuckDB/Postgres `WeekStart` 算术与二元 `zone` 括号保护、DuckDB/T-SQL `LAST_DAY(NULL, YEAR|QUARTER|WEEK*)` 修复、Exasol `_trunc_sql` 时间戳字符串分流；定向测试 **`479/479`** + `ruff` + `mypy` + 33 方言 AST 门禁（0 新增 diff）均通过，尚未跑全量 `unittest`、未提交。
-- **审查子代理结果（已于 17:52 跑完，无运行中子代理）**：原审查子代理 `8d939364` 返回 **`REQUEST_CHANGES`**，明确指出 **2 个实测 DuckDB 2.0.1 阻塞项 + 1 个小清理项**：
-  1. **[阻塞] `sqlglot/generators/duckdb.py:324-335` `_is_duckdb_timestamptz` 未调用 `_is_explicit_timestamptz`**：`date_sql` 走的是 `_is_duckdb_timestamptz`，导致 `DATE(COALESCE/IF/CASE/NULLIF(col, TIMESTAMP '2024-01-01 20:00:00+00:00'))` 在未标注类型的列分支下漏 `AT TIME ZONE 'UTC'`（上海时区实测返回 `2024-01-02` 错 1 天）。改法：在 `_is_duckdb_timestamptz` 内部短路 `if _is_explicit_timestamptz(cur): return True`（保留 `CurrentTimestamp` 返回 `False`，不破 `test_sqlite.py:1559`），并在 `test_3` 补列分支实测用例。
-  2. **[阻塞] `sqlglot/generators/duckdb.py:5466-5485` `lastday_sql` 漏处理 `CAST(NULL AS DATE|TIMESTAMP)`**：DuckDB 2.0.1 对 `EXTRACT(YEAR|QUARTER FROM CAST(NULL AS DATE|TIMESTAMP))` 同样常量折叠为 `DOUBLE` 致 `MAKE_DATE` Binder 崩溃。改法：区分 `is_bare_null`（包 `CAST(... AS DATE)`）与 `is_null_const`（裸 `Null` 或 `Cast` 包 `Null`，均把 `EXTRACT(YEAR|QUARTER ...)` 转为 `BIGINT`），并补实测用例。
-  3. **[清理] `tests/lab/test_regressions_dt_13a_tz_precedence_lastday.py:97,113`**：删除未使用变量 `q_at_tz` / `_ = q_at_tz`。
-- **子代理说明**：旧会话 4 个子代理目前全部 `idle`，无后台未完成代码任务；新会话按需重新拉起长期 `research` 审查子代理即可（遵循 `D:\oss-labs\SUBAGENT_POLICY.md`：每角色一个长期会话，不按时间轮换）。
+### 2. 当前会话状态与常驻子代理（2026-12-01 19:08）
+- **工作区**：干净（无未提交代码改动）；全量纯 Python `unittest` **`2,322/2,322` OK**；本地提交不推送（等 GitHub 登录恢复后再推）。
+- **活跃子代理（均使用 `Model="inherit"`，遵循 `SUBAGENT_POLICY.md` 长期复用）**：
+  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `766f0a09-bfe6-4783-8cd6-a334e0ee03bd`（已审过 `DT-13a`/`DT-13b`/`DT-13c`，发现 1,369 对差分零偏差与 T-SQL `'None'` 隐患，持续复用）。
+  - `Transforms Audit Researcher` (`research`, `Model="inherit"`): `57d1231f-a1a7-429e-a69d-18de9d8f32f7`（审计 `sqlglot/transforms.py` 原子性与语义隐患中）。
+- **新增待办线索（来自审查）**：`sqlglot/generators/teradata.py:96-98`（`StrToDate` `format=None` 时输出未加引号的 `FORMAT None`）。
 
 ### 3. 踩过的坑（务必避开）
 - **PowerShell 5.1 与测试命令**：**不能用 `&&`**（用 `; if ($?) { ... }`），多行 commit message 用 `@'...'@ | git commit -F -`；跑测试必须用 `.venv\Scripts\python.exe -m unittest`，**绝不能用 `discover -s tests`**（会把 `tests/` 放入 `sys.path[0]`，导致 `tests/sqlglot/` 遮蔽真正的 `sqlglot` 包）。
@@ -47,15 +43,12 @@
 - **方言与引脚陷阱**：Redshift 无 `EXTRACT(ISODOW)` / `DATE_PART('isodow')`（需 `DOW` 算术模拟）；Snowflake `@s/a--b` 为上游刻意引脚（`test_snowflake.py:3859`），切勿截断；`exp.DataType` 无 `TIMESTAMP_TYPES` 常量（需显式枚举 `DType` 元组）。
 
 ### 4. 下一步打算做什么
-1. **收尾 `DT-13a`**：按上述 2 个阻塞项 + 1 处清理改完 `duckdb.py` 与测试 → 审查 `APPROVE` → 全量 `unittest` → 单独提交（5 文件）。
-2. **实现并提交 `DT-13b`（≤6 文件）**：
-   - `sqlglot/parsers/spark.py`：Spark 3 参亚天级 `DATEDIFF` 保留原始操作数；
-   - `sqlglot/dialects/dialect.py:1198-1205`：`format_time('')` 空格式串回退 `or ""`；
-   - `sqlglot/generators/sqlite.py:948`：SQLite `>= (3, 46)` 精确日历月 `QUARTER` 差；
-   - `sqlglot/dialects/postgres.py:50-75`：补 `"am"`/`"pm"`/`"FMHH"`（避开 `"PM"`）；
-   - `sqlglot/generators/bigquery.py:979-993`：`timetostr_sql` 直接利用已有 `this.type` 而不强跑 `annotate_types`；
-   - 新增对应回归测试文件。
-3. **后续队列**：`sqlglot/transforms.py` 原子性检查、低优先 `DT-1`、`PAR-18`（Dremio 崩溃）、Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
+1. **新主线：跨方言字符串与正则函数转写（`STR-*` 专题，每批 ≤6 文件，全部 DuckDB 2.0.1 / SQLite 3.53.1 实库验证）**：
+   - `STR-1`：`SUBSTR`/`SUBSTRING` 0 索引（BigQuery/Oracle/Snowflake/Spark -> DuckDB/SQLite/Postgres/T-SQL）与负索引语义差异（Postgres/T-SQL 虚拟坐标 vs 末尾倒数）及 Postgres `SUBSTRING(str FROM pattern)` POSIX 正则转写崩溃；
+   - `STR-2`：`Oracle` `CONCAT`/`||` NULL 语义、`SUBSTRING_INDEX`（MySQL/Spark -> DuckDB/Postgres/SQLite/Snowflake/BigQuery）、`SPLIT_PART`（SQLite 缺失与负索引）；
+   - `STR-3`：`REGEXP_REPLACE` / `REGEXP_EXTRACT` / `INSTR` / `CHARINDEX` / `LOCATE`（occurrence / 负起止位）、`LEFT`/`RIGHT`/`LPAD`/`RPAD`（SQLite 缺失与负长度）。
+2. **`sqlglot/transforms.py` 原子性修复**：按 `57d1231f` 审计结果按严重度拆分 ≤6 文件小提交修复。
+3. **后续队列**：Teradata `StrToDate(format=None)`、`PAR-18`（Dremio 崩溃）、`OPT-QUAL-1`/`OPT-QUAL-2`、Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
 
 ### 5. 测试、门禁与基准命令（Windows PowerShell，根目录 `D:\oss-labs\sqlglot`）
 ```powershell
