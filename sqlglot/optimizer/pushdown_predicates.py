@@ -505,6 +505,8 @@ def nodes_for_predicate(
     sources: Sources,
     scope_ref_count: Mapping[int, int],
 ) -> dict[str, exp.Expr]:
+    if predicate.find(*exp.NONDETERMINISTIC_FUNCTIONS):
+        return {}
     nodes: dict[str, exp.Expr] = {}
     columns, has_subquery = _predicate_columns(predicate)
     tables = {c.table for c in columns if c.table}

@@ -970,6 +970,12 @@ class Simplifier:
             low = expression.args["low"]
             high = expression.args["high"]
 
+            if this.find(*self.NONDETERMINISTIC) or (
+                symmetric
+                and (low.find(*self.NONDETERMINISTIC) or high.find(*self.NONDETERMINISTIC))
+            ):
+                return expression
+
             expression = exp.and_(
                 exp.GTE(this=this.copy(), expression=low),
                 exp.LTE(this=this.copy(), expression=high),
@@ -1208,7 +1214,11 @@ class Simplifier:
         if isinstance(expression, self.AND_OR) and (root or not expression.same_parent):
             ops = set(expression.flatten())
             for op in ops:
-                if isinstance(op, exp.Not) and op.this in ops:
+                if (
+                    isinstance(op, exp.Not)
+                    and op.this in ops
+                    and not op.this.find(*self.NONDETERMINISTIC)
+                ):
                     if expression.meta_get("nonnull") is True:
                         return exp.false() if isinstance(expression, exp.And) else exp.true()
 
@@ -1227,27 +1237,39 @@ class Simplifier:
             if isinstance(expression, exp.Xor):
                 result_func = exp.xor
                 # Do not deduplicate XOR as A XOR A != A if A == True
-                deduped = None
+                deduped = False
                 arr = tuple((gen(e), e) for e in flattened)
             else:
                 result_func = exp.and_ if isinstance(expression, exp.And) else exp.or_
-                deduped = {gen(e): e for e in flattened}
-                arr = tuple(deduped.items())
+                deduped_entries: list[tuple[str, exp.Expr]] = []
+                seen: dict[str, int] = {}
+                for e in flattened:
+                    sql = gen(e)
+                    if e.find(*self.NONDETERMINISTIC):
+                        deduped_entries.append((sql, e))
+                    elif sql in seen:
+                        deduped_entries[seen[sql]] = (sql, e)
+                    else:
+                        seen[sql] = len(deduped_entries)
+                        deduped_entries.append((sql, e))
+                arr = tuple(deduped_entries)
+                deduped = len(arr) < len(flattened)
 
             # check if the operands are already sorted, if not sort them
             # A AND C AND B -> A AND B AND C
             for i, (sql, e) in enumerate(arr[1:]):
                 if sql < arr[i][0]:
-                    expression = result_func(*(e for _, e in sorted(arr)), copy=False)
+                    expression = result_func(
+                        *(e for _, e in sorted(arr, key=lambda pair: pair[0])), copy=False
+                    )
                     break
             else:
                 # we didn't have to sort but maybe we need to dedup
-                if deduped and len(deduped) < len(flattened):
-                    unique_operand = flattened[0]
-                    if len(deduped) == 1:
-                        expression = unique_operand.and_(exp.true(), copy=False)
+                if deduped:
+                    if len(arr) == 1:
+                        expression = flattened[0].and_(exp.true(), copy=False)
                     else:
-                        expression = result_func(*deduped.values(), copy=False)
+                        expression = result_func(*(e for _, e in arr), copy=False)
 
         return expression
 
@@ -1278,25 +1300,37 @@ class Simplifier:
 
             # Populate the lookup tables
             for op in ops:
-                op_set.add(op)
+                op_is_nondet = bool(op.find(*self.NONDETERMINISTIC))
+                if not op_is_nondet:
+                    op_set.add(op)
 
                 if not isinstance(op, kind):
                     # In cases like: A OR (A AND B)
                     # Subop will be: ^
-                    subops[op].append({op})
+                    if not op_is_nondet:
+                        subops[op].append({op})
                     continue
 
                 # In cases like: (A AND B) OR (A AND B AND C)
                 # Subops will be: ^     ^
                 subset = set(op.flatten())
-                for i in subset:
-                    subops[i].append(subset)
+                if not op_is_nondet:
+                    for i in subset:
+                        subops[i].append(subset)
 
                 a, b = op.unnest_operands()
 
-                if isinstance(a, exp.Not) and a.this.meta_get("nonnull") is True:
+                if (
+                    isinstance(a, exp.Not)
+                    and a.this.meta_get("nonnull") is True
+                    and not op_is_nondet
+                ):
                     pairs[frozenset((a.this, b))].append((op, b))
-                if isinstance(b, exp.Not) and b.this.meta_get("nonnull") is True:
+                if (
+                    isinstance(b, exp.Not)
+                    and b.this.meta_get("nonnull") is True
+                    and not op_is_nondet
+                ):
                     pairs[frozenset((a, b.this))].append((op, a))
 
             for op in ops:
@@ -1673,6 +1707,8 @@ class Simplifier:
         if isinstance(expression, exp.Case):
             ifs = expression.args["ifs"]
             if this := expression.this:
+                if this.find(*self.NONDETERMINISTIC):
+                    return expression
                 # Convert CASE x WHEN matching_value ... to CASE WHEN x = matching_value ...
                 this.pop()
                 for case in ifs:

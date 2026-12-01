@@ -181,12 +181,18 @@ def distributive_law(
         simplifier = simplifier or Simplifier(annotate_new_expressions=False)
 
         if isinstance(a, to_exp) and isinstance(b, to_exp):
+            if a.find(*exp.NONDETERMINISTIC_FUNCTIONS) or b.find(*exp.NONDETERMINISTIC_FUNCTIONS):
+                return expression
             if len(tuple(a.find_all(exp.Connector))) > len(tuple(b.find_all(exp.Connector))):
                 return _distribute(a, b, from_func, to_func, simplifier)
             return _distribute(b, a, from_func, to_func, simplifier)
         if isinstance(a, to_exp):
+            if b.find(*exp.NONDETERMINISTIC_FUNCTIONS):
+                return expression
             return _distribute(b, a, from_func, to_func, simplifier)
         if isinstance(b, to_exp):
+            if a.find(*exp.NONDETERMINISTIC_FUNCTIONS):
+                return expression
             return _distribute(a, b, from_func, to_func, simplifier)
 
     return expression

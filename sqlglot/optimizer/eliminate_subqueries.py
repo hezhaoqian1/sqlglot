@@ -102,7 +102,7 @@ def eliminate_subqueries(expression: E) -> E:
         recursive = with_.args.get("recursive")
         with_exprs: list[exp.CTE] = with_.expressions
         for cte in with_exprs:
-            if not cte.alias_column_names:
+            if not cte.alias_column_names and _is_deduplicable_cte(cte.this):
                 existing_ctes[cte.this] = cte.alias
     new_ctes: list[exp.Expr] = []
     unhoisted_ctes: dict[int, set[str]] = defaultdict(set)
@@ -484,6 +484,10 @@ def _eliminate_cte(
     return cte
 
 
+def _is_deduplicable_cte(cte_expr: exp.Expr) -> bool:
+    return not cte_expr.find(*exp.NONDETERMINISTIC_FUNCTIONS, exp.TableSample)
+
+
 def _new_cte(
     scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
 ) -> tuple[str, exp.Expr | None]:
@@ -498,7 +502,8 @@ def _new_cte(
     cte_expr = cte_node.this if cte_node else scope.expression
     cte_alias = cte_node.args.get("alias") if cte_node else None
     has_alias_columns = isinstance(cte_alias, exp.TableAlias) and bool(cte_alias.columns)
-    duplicate_cte_alias = None if has_alias_columns else existing_ctes.get(cte_expr)
+    deduplicable = not has_alias_columns and _is_deduplicable_cte(cte_expr)
+    duplicate_cte_alias = existing_ctes.get(cte_expr) if deduplicable else None
     name = parent.alias if parent else ""
 
     if not name:
@@ -512,7 +517,7 @@ def _new_cte(
     taken[name] = scope
 
     if not duplicate_cte_alias:
-        if not has_alias_columns:
+        if deduplicable:
             existing_ctes[cte_expr] = name
         if has_alias_columns and isinstance(cte_alias, exp.TableAlias):
             new_alias = cte_alias.copy()
