@@ -1543,3 +1543,54 @@ class PostgresGenerator(generator.Generator):
             replacement,
             modifiers,
         )
+
+    def fromtimezone_sql(self, expression: exp.FromTimeZone) -> str:
+        this = expression.this
+        zone = expression.args.get("zone")
+        if this is None or zone is None:
+            return super().fromtimezone_sql(expression)
+
+        inner = this.unnest() or this
+        if inner.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ) or isinstance(
+            inner, exp.CurrentTimestamp
+        ):
+            lhs: exp.Expr = exp.cast(this.copy(), exp.DType.TIMESTAMP)
+        else:
+            lhs = exp._wrap(this.copy(), exp.Binary)
+
+        zone_expr = exp._wrap(zone.copy(), exp.Binary)
+        return self.sql(
+            exp.AtTimeZone(
+                this=exp.AtTimeZone(this=lhs, zone=zone_expr),
+                zone=exp.Literal.string("UTC"),
+            )
+        )
+
+    def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
+        this = expression.this
+        zone = expression.args.get("zone")
+        if this is None or zone is None:
+            return super().attimezone_sql(expression)
+
+        inner = this.unnest() or this
+        if expression.args.get("session_zone") and inner.is_type(
+            exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME
+        ):
+            lhs = exp._wrap(this.copy(), exp.Binary)
+            zone_expr = exp._wrap(zone.copy(), exp.Binary)
+            return self.sql(
+                exp.AtTimeZone(
+                    this=exp.AtTimeZone(this=lhs, zone=exp.Literal.string("UTC")),
+                    zone=zone_expr,
+                )
+            )
+
+        if isinstance(this, exp.Binary) or isinstance(zone, exp.Binary):
+            return self.sql(
+                exp.AtTimeZone(
+                    this=exp._wrap(this.copy(), exp.Binary),
+                    zone=exp._wrap(zone.copy(), exp.Binary),
+                )
+            )
+
+        return super().attimezone_sql(expression)

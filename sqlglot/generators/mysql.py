@@ -867,8 +867,18 @@ class MySQLGenerator(generator.Generator):
         from_tz = expression.args.get("source_tz")
         to_tz = expression.args.get("target_tz")
         dt = expression.args.get("timestamp")
+        if from_tz is None and dt is not None and to_tz is not None:
+            from_tz = exp.var("@@session.time_zone")
 
         return self.func("CONVERT_TZ", dt, from_tz, to_tz)
+
+    def fromtimezone_sql(self, expression: exp.FromTimeZone) -> str:
+        return self.func(
+            "CONVERT_TZ",
+            expression.this,
+            expression.args.get("zone"),
+            exp.Literal.string("UTC"),
+        )
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         self.unsupported("AT TIME ZONE is not supported by MySQL")

@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import (
+    DialectType,
     binary_from_function,
     build_formatted_time,
     pivot_column_names,
@@ -22,6 +23,29 @@ def _build_ts_or_ds_to_date(klass: type[exp.Expr], **kwargs: t.Any) -> t.Callabl
     def _builder(args: list) -> exp.Expr:
         arg = seq_get(args, 0)
         return klass(this=exp.TsOrDsToDate(this=arg) if arg else None, **kwargs)
+
+    return _builder
+
+
+def _build_utc_timestamp(
+    klass: type[exp.AtTimeZone | exp.FromTimeZone],
+    name: str,
+    session_zone: bool = False,
+) -> t.Callable[[list, DialectType], exp.Expr]:
+    def _builder(args: list, dialect: DialectType) -> exp.Expr:
+        if len(args) > 2:
+            return exp.Anonymous(this=name, expressions=args)
+        expr = klass(
+            this=exp.cast(
+                seq_get(args, 0) or exp.Var(this=""),
+                exp.DType.TIMESTAMP,
+                dialect=dialect,
+            ),
+            zone=seq_get(args, 1),
+        )
+        if session_zone:
+            expr.set("session_zone", True)
+        return expr
 
     return _builder
 
@@ -74,13 +98,8 @@ class Spark2Parser(HiveParser):
         ),
         "FLOAT": build_as_cast("float"),
         "FORMAT_STRING": exp.Format.from_arg_list,
-        "FROM_UTC_TIMESTAMP": lambda args, dialect: exp.AtTimeZone(
-            this=exp.cast(
-                seq_get(args, 0) or exp.Var(this=""),
-                exp.DType.TIMESTAMP,
-                dialect=dialect,
-            ),
-            zone=seq_get(args, 1),
+        "FROM_UTC_TIMESTAMP": _build_utc_timestamp(
+            exp.AtTimeZone, "FROM_UTC_TIMESTAMP", session_zone=True
         ),
         "LEFT": lambda args: exp.Left(
             this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=True
@@ -109,14 +128,7 @@ class Spark2Parser(HiveParser):
             else build_formatted_time(exp.StrToTime)(args, dialect)
         ),
         "TO_UNIX_TIMESTAMP": exp.StrToUnix.from_arg_list,
-        "TO_UTC_TIMESTAMP": lambda args, dialect: exp.FromTimeZone(
-            this=exp.cast(
-                seq_get(args, 0) or exp.Var(this=""),
-                exp.DType.TIMESTAMP,
-                dialect=dialect,
-            ),
-            zone=seq_get(args, 1),
-        ),
+        "TO_UTC_TIMESTAMP": _build_utc_timestamp(exp.FromTimeZone, "TO_UTC_TIMESTAMP"),
         "TRUNC": lambda args: exp.DateTrunc(unit=seq_get(args, 1), this=seq_get(args, 0)),
         "WEEKDAY": _build_ts_or_ds_to_date(exp.DayOfWeekIso, zero_based=True),
         "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),
