@@ -353,6 +353,12 @@ class Generator:
     # Whether limit and fetch are supported (possible values: "ALL", "LIMIT", "FETCH")
     LIMIT_FETCH = "ALL"
 
+    # Whether LIMIT / FETCH support PERCENT and WITH TIES options when converting between them
+    LIMIT_SUPPORTS_PERCENT = False
+    LIMIT_SUPPORTS_WITH_TIES = False
+    FETCH_SUPPORTS_PERCENT = True
+    FETCH_SUPPORTS_WITH_TIES = True
+
     # Whether limit and fetch allows expressions or just limits
     LIMIT_ONLY_LITERALS = False
 
@@ -3657,6 +3663,35 @@ class Generator:
         alias = f" {alias}" if alias else ""
         return f"{self.seg('MATCH_RECOGNIZE')} {self.wrap(body)}{alias}"
 
+    def _convert_limit_options(
+        self, options: exp.LimitOptions | None, *, to_fetch: bool
+    ) -> exp.LimitOptions | None:
+        if not options:
+            return None
+
+        percent = bool(options.args.get("percent"))
+        with_ties = bool(options.args.get("with_ties"))
+        supports_percent = self.FETCH_SUPPORTS_PERCENT if to_fetch else self.LIMIT_SUPPORTS_PERCENT
+        supports_with_ties = (
+            self.FETCH_SUPPORTS_WITH_TIES if to_fetch else self.LIMIT_SUPPORTS_WITH_TIES
+        )
+        clause = "FETCH" if to_fetch else "LIMIT"
+        if percent and not supports_percent:
+            self.unsupported(f"{clause} PERCENT is not supported")
+        if with_ties and not supports_with_ties:
+            self.unsupported(f"{clause} WITH TIES is not supported")
+
+        kept_percent = percent and supports_percent
+        kept_with_ties = with_ties and supports_with_ties
+        if not (kept_percent or kept_with_ties):
+            return None
+
+        return exp.LimitOptions(
+            percent=kept_percent or None,
+            rows=True if to_fetch else None,
+            with_ties=kept_with_ties or None,
+        )
+
     def query_modifiers(self, expression: exp.Expr, *sqls: str) -> str:
         limit = expression.args.get("limit")
 
@@ -3665,12 +3700,21 @@ class Generator:
             # "FETCH FIRST ROWS ONLY" without a count means one row per the SQL
             # standard; emitting a bare "LIMIT" here would produce invalid SQL.
             limit = exp.Limit(
-                expression=exp.maybe_copy(count) if count is not None else exp.Literal.number(1)
+                expression=exp.maybe_copy(count) if count is not None else exp.Literal.number(1),
+                limit_options=self._convert_limit_options(
+                    limit.args.get("limit_options"), to_fetch=False
+                ),
             )
         elif (
             self.LIMIT_FETCH == "FETCH" and isinstance(limit, exp.Limit) and not limit.is_limit_all
         ):
-            limit = exp.Fetch(direction="FIRST", count=exp.maybe_copy(limit.expression))
+            limit = exp.Fetch(
+                direction="FIRST",
+                count=exp.maybe_copy(limit.expression),
+                limit_options=self._convert_limit_options(
+                    limit.args.get("limit_options"), to_fetch=True
+                ),
+            )
 
         prewhere = expression.args.get("prewhere")
         where = expression.args.get("where")
@@ -5421,7 +5465,14 @@ class Generator:
 
     def when_sql(self, expression: exp.When) -> str:
         matched = "MATCHED" if expression.args["matched"] else "NOT MATCHED"
-        source = " BY SOURCE" if self.MATCHED_BY_SOURCE and expression.args.get("source") else ""
+        if expression.args.get("source"):
+            if self.MATCHED_BY_SOURCE:
+                source = " BY SOURCE"
+            else:
+                self.unsupported("WHEN NOT MATCHED BY SOURCE is not supported")
+                source = ""
+        else:
+            source = ""
         condition = self.sql(expression, "condition")
         condition = f" AND {condition}" if condition else ""
 

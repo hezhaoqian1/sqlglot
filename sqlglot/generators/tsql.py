@@ -161,6 +161,10 @@ class TSQLGenerator(generator.Generator):
     ALTER_TABLE_INCLUDE_COLUMN_KEYWORD = False
     ALTER_TABLE_ADD_COLUMNS_WRAPPED = False
     LIMIT_FETCH = "FETCH"
+    LIMIT_SUPPORTS_PERCENT = True
+    LIMIT_SUPPORTS_WITH_TIES = True
+    FETCH_SUPPORTS_PERCENT = False
+    FETCH_SUPPORTS_WITH_TIES = False
     COMPUTED_COLUMN_WITH_TYPE = False
     CTE_RECURSIVE_KEYWORD_REQUIRED = False
     ENSURE_BOOLS = True
@@ -383,11 +387,17 @@ class TSQLGenerator(generator.Generator):
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
 
-        if isinstance(limit, exp.Fetch) and not offset:
-            # Dialects like Oracle can FETCH directly from a row set but
-            # T-SQL requires an ORDER BY + OFFSET clause in order to FETCH
-            offset = exp.Offset(expression=exp.Literal.number(0))
-            expression.set("offset", offset)
+        if isinstance(limit, exp.Fetch):
+            converted_opts = self._convert_limit_options(
+                limit.args.get("limit_options"), to_fetch=True
+            )
+            if limit.args.get("limit_options") and converted_opts is None:
+                limit.set("limit_options", None)
+            if not offset:
+                # Dialects like Oracle can FETCH directly from a row set but
+                # T-SQL requires an ORDER BY + OFFSET clause in order to FETCH
+                offset = exp.Offset(expression=exp.Literal.number(0))
+                expression.set("offset", offset)
 
         if offset:
             if not expression.args.get("order"):
@@ -399,7 +409,15 @@ class TSQLGenerator(generator.Generator):
             if isinstance(limit, exp.Limit) and not limit.is_limit_all:
                 # TOP and OFFSET can't be combined, we need use FETCH instead of TOP
                 # we replace here because otherwise TOP would be generated in select_sql
-                limit.replace(exp.Fetch(direction="FIRST", count=limit.expression))
+                limit.replace(
+                    exp.Fetch(
+                        direction="FIRST",
+                        count=limit.expression,
+                        limit_options=self._convert_limit_options(
+                            limit.args.get("limit_options"), to_fetch=True
+                        ),
+                    )
+                )
 
     def convert_sql(self, expression: exp.Convert) -> str:
         name = "TRY_CONVERT" if expression.args.get("safe") else "CONVERT"

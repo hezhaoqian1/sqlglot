@@ -141,6 +141,113 @@ def unnest_generate_series(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def _expand_select_aliases(expr: exp.Expr, select: exp.Select) -> exp.Expr:
+    expression_by_alias: dict[str, exp.Expr] = {
+        s.alias: s.this for s in select.selects if isinstance(s, exp.Alias)
+    }
+    if not expression_by_alias:
+        return expr
+    for col in list(expr.find_all(exp.Column)):
+        if not col.table and (aliased := expression_by_alias.get(col.name)):
+            replacement: exp.Expr = aliased.copy()
+            if isinstance(replacement, exp.Binary) and isinstance(
+                col.parent, (exp.Binary, exp.Unary)
+            ):
+                replacement = exp.paren(replacement, copy=False)
+            if col is expr:
+                return replacement
+            col.replace(replacement)
+    return expr
+
+
+def _retarget_outer_order(
+    order: exp.Order,
+    inner: exp.Select,
+    taken_names: set[str],
+    allow_inner_project: bool = True,
+) -> exp.Order:
+    projected_names = set(inner.named_selects)
+    projected_by_expr: dict[exp.Expr, tuple[str, bool | None]] = {}
+    unqualified_col_selects: set[str] = set()
+    ambiguous_exprs: set[exp.Expr] = set()
+    for select in inner.selects:
+        name = select.alias_or_name
+        if not name:
+            continue
+        unaliased = select.unalias()
+        ident = select.args.get("alias") or select.this
+        quoted = ident.args.get("quoted") if isinstance(ident, exp.Identifier) else None
+        if isinstance(unaliased, exp.Column) and not unaliased.table and unaliased.name == name:
+            unqualified_col_selects.add(name)
+        if unaliased in projected_by_expr:
+            ambiguous_exprs.add(unaliased)
+        else:
+            projected_by_expr[unaliased] = (name, quoted)
+    for dup in ambiguous_exprs:
+        projected_by_expr.pop(dup, None)
+
+    has_joins = bool(inner.args.get("joins"))
+
+    for ordered in order.expressions:
+        if not isinstance(ordered, exp.Ordered):
+            continue
+        expr = ordered.this
+        if expr is None or expr.is_int:
+            continue
+
+        matched = projected_by_expr.get(expr)
+        if matched is not None:
+            alias_name, quoted = matched
+            ordered.set("this", exp.column(alias_name, quoted=quoted))
+            continue
+
+        if isinstance(expr, exp.Column):
+            quoted = expr.this.args.get("quoted") if isinstance(expr.this, exp.Identifier) else None
+            if not expr.table and expr.name in projected_names:
+                continue
+            if expr.table and not has_joins and expr.name in unqualified_col_selects:
+                ordered.set("this", exp.column(expr.name, quoted=quoted))
+                continue
+            if inner.is_star:
+                if not expr.table:
+                    continue
+                if not has_joins:
+                    ordered.set("this", exp.column(expr.name, quoted=quoted))
+                    continue
+                if allow_inner_project:
+                    alias = find_new_name(taken_names, "_o")
+                    taken_names.add(alias)
+                    inner.select(exp.alias_(expr.copy(), alias), copy=False)
+                    ordered.set("this", exp.column(alias))
+                continue
+            if allow_inner_project:
+                if expr.name not in taken_names:
+                    inner.select(expr.copy(), copy=False)
+                    taken_names.add(expr.name)
+                    projected_names.add(expr.name)
+                    if expr.table:
+                        ordered.set("this", exp.column(expr.name, quoted=quoted))
+                else:
+                    alias = find_new_name(taken_names, "_o")
+                    taken_names.add(alias)
+                    inner.select(exp.alias_(expr.copy(), alias), copy=False)
+                    ordered.set("this", exp.column(alias))
+            continue
+
+        if not expr.find(exp.Window, exp.AggFunc, exp.Query) and all(
+            not c.table and c.name in projected_names for c in expr.find_all(exp.Column)
+        ):
+            continue
+
+        if allow_inner_project:
+            alias = find_new_name(taken_names, "_o")
+            taken_names.add(alias)
+            inner.select(exp.alias_(_expand_select_aliases(expr.copy(), inner), alias), copy=False)
+            ordered.set("this", exp.column(alias))
+
+    return order
+
+
 def eliminate_distinct_on(expression: exp.Expr) -> exp.Expr:
     """
     Convert SELECT DISTINCT ON statements to a subquery with a window function.
@@ -164,10 +271,14 @@ def eliminate_distinct_on(expression: exp.Expr) -> exp.Expr:
         window = exp.Window(this=exp.RowNumber(), partition_by=distinct_cols)
 
         order: exp.Order | None = expression.args.get("order")
+        outer_order: exp.Order | None = order.copy() if order else None
         if order:
-            window.set("order", order.pop())
+            window.set("order", _expand_select_aliases(order.pop(), expression))
         else:
             window.set("order", exp.Order(expressions=[c.copy() for c in distinct_cols]))
+
+        limit = expression.args.get("limit")
+        offset = expression.args.get("offset")
 
         expression.select(exp.alias_(window, row_number_window_alias), copy=False)
 
@@ -189,11 +300,19 @@ def eliminate_distinct_on(expression: exp.Expr) -> exp.Expr:
             taken_names.add(select.output_name)
             new_selects.append(select.args["alias"])
 
-        return (
+        outer = (
             exp.select(*new_selects, copy=False)
             .from_(expression.subquery("_t", copy=False), copy=False)
             .where(exp.column(row_number_window_alias).eq(1), copy=False)
         )
+        if limit or offset:
+            if outer_order:
+                outer.set("order", _retarget_outer_order(outer_order, expression, taken_names))
+            if limit:
+                outer.set("limit", limit.pop())
+            if offset:
+                outer.set("offset", offset.pop())
+        return outer
 
     return expression
 
@@ -219,6 +338,11 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
             raise UnsupportedError(
                 "QUALIFY is not supported in a FROM-first multi-table INSERT branch"
             )
+
+        distinct = expression.args.get("distinct")
+        order = expression.args.get("order")
+        limit = expression.args.get("limit")
+        offset = expression.args.get("offset")
 
         taken = set(expression.named_selects)
         for select in expression.selects:
@@ -253,6 +377,7 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
 
                 alias = find_new_name(expression.named_selects, "_w")
                 expression.select(exp.alias_(select_candidate, alias), copy=False)
+                taken.add(alias)
                 column = exp.column(alias)
 
                 if isinstance(select_candidate.parent, exp.Qualify):
@@ -266,6 +391,21 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
                 # itself, so projecting it in the subquery is redundant and can even produce
                 # invalid SQL, e.g. when the query is grouped
                 expression.select(select_candidate.copy(), copy=False)
+                taken.add(select_candidate.name)
+
+        if distinct:
+            outer_selects.set("distinct", distinct.pop())
+        if order:
+            outer_selects.set(
+                "order",
+                _retarget_outer_order(
+                    order.pop(), expression, taken, allow_inner_project=not bool(distinct)
+                ),
+            )
+        if limit:
+            outer_selects.set("limit", limit.pop())
+        if offset:
+            outer_selects.set("offset", offset.pop())
 
         return outer_selects.from_(expression.subquery(alias="_t", copy=False), copy=False).where(
             qualify_filters, copy=False

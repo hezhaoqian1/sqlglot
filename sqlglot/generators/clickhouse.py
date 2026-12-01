@@ -212,6 +212,7 @@ class ClickHouseGenerator(generator.Generator):
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True
+    LIMIT_SUPPORTS_WITH_TIES = True
 
     STRING_TYPE_MAPPING: t.ClassVar = {
         exp.DType.BLOB: "String",

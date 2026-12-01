@@ -1670,6 +1670,7 @@ class DuckDBGenerator(generator.Generator):
     TABLE_HINTS = False
     QUERY_HINTS = False
     LIMIT_FETCH = "LIMIT"
+    LIMIT_SUPPORTS_PERCENT = True
     SUPPORTS_NEAREST_JOIN = True
     MATCH_CONDITION_IN_ON = True
     STRUCT_DELIMITER = ("(", ")")
