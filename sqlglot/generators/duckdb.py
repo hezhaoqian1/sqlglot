@@ -2931,10 +2931,33 @@ class DuckDBGenerator(generator.Generator):
             start = expression.args.get("start")
             length = expression.args.get("length")
 
-            if start := expression.args.get("start"):
-                start = exp.If(this=start.eq(0), true=exp.Literal.number(1), false=start)
-            if length := expression.args.get("length"):
-                length = exp.If(this=length < 0, true=exp.Literal.number(0), false=length)
+            if start is not None:
+                unwrapped_start = start
+                while isinstance(unwrapped_start, exp.Paren):
+                    unwrapped_start = unwrapped_start.this
+                if unwrapped_start.is_int:
+                    if unwrapped_start.to_py() == 0:
+                        start = exp.Literal.number(1)
+                else:
+                    start = exp.If(
+                        this=start.copy().eq(0),
+                        true=exp.Literal.number(1),
+                        false=start.copy(),
+                    )
+
+            if length is not None:
+                unwrapped_length = length
+                while isinstance(unwrapped_length, exp.Paren):
+                    unwrapped_length = unwrapped_length.this
+                if unwrapped_length.is_int:
+                    if unwrapped_length.to_py() < 0:
+                        length = exp.Literal.number(0)
+                else:
+                    length = exp.If(
+                        this=length.copy() < 0,
+                        true=exp.Literal.number(0),
+                        false=length.copy(),
+                    )
 
             return self.func("SUBSTRING", expression.this, start, length)
 

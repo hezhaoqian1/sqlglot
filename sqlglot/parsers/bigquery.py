@@ -160,6 +160,12 @@ def _build_regexp_extract(expr_type: type[E], default_group: exp.Expr | None = N
     return _builder
 
 
+def _build_substring(args: list) -> exp.Substring:
+    expr = exp.Substring.from_arg_list(args)
+    expr.set("zero_start", True)
+    return expr
+
+
 def _build_time(args: list) -> exp.Func:
     if len(args) == 1:
         return exp.TsOrDsToTime(this=args[0])
@@ -312,6 +318,7 @@ class BigQueryParser(parser.Parser):
         "REGEXP_EXTRACT_ALL": _build_regexp_extract(
             exp.RegexpExtractAll, default_group=exp.Literal.number(0)
         ),
+        "SUBSTR": _build_substring,
         "SHA256": lambda args: exp.SHA2Digest(
             this=seq_get(args, 0), length=exp.Literal.number(256)
         ),
@@ -456,6 +463,11 @@ class BigQueryParser(parser.Parser):
             self._retreat(index)
             return self._parse_as_command(self._prev)
         return self.expression(exp.ForIn(this=this, expression=self._parse_statement()))
+
+    def _parse_substring(self) -> exp.Substring:
+        result = super()._parse_substring()
+        result.set("zero_start", True)
+        return result
 
     def _parse_table_part(self, schema: bool = False) -> exp.Expr | None:
         this = super()._parse_table_part(schema=schema) or self._parse_number()

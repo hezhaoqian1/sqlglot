@@ -138,6 +138,7 @@ class OracleParser(parser.Parser):
         "JSON_EXISTS": lambda self: self._parse_json_exists(),
         "JSON_VALUE": lambda self: self._parse_json_value(),
         "LISTAGG": lambda self: self._parse_string_agg(),
+        "SUBSTR": lambda self: self._parse_substring(),
         "TO_NUMBER": lambda self: self._parse_to_number(),
     }
 
@@ -214,6 +215,11 @@ class OracleParser(parser.Parser):
         if value is None:
             self.raise_error(f"Expected value for {name}")
         return self.expression(exp.PhysicalProperty(this=name, value=value))
+
+    def _parse_substring(self) -> exp.Substring:
+        result = super()._parse_substring()
+        result.set("zero_start", True)
+        return result
 
     def _parse_storage(self) -> exp.StorageProperty:
         def parse_options() -> list[exp.Expr]:

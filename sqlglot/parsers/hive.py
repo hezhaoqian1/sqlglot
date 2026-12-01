@@ -75,6 +75,7 @@ class HiveParser(parser.Parser):
         **parser.Parser.FUNCTION_PARSERS,
         "PERCENTILE": lambda self: self._parse_distinct_arg_function(exp.Quantile),
         "PERCENTILE_APPROX": lambda self: self._parse_distinct_arg_function(exp.ApproxQuantile),
+        "SUBSTR": lambda self: self._parse_substring(),
     }
 
     FUNCTIONS = {
@@ -306,6 +307,11 @@ class HiveParser(parser.Parser):
             return exp.UsingProperty(this=self._parse_string(), kind=kind)
 
         return self._parse_property_assignment(exp.FileFormatProperty)
+
+    def _parse_substring(self) -> exp.Substring:
+        result = super()._parse_substring()
+        result.set("zero_start", True)
+        return result
 
     def _parse_partition_and_order(
         self,
