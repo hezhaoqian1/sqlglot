@@ -69,12 +69,17 @@ class DuckDB(Dialect):
     DATE_PART_MAPPING = {
         **Dialect.DATE_PART_MAPPING,
         "DAYOFWEEKISO": "ISODOW",
+        "DOW_ISO": "ISODOW",
     }
 
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
 
     DATE_PART_MAPPING.pop("WEEKDAY")
-    EXTRACT_DATE_PART_MAPPING = {"ISOWEEK": "WEEK"}
+    EXTRACT_DATE_PART_MAPPING = {
+        "ISOWEEK": "WEEK",
+        "DAYOFWEEKISO": "ISODOW",
+        "DOW_ISO": "ISODOW",
+    }
 
     INVERSE_TIME_MAPPING = {
         "%e": "%-d",  # BigQuery's space-padded day (%e) -> DuckDB's no-padding day (%-d)

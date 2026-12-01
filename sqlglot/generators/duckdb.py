@@ -1678,6 +1678,7 @@ def _unqualify_pivot_columns(expression: exp.Expr) -> exp.Expr:
 class DuckDBGenerator(generator.Generator):
     DAYOFWEEK_NAME = "DAYOFWEEK"
     DAYOFWEEK_ZERO_BASED = True
+    DAYOFWEEK_ISO_NAME = "ISODOW"
     PARAMETER_TOKEN = "$"
     NAMED_PLACEHOLDER_TOKEN = "$"
     JOIN_HINTS = False
@@ -3237,7 +3238,7 @@ class DuckDBGenerator(generator.Generator):
     def dayofmonth_sql(self, expression: exp.DayOfMonth) -> str:
         return self.func("DAYOFMONTH", _implicit_datetime_cast(expression.this))
 
-    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+    def _native_dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
         return self.func("ISODOW", _implicit_datetime_cast(expression.this))
 
     def dayofyear_sql(self, expression: exp.DayOfYear) -> str:

@@ -120,6 +120,16 @@ _parse_regexp_like = binary_range_parser(exp.RegexpLike)
 _parse_regexp_full_match = binary_range_parser(exp.RegexpFullMatch)
 
 
+def _build_date_part(args: list[exp.Expr]) -> exp.Expr:
+    if len(args) == 2 and (part := args[0]) and part.is_string:
+        part_upper = part.name.upper()
+        if part_upper in ("DOW", "DAYOFWEEK", "WEEKDAY"):
+            return build_dayofweek_zero_based([args[1]])
+        if part_upper in ("ISODOW", "DAYOFWEEKISO", "DOW_ISO"):
+            return exp.DayOfWeekIso(this=args[1])
+    return exp.Anonymous(this="DATE_PART", expressions=args)
+
+
 class DuckDBParser(parser.Parser):
     EXTRACT_FUNCTIONS = dict.fromkeys(("DAYOFWEEK", "DOW", "WEEKDAY"), build_dayofweek_zero_based)
 
@@ -202,6 +212,8 @@ class DuckDBParser(parser.Parser):
         "CURRENT_LOCALTIMESTAMP": exp.Localtimestamp.from_arg_list,
         "DATEDIFF": _build_date_diff,
         "DATE_DIFF": _build_date_diff,
+        "DATE_PART": _build_date_part,
+        "DATEPART": _build_date_part,
         "DATE_TRUNC": _build_date_trunc,
         "DATETRUNC": _build_date_trunc,
         **dict.fromkeys(("DAYOFWEEK", "WEEKDAY"), build_dayofweek_zero_based),

@@ -122,6 +122,55 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
             "SELECT EXTRACT(DOW_ISO FROM d)",
         )
 
+    def test_b4_duckdb_date_part_and_isodow_live(self) -> None:
+        import duckdb
+
+        # DATE_PART('dow'/'weekday'/'isodow') & zero_based DayOfWeekIso in DuckDB
+        self.assertEqual(
+            sqlglot.transpile("SELECT DATE_PART('dow', d)", read="duckdb", write="mysql")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT DATE_PART('isodow', d)", read="duckdb", write="mysql")[0],
+            "SELECT (WEEKDAY(d) + 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT WEEKDAY(d)", read="mysql", write="duckdb")[0],
+            "SELECT (ISODOW(CAST(d AS DATE)) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW_ISO FROM d)", read="spark", write="duckdb")[0],
+            "SELECT EXTRACT(ISODOW FROM d)",
+        )
+        # Array DATE_PART remains untouched
+        self.assertEqual(
+            sqlglot.transpile(
+                "SELECT MAKE_DATE(DATE_PART(['year', 'month', 'day'], CURRENT_DATE))",
+                read="duckdb",
+                write="duckdb",
+            )[0],
+            "SELECT MAKE_DATE(DATE_PART(['year', 'month', 'day'], CURRENT_DATE))",
+        )
+        # Live 7-day DuckDB verification for MySQL/Spark WEEKDAY -> DuckDB (Mon=0..Sun=6)
+        con = duckdb.connect()
+        try:
+            for idx, day in enumerate(
+                (
+                    "2024-01-01",
+                    "2024-01-02",
+                    "2024-01-03",
+                    "2024-01-04",
+                    "2024-01-05",
+                    "2024-01-06",
+                    "2024-01-07",
+                )
+            ):
+                for src in ("mysql", "spark"):
+                    q = sqlglot.transpile(f"SELECT WEEKDAY('{day}')", read=src, write="duckdb")[0]
+                    self.assertEqual(con.execute(q).fetchone()[0], idx, q)
+        finally:
+            con.close()
+
 
 if __name__ == "__main__":
     unittest.main()
