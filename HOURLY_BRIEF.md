@@ -1,6 +1,6 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-12-01 19:08 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `028c919` — **161 local commits**, full `unittest` **`2,322/2,322` OK**)
+**Updated**: 2026-12-01 21:58 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `5f9486a` — **166 local commits**, full `unittest` **`2,339/2,339` OK**)
 
 ---
 
@@ -34,13 +34,18 @@
 
 ---
 
-## 0b. Commits #105–#161 阶段增量摘要（均经只读审查 `APPROVE` + 全量 `unittest` 通过）
+## 0b. Commits #105–#166 阶段增量摘要（均经只读审查 `APPROVE` + 全量 `unittest` 通过）
 
 - **优化器语义修复（#105–#111）**：`31f6c82`（`eliminate_joins` 要求单射等值且无 `COLLATE` 覆盖）、`8d76d66` / `c5437fb` / `4df28d7`（`ORDER BY`/`GROUP BY`/`DISTINCT ON` 常量位置序号防折叠/防内联/保留包裹）、`cb6a79c`（未知连接键类型安全回退与 `PIVOT` 别名类型传播）。
 - **数组与 JSON 跨方言语义修复（#115–#130）**：`4d9aeb9`（BigQuery 动态 `OFFSET`/负 `SAFE_OFFSET`/链式下标）、`26977d1`（`ARRAY_SLICE` 边界对齐）、`419ee7f`（0 基 `ARRAY_POSITION`/`ARRAYS_OVERLAP`）、`409104f`（`LEFT JOIN UNNEST` 与 0 基 `WITH OFFSET`）、`3ad9b83` / `603824f` / `2e2d35f` / `6bd6c97` / `75cdac1` / `76367ef` / `0fdd37e`（BigQuery/Snowflake/SQLite/DuckDB/Postgres JSON 类型提取、`TRY_PARSE_JSON`、`OBJECT_AGG` + `FILTER`、非数组 `ARRAY_SIZE -> NULL`、SQLite `TO_JSON` SQL `NULL` 保留）、`9a536ec`（`GenerateSeries` 负/动态步长边界）、`01af330`（`TYPE_LITERAL_PARSERS` 优先级与 JSON 链式类型）、`653f1bd`（`annotate_types` 保留 1 基下标偏移）、`943081b`（`unnest_to_explode` 两阶段原子化）、`3fd4661`（消除 DuckDB `copy=False` AST 篡改与全局 `MAX_BIT_POSITION` 污染）。
 - **四类深水区审计修复（#144–#148）**：`cd09b79`（优化器非确定性函数与 `TABLESAMPLE` 语义保护）、`19de988`（非 ClickHouse 方言 `PREWHERE` 并入 `WHERE`，含单处实测确错断言修正 `test_clickhouse.py:495`）、`cfa2f71`（`QUALIFY`/`DISTINCT ON` 子句保留 + `FETCH`/`LIMIT` 选项与 `MERGE BY SOURCE` 告警）、`ee36819`（分词器 ClickHouse `$` heredoc、`EXPLAIN` 注释、`$param` 关键字粘连、T-SQL `!<`/`!>`、`\r` 快路径）、`895a8dd`（`MappingSchema` 缓存隔离、`exp.DataType` 深拷贝、`no_identify` `try...finally`、`TypeAnnotator` 临时字典清理）。
 - **跨方言日期/时间主线（#109, #112–#114, #131–#139, #141–#143, #149–#161）**：全部 28 个独立小提交收官，见上方 §0 汇总表。
-- **下一主攻专题（用户最常抱怨的跨方言转写问题 — 字符串与正则 `STR-*` 专题，5–6 文件/批）**：重点攻克 `Postgres SUBSTRING(s FROM pattern)` 转 DuckDB 崩溃、`SUBSTR`/`SUBSTRING` 0 索引与负索引（BigQuery/Oracle/Snowflake/Spark vs DuckDB/SQLite/Postgres/T-SQL）、`Oracle` `CONCAT`/`||` NULL 语义、MySQL `SUBSTRING_INDEX` 跨方言转写、`SPLIT_PART` / `REGEXP_REPLACE` / `REGEXP_EXTRACT` / `INSTR` / `LEFT` / `RIGHT` / `LPAD` / `RPAD` 实库对齐，并结合 `sqlglot/transforms.py` 原子性审计结果择优落盘。
+- **跨方言字符串/正则 & `transforms.py` 语义加固（#163–#166，全部经 `766f0a09` 评审 `APPROVE` + 全量 `unittest` 通过）**：
+  - `9a3dcf7` *(STR-1a, 5 文件, 2,326/2,326 OK)*：解析 Postgres POSIX 正则 `SUBSTRING(str FROM pattern)` / `E'...'` / `REGEXP_SUBSTR` 与 SQL:2003 `SIMILAR ... ESCAPE`；隔离 Redshift `SUBSTRING`；实现 `PostgresGenerator.regexpextract_sql`（等价转 `SUBSTRING(... FROM ...)`，其余用 PG 15+ `REGEXP_SUBSTR` 并修正 Redshift `'e'` 标志捕获组）。
+  - `206a2a1` *(TR-1, 5 文件, 2,331/2,331 OK)*：修复 `epoch_cast_to_ts` 误毁同名列 `epoch`、`any_to_exists` lambda `x -> x = x` 变量捕获与 `ANY(VALUES ...)` / 空 `Any`、`PERCENTILE_*` `WITHIN GROUP` `copy=False` 删列与空 `Order` 崩溃、`unqualify_unnest` 作用域越界、`add_recursive_cte_column_names` `r("*")` 与 `_c_0` 冲突、`ctas_with_tmp_tables_to_create_tmp_view` 丢 `OR REPLACE`/`IF NOT EXISTS`、`preprocess` 单个 `UnsupportedError` 截断后续转换、`Oracle.CONCAT_COALESCE = True`（DuckDB/SQLite 实跑返回 `'a'`）、`Generator`/`DuckDBGenerator.concatws_sql` `copy=False` 篡改与空参崩溃。
+  - `485d028` *(TR-2, 3 文件, 2,336/2,336 OK)*：全面加固 `eliminate_qualify`、`eliminate_distinct_on`、`_expand_select_aliases` 与 `_retarget_outer_order`——修复字符串字面量 `'1 + 2'` 被重解析为 `3` / `'a, b'` 崩溃、`t.* AS _c` 语法错、子查询列误投影（修正真实库崩 `BinderException` 的 `tests/test_transforms.py:112`）、`QUALIFY` 中聚合函数与表限定列、全 16 方言 `QUALIFY` 优先于 `DISTINCT ON`（修复静默返回 `[]`）、`DISTINCT ON (1)` / `ORDER BY 1, 2 DESC` 位置序号展开、互换别名排序翻转、重复外层别名 `_t.<col>` 限定、合成别名 `_c`/`_col`/`_w`/`_o`/`_row_number` 预留、`WITH` CTE 提升与 `copy=False` 非破坏。
+  - `5f9486a` *(TR-3, 3 文件, 2,339/2,339 OK)*：加固 `eliminate_semi_and_anti_joins`（`RIGHT SEMI/ANTI JOIN`、后接 `RIGHT/FULL` 外连接防丢行、`USING (...)`、`copy=False`）、`eliminate_full_outer_join`（`NATURAL FULL OUTER JOIN` 防崩、前置 `JOIN` 链并入反连接、`DISTINCT` 用 `UNION`、聚合/`GROUP BY`/`HAVING`/窗口/`QUALIFY`/`ORDER BY` 包裹派生表含 `AggFunc` 别名防撞与关联子查询改写、`FULL + RIGHT` 告警）与 `eliminate_join_marks`（原子化预校验与 3 表环状 `(+)` 拒检、自底向上遍历派生表、修别名 `FROM` 重复 `CROSS JOIN`、`side="LEFT"`、大小写不敏感查找与拓扑排序，修正真实库报错的 `tests/test_transforms.py:273`）。
+- **下一队列（按“真实库算错 > 崩溃 > 美观”，严格 ≤6 文件/批）**：`TR-4`（`unnest_generate_date_array_using_recursive_cte` / `unnest_with_offset` / `unnest_to_explode` / `explode_projection_to_unnest`）→ `TR-5`（`move_schema_columns_to_partitioned_by` / `move_ctes_to_top_level` / `ensure_bools`）→ `STR-1b`（Oracle/MySQL `REGEXP_SUBSTR`）→ `STR-2`（`SUBSTR` 0/负索引）→ `STR-3`（`SUBSTRING_INDEX` & SQLite 字符串函数）。
 
 ---
 
