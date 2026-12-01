@@ -5063,11 +5063,57 @@ class Generator:
         kind = "MAX" if expression.args.get("max") else "MIN"
         return f"{this_sql} HAVING {kind} {expression_sql}"
 
+    def _is_non_integer_expr(self, expression: exp.Expr | None) -> bool:
+        while isinstance(expression, (exp.Paren, exp.Neg, exp.Nullif)):
+            expression = expression.this
+        if expression is None:
+            return False
+        if expression.is_type(*exp.DataType.REAL_TYPES):
+            return True
+        if expression.is_type(*exp.DataType.INTEGER_TYPES):
+            return False
+        if expression.is_number and not expression.is_int:
+            return True
+        if isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.Mod)):
+            return self._is_non_integer_expr(expression.this) or self._is_non_integer_expr(
+                expression.expression
+            )
+        if isinstance(expression, exp.Div):
+            return (
+                not self.dialect.TYPED_DIVISION
+                or not expression.args.get("typed")
+                or self._is_non_integer_expr(expression.this)
+                or self._is_non_integer_expr(expression.expression)
+            )
+        if isinstance(expression, exp.Abs):
+            return self._is_non_integer_expr(expression.this)
+        if isinstance(expression, exp.Coalesce):
+            return any(
+                self._is_non_integer_expr(arg) for arg in (expression.this, *expression.expressions)
+            )
+        if isinstance(expression, exp.If):
+            return self._is_non_integer_expr(
+                expression.args.get("true")
+            ) or self._is_non_integer_expr(expression.args.get("false"))
+        if isinstance(expression, exp.Case):
+            return any(
+                self._is_non_integer_expr(if_.args.get("true"))
+                for if_ in (expression.args.get("ifs") or ())
+            ) or self._is_non_integer_expr(expression.args.get("default"))
+        return False
+
     def intdiv_sql(self, expression: exp.IntDiv) -> str:
-        return self._truncated_div_sql(expression.this, expression.expression)
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.func("DIV", this, divisor)
+        return self._truncated_div_sql(this, divisor)
 
     def _truncated_div_sql(self, this: exp.Expr, divisor: exp.Expr) -> str:
-        div: exp.Expr = exp.Div(this=this, expression=divisor)
+        div: exp.Expr = exp.Div(
+            this=exp._wrap(this.copy(), exp.Binary),
+            expression=exp._wrap(divisor.copy(), exp.Binary),
+        )
         if self.CAST_TO_INT_ROUNDS:
             div = exp.Trunc(this=div)
 
@@ -5081,7 +5127,8 @@ class Generator:
     def nullif_zero_divisor(self, expression: exp.Div | exp.Mod) -> None:
         if not self.dialect.SAFE_DIVISION and expression.args.get("safe"):
             divisor = expression.right
-            divisor.replace(exp.Nullif(this=divisor.copy(), expression=exp.Literal.number(0)))
+            if divisor is not None:
+                divisor.replace(exp.Nullif(this=divisor.copy(), expression=exp.Literal.number(0)))
 
     def div_sql(self, expression: exp.Div) -> str:
         l, r = expression.left, expression.right
@@ -5224,13 +5271,20 @@ class Generator:
         return self.binary(expression, "<=")
 
     def mod_sql(self, expression: exp.Mod) -> str:
-        self.nullif_zero_divisor(expression)
-        this = self.sql(expression, "this")
-        expr = self.sql(expression, "expression")
+        this_expr = expression.this
+        rhs_expr = expression.expression
+        if this_expr is None or rhs_expr is None:
+            return self.binary(expression, self.MOD_OPERATOR)
+        if not self.dialect.SAFE_DIVISION and expression.args.get("safe"):
+            rhs_expr = exp.Nullif(this=rhs_expr.copy(), expression=exp.Literal.number(0))
+        this = self.sql(this_expr)
+        expr = self.sql(rhs_expr)
         sql = f"{this} {self.maybe_comment(self.MOD_OPERATOR, comments=expression.comments)} {expr}"
 
         parent = expression.parent
-        if isinstance(parent, self.MOD_PAREN_PARENT_TYPES) and parent.expression is expression:
+        if isinstance(parent, exp.BitwiseNot) or (
+            isinstance(parent, self.MOD_PAREN_PARENT_TYPES) and parent.expression is expression
+        ):
             return f"({sql})"
 
         return sql

@@ -1655,3 +1655,18 @@ class SQLiteGenerator(generator.Generator):
             else exp.DPipe(this=this_dpipe, expression=pad_expr)
         )
         return self.sql(case_expr.else_(combined))
+
+    def mod_sql(self, expression: exp.Mod) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return super().mod_sql(expression)
+
+        if self._is_non_integer_expr(this) or self._is_non_integer_expr(expr):
+            return self.func(
+                "MOD",
+                (this.unnest() or this) if isinstance(this, exp.Paren) else this,
+                (expr.unnest() or expr) if isinstance(expr, exp.Paren) else expr,
+            )
+
+        return super().mod_sql(expression)

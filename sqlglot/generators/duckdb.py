@@ -1828,7 +1828,6 @@ class DuckDBGenerator(generator.Generator):
         exp.Getbit: getbit_sql,
         exp.Explode: rename_func("UNNEST"),
         exp.IcebergProperty: lambda *_: "",
-        exp.IntDiv: lambda self, e: self.binary(e, "//"),
         exp.IsInf: rename_func("ISINF"),
         exp.IsNan: rename_func("ISNAN"),
         exp.IsNullValue: lambda self, e: self.sql(
@@ -5817,3 +5816,25 @@ class DuckDBGenerator(generator.Generator):
         return self.sql(
             case.when(count.copy() > 0, _make_pos(count.copy())).else_(_make_neg(count.copy()))
         )
+
+    def intdiv_sql(self, expression: exp.IntDiv) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.binary(expression, "//")
+
+        if self._is_non_integer_expr(this) or self._is_non_integer_expr(divisor):
+            return self._truncated_div_sql(this, divisor)
+
+        lhs = self.sql(exp._wrap(this.copy(), exp.Binary))
+        rhs = self.sql(exp._wrap(divisor.copy(), exp.Binary))
+        sql = f"{lhs} {self.maybe_comment('//', comments=expression.comments)} {rhs}"
+
+        parent = expression.parent
+        if isinstance(parent, (exp.Neg, exp.BitwiseNot)) or (
+            isinstance(parent, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod))
+            and parent.expression is expression
+        ):
+            return f"({sql})"
+
+        return sql

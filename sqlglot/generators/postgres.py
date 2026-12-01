@@ -351,6 +351,111 @@ def _round_sql(self: PostgresGenerator, expression: exp.Round) -> str:
     return self.func("ROUND", this, decimals)
 
 
+def _is_float_expr(expression: exp.Expr | None) -> bool:
+    while isinstance(expression, (exp.Paren, exp.Neg, exp.Nullif)):
+        expression = expression.this
+    if expression is None:
+        return False
+    if expression.is_type(*exp.DataType.FLOAT_TYPES):
+        return True
+    if expression.is_type(*exp.DataType.INTEGER_TYPES) or expression.is_type(
+        *exp.DataType.REAL_TYPES
+    ):
+        return False
+    if isinstance(expression, (exp.Add, exp.Sub, exp.Mul, exp.Mod)):
+        return _is_float_expr(expression.this) or _is_float_expr(expression.expression)
+    if isinstance(expression, exp.Div):
+        left, right = expression.this, expression.expression
+        if (
+            not expression.args.get("typed")
+            and left is not None
+            and right is not None
+            and not left.is_type(*exp.DataType.REAL_TYPES)
+            and not right.is_type(*exp.DataType.REAL_TYPES)
+        ):
+            return True
+        return _is_float_expr(left) or _is_float_expr(right)
+    if isinstance(expression, exp.Abs):
+        return _is_float_expr(expression.this)
+    if isinstance(expression, exp.Coalesce):
+        return any(_is_float_expr(arg) for arg in (expression.this, *expression.expressions))
+    if isinstance(expression, exp.If):
+        return _is_float_expr(expression.args.get("true")) or _is_float_expr(
+            expression.args.get("false")
+        )
+    if isinstance(expression, exp.Case):
+        return any(
+            _is_float_expr(if_.args.get("true")) for if_ in (expression.args.get("ifs") or ())
+        ) or _is_float_expr(expression.args.get("default"))
+    return False
+
+
+def _intdiv_sql(self: PostgresGenerator, expression: exp.IntDiv) -> str:
+    this = expression.this
+    divisor = expression.expression
+    if this is None or divisor is None:
+        return self.func("DIV", this, divisor)
+
+    if _is_float_expr(this):
+        this = exp.cast(
+            (this.unnest() or this).copy() if isinstance(this, exp.Paren) else this.copy(),
+            exp.DType.DECIMAL,
+        )
+    if _is_float_expr(divisor):
+        divisor = exp.cast(
+            (divisor.unnest() or divisor).copy()
+            if isinstance(divisor, exp.Paren)
+            else divisor.copy(),
+            exp.DType.DECIMAL,
+        )
+
+    return self.func("DIV", this, divisor)
+
+
+def _mod_sql(self: PostgresGenerator, expression: exp.Mod) -> str:
+    this = expression.this
+    divisor = expression.expression
+    if this is None or divisor is None:
+        return generator.Generator.mod_sql(self, expression)
+
+    cast_this = _is_float_expr(this)
+    cast_divisor = _is_float_expr(divisor)
+    if cast_this or cast_divisor:
+        new_this = (
+            exp.cast(
+                (this.unnest() or this).copy() if isinstance(this, exp.Paren) else this.copy(),
+                exp.DType.DECIMAL,
+            )
+            if cast_this
+            else this.copy()
+        )
+        new_divisor = (
+            exp.cast(
+                (divisor.unnest() or divisor).copy()
+                if isinstance(divisor, exp.Paren)
+                else divisor.copy(),
+                exp.DType.DECIMAL,
+            )
+            if cast_divisor
+            else divisor.copy()
+        )
+        mod_expr = exp.Mod(
+            this=new_this,
+            expression=new_divisor,
+            safe=expression.args.get("safe"),
+        )
+        mod_expr.comments = expression.comments
+        sql = generator.Generator.mod_sql(self, mod_expr)
+        parent = expression.parent
+        if isinstance(parent, exp.BitwiseNot) or (
+            isinstance(parent, self.MOD_PAREN_PARENT_TYPES) and parent.expression is expression
+        ):
+            return f"({sql})"
+        return sql
+
+    return generator.Generator.mod_sql(self, expression)
+
+
 def _left_right_sql(self: PostgresGenerator, expression: exp.Left | exp.Right) -> str:
     length = expression.expression
 
@@ -488,7 +593,7 @@ class PostgresGenerator(generator.Generator):
         exp.GroupConcat: lambda self, e: groupconcat_sql(
             self, e, func_name="STRING_AGG", within_group=False
         ),
-        exp.IntDiv: rename_func("DIV"),
+        exp.IntDiv: _intdiv_sql,
         exp.JSONArrayAgg: lambda self, e: self.func(
             "JSON_AGG",
             self.sql(e, "this"),
@@ -511,6 +616,7 @@ class PostgresGenerator(generator.Generator):
         exp.Max: max_or_greatest,
         exp.MapFromEntries: no_map_from_entries_sql,
         exp.Min: min_or_least,
+        exp.Mod: _mod_sql,
         exp.Merge: merge_without_target_sql,
         exp.Month: _day_month_year_sql,
         exp.PartitionedByProperty: lambda self, e: f"PARTITION BY {self.sql(e, 'this')}",

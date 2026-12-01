@@ -80,6 +80,7 @@ class RedshiftGenerator(PostgresGenerator):
                 exp.SHA2,
                 exp.Getbit,
                 exp.IntDiv,
+                exp.Mod,
                 exp.Round,
                 exp.TryCast,
             }
