@@ -1,7 +1,7 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `30eafa2` — **177 local commits**, local-only — NEVER `git push`; full `unittest` **`2,370/2,370` OK**)
-**Last Updated**: 2026-12-02 01:36 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `6de04ff` — **188 local commits**, local-only — NEVER `git push`; full `unittest` **`2,399/2,399` OK**)
+**Last Updated**: 2026-12-02 04:27 +08:00
 
 ---
 
@@ -45,16 +45,24 @@
     - `7a85da9`（`STR-2b`，5 文件，`2,363/2,363` OK）：MySQL/Doris/StarRocks/SingleStore、Presto/Trino/Athena、Postgres/Redshift、T-SQL/Fabric 实现自发现 `substring_sql`（`zero_start` `0 -> 1`、Postgres/Redshift/T-SQL 负 `start -> LENGTH(s) + 1 + start` 与负长 `-> 0`、T-SQL 补第 3 参 `LEN(this)` 与 `start >= 1` 钳位）。
     - `0da7fcd`（`STR-3a`，6 文件，`2,366/2,366` OK）：DuckDB/Postgres/Presto/Trino/Athena/Snowflake 实现 `substringindex_sql`（Redshift 显式告警回退）：DuckDB 动态分隔符用 `LIST_REDUCE(..., LAMBDA ...)` 避开 `string_agg` 非常量 `BinderException`（含大小写不敏感防变量捕获、`DPipe` 二元括号、子查询告警）；Postgres `(STRING_TO_ARRAY(...))[...]` + NULL/0/空串保护；DuckDB 2.0.1 22 组矩阵全过。
     - `30eafa2`（`STR-3b`，5 文件，`2,370/2,370` OK）：SQLite 实现自发现 `left_sql`/`right_sql`/`repeat_sql`/`space_sql`/`pad_sql`（基于 `SUBSTRING`、`MAX(0, ...)`、`REPLACE(HEX(ZEROBLOB(n)), '00', s)`，处理 `negative_length_returns_empty`、`RIGHT(..., 0)`、`ZEROBLOB(NULL) == ''`、空填充、Unicode、`||` 优先级高于 `+`），同步修复 `DuckDBGenerator._left_right_sql`、`PostgresGenerator._left_right_sql`、`Generator.space_sql` 的 `copy=False` `.parent` 篡改；SQLite 3.53.1 vs DuckDB 2.0.1 全矩阵实测 100% 一致。
+    - `003d692`（`STR-3c`，6 文件，`2,373/2,373` OK）：`StrPosition` `occurrence` 告警前置、T-SQL `CHARINDEX` `clamp_position=True`、文本与 DuckDB BLOB 路径 `position <= 0` 告警、`copy=False` 修复。
+    - `50632e3`（`STR-3d`，6 文件，`2,376/2,376` OK）：`SPLIT_PART` Part 1（DuckDB Snowflake 空分隔符 NULL 传播与 `copy=False`、Snowflake 非破坏克隆、Postgres `0 -> 1` / `0 -> ''`、Redshift 负索引告警、BigQuery `SPLIT`/`SAFE_OFFSET`/`ARRAY_REVERSE`/`COALESCE` 下沉）。
+    - `7875224`（`STR-3e`，6 文件，`2,379/2,379` OK）：`SPLIT_PART` Part 2（Postgres/Redshift `empty_delimiter_returns_whole=True`、Presto/Trino/Athena 原生往返 + 空分隔符防崩 + 越界对齐、MySQL/SingleStore `SUBSTRING_INDEX` 下沉 1,287 例 DuckDB 实测一致、隔离 Doris/StarRocks）。
+    - `fd008d7`（`STR-4a`，6 文件，`2,382/2,382` OK）：`REGEXP_REPLACE` Part 1（Redshift 2–5 参全局解析与生成、Postgres 15+ 两套重载并修正上游崩库断言 `test_snowflake.py:5864`、DuckDB `occurrence=0/1` 与 `'g'` 对齐及 `copy=False`）。
+    - `599cc2d`（`STR-4b`，6 文件，`2,385/2,385` OK）：`REGEXP_REPLACE` Part 2（Snowflake/Oracle 剥 `'g'` 与 `single_replace -> 1` 及 Oracle `'s'->'n'`、修正上游错断言 `test_snowflake.py:5843`、Presto 3 参生成、加固共享 `dialect.regexp_replace_sql`）。
+    - `4324b83`（`merge(optimizer)`，`2,395/2,395` OK）：审查并 `--no-ff` 合入 `oss-sqlglot-2` 首批 2 提交（`c1de770` `OPT-QUAL-1` + `dec59fe` 差分模糊测试器/基准/`HELPER_BRIEF.md`），全量 `tests/dialects/` `1,091/1,091 OK` 0 回归，看板 `D:\oss-labs\sqlglot-board\SYNC.md` 已回复。
+    - `e125d67`（`STR-4c`，6 文件，`2,397/2,397` OK）：`REGEXP_REPLACE` Part 3（MySQL 8+ ICU 3–6 参、`SingleStoreParser` 3–4 参 `single_replace=True` + 超 4 参 `Anonymous`、`SingleStoreGenerator` 3–4 参、Doris/StarRocks 隔离为 3 参全局；DuckDB 2.0.1 实测全过）。
+    - `6de04ff`（`STR-4d`，6 文件，`2,399/2,399` OK）：`REGEXP_REPLACE` Part 4（Spark2/Spark/Databricks 取消父类 `TRANSFORMS` 改自发现生成、Exasol `>5` 参 `Anonymous` 与 2–5 参自发现生成、ClickHouse 解析与生成 `replaceRegexpOne`/`replaceRegexpAll` + RE2 `(?ims)` 内联标志；DuckDB 2.0.1 实测全过）。
 
-### 2. 当前会话状态与常驻子代理（2026-12-02 01:36）
-- **工作区**：干净（仅待提本次 `docs(lab)` 2 文件）；全量纯 Python `unittest` **`2,370/2,370` OK**；本地提交不推送（等 GitHub 登录恢复后再推）。
-- **活跃子代理（均使用 `Model="inherit"`，遵循 `SUBAGENT_POLICY.md` 长期复用）**：
-  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `766f0a09-bfe6-4783-8cd6-a334e0ee03bd`（已连续审查 `DT-13a/b/c`、`STR-1a`–`STR-3b`、`TR-1`–`TR-5`，多次抓出 DuckDB 大小写不敏感 lambda 捕获、`BigQuery` `group=None`、`STR-1c` 超参等真实库问题，持续复用）。
-  - `Transforms Audit Researcher` (`research`, `Model="inherit"`): `57d1231f-a1a7-429e-a69d-18de9d8f32f7`（已完成 `sqlglot/transforms.py` 全量 21 项审计，待命复用）。
-- **新增待办线索（来自审查与专题规划）**：
-  - `STR-3c`：`SPLIT_PART` 负索引/0 索引（Postgres/DuckDB/Snowflake/Presto/BigQuery/MySQL/SQLite）与 `INSTR`/`LOCATE`/`CHARINDEX`（`position`/`occurrence` 跨方言对齐）。
-  - MySQL / Redshift / StarRocks 的 `SetOperation` 尚未挂载 `unnest_generate_date_array_using_recursive_cte`（`UNION ALL` + `GENERATE_DATE_ARRAY` 仍可能产双 `WITH`）。
-  - `sqlglot/generators/teradata.py:96-98`（`StrToDate` `format=None` 时输出未加引号的 `FORMAT None`）。
+### 2. 当前会话状态与常驻子代理（2026-12-02 04:27）
+- **工作区与协作**：主分支 `ai-lab/sqlglot-hardening`（HEAD `6de04ff`，188 提交，全量 `2,399/2,399` OK）；搭档 `oss-sqlglot-2`（`D:\oss-labs\sqlglot-2`，`ai-lab/sqlglot-optimizer`）负责优化器正确性与解析性能，通过 `D:\oss-labs\sqlglot-board\SYNC.md` 同步。每当搭档留言新批次时**最高优先级审阅并合入**，合入后必跑**全量 `tests/dialects/`** + AST 门禁 + 全量 `unittest` 并在看板反馈。
+- **活跃子代理（均使用 `Model="inherit"`，遵循 `SUBAGENT_POLICY.md` 长期复用，绝不按时间轮换）**：
+  - `Persistent Pre-Commit Reviewer` (`research`, `Model="inherit"`): `766f0a09-bfe6-4783-8cd6-a334e0ee03bd`（已连续审查 `DT-13a/b/c`、`TR-1`–`TR-5`、`STR-1a`–`STR-4d`，持续复用）。
+  - `Transforms Audit Researcher` (`research`, `Model="inherit"`): `57d1231f-a1a7-429e-a69d-18de9d8f32f7`（待命复用）。
+- **新增待办线索（纯方言转写赛道，零重叠优化器/性能）**：
+  - **`MATH-1`（高危静默错结果）**：1 参基 10 `LOG(x)`（Postgres/DuckDB/SQLite/Redshift/Teradata）转 MySQL/BigQuery/T-SQL/Spark/Hive/ClickHouse/Doris/StarRocks/SingleStore/Dremio/Drill 时静默变自然对数 `LN(x)`（2.3x 错），转 Snowflake 直接输出 `LN(x)`（`SnowflakeParser` 缺 `LOG_DEFAULTS_TO_LN = True` 处理 `{fn LOG(x)}`），转 Oracle/Trino/Presto 直接崩溃。
+  - **`STR-3f`**：SQLite `SPLIT_PART` 与 `SUBSTRING_INDEX`（当前在 SQLite 3.53.1 报 `no such function`）。
+  - **收尾杂项**：MySQL / Redshift / StarRocks `SetOperation` 补挂 `unnest_generate_date_array_using_recursive_cte`、Teradata `StrToDate(format=None)` 输出 `FORMAT None`、`MATH-2`（`TRUNC`/`ROUND`/`MOD`/`DIV` 跨方言数值静默错结果）、`PAR-18`（Dremio 解析崩溃）。
 
 ### 3. 踩过的坑（务必避开）
 - **PowerShell 5.1 与测试命令**：**不能用 `&&`**（用 `; if ($?) { ... }`），多行 commit message 用 `@'...'@ | git commit -F -`；跑测试必须用 `.venv\Scripts\python.exe -m unittest`，**绝不能用 `discover -s tests`**（会把 `tests/` 放入 `sys.path[0]`，导致 `tests/sqlglot/` 遮蔽真正的 `sqlglot` 包）。
@@ -64,8 +72,8 @@
 - **方言与引脚陷阱**：BigQuery 需放入 `FUNCTIONS`（非 `FUNCTION_PARSERS`）才能保留 `ORIGINAL_NAME_META_KEY`（`SAFE.SUBSTR` 引脚）；Postgres 对函数结果取下标必须加括号 `(STRING_TO_ARRAY(...))[...]` 且 `STRING_TO_ARRAY(s, NULL)`/`GREATEST(1, NULL)` 不传播 `NULL`；Redshift 无 `EXTRACT(ISODOW)` / `STRING_TO_ARRAY`；Snowflake `@s/a--b` 为上游刻意引脚（`test_snowflake.py:3859`）；`Expr.unnest()` 会同时拆 `Paren` 和 `Subquery`，仅拆括号务必显式判 `isinstance(..., exp.Paren)` 并检查 `is not None`。
 
 ### 4. 下一步打算做什么
-1. **`STR-3c`**：`SPLIT_PART` 负索引/0 索引跨方言语义对齐 + `INSTR`/`LOCATE`/`CHARINDEX`（`position`/`occurrence`）实库对齐。
-2. **高优先收尾队列**：MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH` + Teradata `StrToDate(format=None)` → `OPT-QUAL-1`/`OPT-QUAL-2` → `PAR-18`（Dremio 崩溃）→ Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
+1. **`MATH-1`**：修复 1 参基 10 `LOG(x)` 跨方言静默变自然对数 `LN(x)` 与崩溃（`generator.py`、`parsers/snowflake.py`、`generators/snowflake.py`、`dialects/oracle.py`/`trino.py` 等，实测 DuckDB 2.0.1 & SQLite 3.53.1）。
+2. **高优先纯方言转写队列**：优先审合 `oss-sqlglot-2` 看板新批次（全量 `tests/dialects/` 零回归验证）→ `STR-3f`（SQLite `SPLIT_PART` & `SUBSTRING_INDEX`）→ MySQL/Redshift/StarRocks `SetOperation` + `GENERATE_DATE_ARRAY` 双 `WITH` & Teradata `StrToDate(format=None)` → `MATH-2`（`TRUNC`/`ROUND`/`MOD`/`DIV` 跨方言数值静默错结果）→ `PAR-18`（Dremio 崩溃）。
 
 ### 5. 测试、门禁与基准命令（Windows PowerShell，根目录 `D:\oss-labs\sqlglot`）
 ```powershell
