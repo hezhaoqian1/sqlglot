@@ -44,7 +44,7 @@ def _format_sql(self: TSQLGenerator, expression: exp.NumberToStr | exp.TimeToStr
             from sqlglot.dialects.tsql import TSQL
 
             mapped_fmt = format_time(fmt.name, TSQL.INVERSE_TIME_MAPPING)
-            fmt_sql = self.sql(exp.Literal.string(mapped_fmt))
+            fmt_sql = self.sql(exp.Literal.string(mapped_fmt or ""))
         else:
             fmt_sql = self.format_time(expression) or self.sql(fmt)
     else:

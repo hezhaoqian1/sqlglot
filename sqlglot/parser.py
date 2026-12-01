@@ -9167,6 +9167,8 @@ class Parser:
             if not to:
                 to = exp.DType.UNKNOWN.into_expr()
             if to.this in exp.DataType.TEMPORAL_TYPES:
+                if not fmt_string:
+                    self.raise_error("Expected format string after FORMAT")
                 if default and any(
                     e.args.get("is_character") for e in default.find_all(exp.HexString)
                 ):
@@ -9174,12 +9176,17 @@ class Parser:
                 this = self.expression(
                     (exp.StrToDate if to.this == exp.DType.DATE else exp.StrToTime)(
                         this=this,
-                        format=exp.Literal.string(
-                            format_time(
-                                fmt_string.this if fmt_string else "",
-                                self.dialect.FORMAT_MAPPING or self.dialect.TIME_MAPPING,
-                                self.dialect.FORMAT_TRIE or self.dialect.TIME_TRIE,
+                        format=(
+                            exp.Literal.string(
+                                format_time(
+                                    fmt_string.this,
+                                    self.dialect.FORMAT_MAPPING or self.dialect.TIME_MAPPING,
+                                    self.dialect.FORMAT_TRIE or self.dialect.TIME_TRIE,
+                                )
+                                or ""
                             )
+                            if fmt_string
+                            else None
                         ),
                         safe=safe,
                     )

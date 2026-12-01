@@ -161,6 +161,7 @@ def _build_formatted_time(
                         else TSQL.TIME_MAPPING
                     ),
                 )
+                or ""
             )
 
         this = seq_get(args, 1)
@@ -186,9 +187,12 @@ def _build_format(args: list) -> exp.NumberToStr | exp.TimeToStr:
         from sqlglot.dialects.tsql import TSQL
 
         fmt = exp.Literal.string(
-            format_time(fmt.name, TSQL.FORMAT_TIME_MAPPING)
-            if len(fmt.name) == 1
-            else format_time(fmt.name, TSQL.TIME_MAPPING)
+            (
+                format_time(fmt.name, TSQL.FORMAT_TIME_MAPPING)
+                if len(fmt.name) == 1
+                else format_time(fmt.name, TSQL.TIME_MAPPING)
+            )
+            or ""
         )
 
     return exp.TimeToStr(this=this, format=fmt, culture=culture)
