@@ -5266,12 +5266,30 @@ class Generator:
     def log_sql(self, expression: exp.Log) -> str:
         this = expression.this
         expr = expression.expression
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        if expr is None:
+            if self.dialect.LOG_BASE_FIRST is None:
+                return self.func("LOG10", this)
+            if self.dialect.parser_class.LOG_DEFAULTS_TO_LN or self.dialect.LOG_REQUIRES_BASE:
+                this, expr = exp.Literal.number(10), this
 
         if self.dialect.LOG_BASE_FIRST is False:
             this, expr = expr, this
-        elif self.dialect.LOG_BASE_FIRST is None and expr:
-            if this.name in ("2", "10"):
-                return self.func(f"LOG{this.name}", expr)
+        elif self.dialect.LOG_BASE_FIRST is None and expr is not None:
+            unwrapped: exp.Expr | None = this
+            while isinstance(unwrapped, exp.Paren):
+                unwrapped = unwrapped.this
+            if unwrapped is not None and unwrapped.is_number:
+                try:
+                    base_val = unwrapped.to_py()
+                except ValueError:
+                    base_val = None
+                if base_val == 2:
+                    return self.func("LOG2", expr)
+                if base_val == 10:
+                    return self.func("LOG10", expr)
 
             self.unsupported(f"Unsupported logarithm with base {self.sql(this)}")
 

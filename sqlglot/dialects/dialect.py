@@ -505,6 +505,11 @@ class Dialect(metaclass=_Dialect):
     Possible values: `True`, `False`, `None` (two arguments are not supported by `LOG`)
     """
 
+    LOG_REQUIRES_BASE: bool = False
+    """
+    Whether 1-argument `LOG(x)` is unsupported and must be emitted with an explicit base `10`.
+    """
+
     NULL_ORDERING = "nulls_are_small"
     """
     Default `NULL` ordering method to use if not explicitly set.

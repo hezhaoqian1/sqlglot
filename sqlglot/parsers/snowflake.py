@@ -357,6 +357,7 @@ class SnowflakeParser(parser.Parser):
     COLON_IS_VARIANT_EXTRACT = True
     JSON_EXTRACT_REQUIRES_JSON_EXPRESSION = True
     SUPPORTS_NTH_VALUE_FROM_MODIFIER = True
+    LOG_DEFAULTS_TO_LN = True
 
     TYPE_TOKENS = {*parser.Parser.TYPE_TOKENS, TokenType.FILE}
     STRUCT_TYPE_TOKENS = {*parser.Parser.STRUCT_TYPE_TOKENS, TokenType.FILE}
