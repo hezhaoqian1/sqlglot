@@ -33,6 +33,42 @@ def _build_to_timestamp(args: list, dialect: Dialect) -> exp.StrToTime | exp.Ano
     return _build_str_to_time(exp.StrToTime)(args, dialect)
 
 
+def _build_regexp_substr(args: list, dialect: Dialect) -> exp.RegexpExtract | exp.Anonymous:
+    # https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/REGEXP_SUBSTR.html
+    if len(args) > 6:
+        return exp.Anonymous(this="REGEXP_SUBSTR", expressions=args)
+
+    parameters = seq_get(args, 4)
+    unwrapped_params = parameters
+    while isinstance(unwrapped_params, exp.Paren):
+        unwrapped_params = unwrapped_params.this
+    if isinstance(unwrapped_params, exp.Null) or (
+        unwrapped_params and unwrapped_params.is_string and unwrapped_params.name == ""
+    ):
+        parameters = None
+    elif unwrapped_params and unwrapped_params.is_string and "n" in unwrapped_params.name:
+        parameters = exp.Literal.string(unwrapped_params.name.replace("n", "s"))
+
+    group = seq_get(args, 5)
+    inferred_group = False
+    if group is None and len(args) >= 2:
+        group = exp.Literal.number(0)
+        inferred_group = True
+
+    return exp.RegexpExtract(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        position=seq_get(args, 2),
+        occurrence=seq_get(args, 3),
+        parameters=parameters,
+        group=group,
+        inferred_group=inferred_group,
+        null_if_pos_overflow=dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+        null_if_no_match=dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+        empty_if_group_missing=dialect.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+    )
+
+
 class OracleParser(parser.Parser):
     IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
     STRING_AGG_DEFAULT_SEPARATOR = ""
@@ -70,6 +106,7 @@ class OracleParser(parser.Parser):
         "CONVERT": exp.ConvertToCharset.from_arg_list,
         "L2_DISTANCE": exp.EuclideanDistance.from_arg_list,
         "NVL": lambda args: build_coalesce(args, is_nvl=True),
+        "REGEXP_SUBSTR": _build_regexp_substr,
         "SQUARE": lambda args: exp.Pow(this=seq_get(args, 0), expression=exp.Literal.number(2)),
         "TO_CHAR": build_timetostr_or_tochar,
         "TO_TIMESTAMP": _build_to_timestamp,

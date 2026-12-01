@@ -8,6 +8,7 @@ from sqlglot.dialects.dialect import (
     mod_func_sql,
     no_ilike_sql,
     nth_value_from_sql,
+    regexp_capture_group_count,
     rename_func,
     strposition_sql,
     trim_sql,
@@ -216,3 +217,93 @@ class OracleGenerator(generator.Generator):
             sep = f" {self.sql(param_constraint)} "
             param_constraint.pop()
         return super().columndef_sql(expression, sep)
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_SUBSTR", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if isinstance(unwrapped_params, exp.Null):
+            params = None
+        elif unwrapped_params and unwrapped_params.is_string:
+            if "e" in unwrapped_params.name and group is None:
+                unwrapped_pattern = pattern
+                while isinstance(unwrapped_pattern, exp.Paren):
+                    unwrapped_pattern = unwrapped_pattern.this
+                count_target = (
+                    exp.Literal.string(unwrapped_pattern.name)
+                    if isinstance(unwrapped_pattern, exp.ByteString)
+                    else unwrapped_pattern
+                )
+                group = exp.Literal.number(
+                    0 if regexp_capture_group_count(count_target) == 0 else 1
+                )
+
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_params.name:
+                if ch in ("e", "g"):
+                    continue
+                if ch == "s":
+                    mapped = "n"
+                elif ch == "n":
+                    mapped = "m"
+                elif ch in "cimx":
+                    mapped = ch
+                else:
+                    unsupported_flags.append(ch)
+                    continue
+                if mapped in ("m", "n") and mapped in translated:
+                    continue
+                translated.append(mapped)
+
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Oracle."
+                )
+            params = exp.Literal.string("".join(translated)) if translated else None
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        is_default_group = unwrapped_group is None or (
+            unwrapped_group.is_int
+            and unwrapped_group.to_py() == 0
+            and expression.args.get("inferred_group") is not False
+        )
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if not is_default_group:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occurrence if occurrence is not None else exp.Literal.number(1),
+                    params if params is not None else exp.null(),
+                    group,
+                ]
+            )
+        elif params is not None:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occurrence if occurrence is not None else exp.Literal.number(1),
+                    params,
+                ]
+            )
+        elif occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)

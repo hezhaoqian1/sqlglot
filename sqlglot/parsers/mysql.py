@@ -69,6 +69,33 @@ def _build_unix_timestamp(args: list[exp.Expr]) -> exp.Expr:
     return exp.Anonymous(this="UNIX_TIMESTAMP", expressions=args)
 
 
+def _build_regexp_substr(args: list, dialect: Dialect) -> exp.RegexpExtract | exp.Anonymous:
+    # https://dev.mysql.com/doc/refman/8.0/en/regexp.html#function_regexp-substr
+    if len(args) > 5:
+        return exp.Anonymous(this="REGEXP_SUBSTR", expressions=args)
+
+    parameters = seq_get(args, 4)
+    unwrapped_params = parameters
+    while isinstance(unwrapped_params, exp.Paren):
+        unwrapped_params = unwrapped_params.this
+    if unwrapped_params and unwrapped_params.is_string and "n" in unwrapped_params.name:
+        parameters = exp.Literal.string(unwrapped_params.name.replace("n", "s"))
+
+    group = exp.Literal.number(0) if len(args) >= 2 else None
+    return exp.RegexpExtract(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        position=seq_get(args, 2),
+        occurrence=seq_get(args, 3),
+        parameters=parameters,
+        group=group,
+        inferred_group=group is not None,
+        null_if_pos_overflow=dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+        null_if_no_match=dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+        empty_if_group_missing=dialect.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+    )
+
+
 def _show_parser(*args: t.Any, **kwargs: t.Any) -> t.Callable[[MySQLParser], exp.Show]:
     def _parse(self: MySQLParser) -> exp.Show:
         return self._parse_show_mysql(*args, **kwargs)
@@ -176,6 +203,7 @@ class MySQLParser(parser.Parser):
             this=exp.TsOrDsToDate(this=arg) if (arg := seq_get(args, 0)) else None,
             format=exp.Literal.string("%B"),
         ),
+        "REGEXP_SUBSTR": _build_regexp_substr,
         "RIGHT": lambda args: exp.Right(
             this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=True
         ),

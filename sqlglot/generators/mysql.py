@@ -18,6 +18,7 @@ from sqlglot.dialects.dialect import (
     no_tablesample_sql,
     no_trycast_sql,
     if_sql,
+    regexp_capture_group_count,
     remove_ts_or_ds_to_date,
     rename_func,
     strposition_sql,
@@ -983,3 +984,81 @@ class MySQLGenerator(generator.Generator):
         if not fmt:
             return self.func("UNIX_TIMESTAMP", this)
         return self.func("UNIX_TIMESTAMP", self.func("STR_TO_DATE", this, fmt))
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_SUBSTR", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if unwrapped_params and unwrapped_params.is_string:
+            if "e" in unwrapped_params.name and group is None:
+                unwrapped_pattern = pattern
+                while isinstance(unwrapped_pattern, exp.Paren):
+                    unwrapped_pattern = unwrapped_pattern.this
+                count_target = (
+                    exp.Literal.string(unwrapped_pattern.name)
+                    if isinstance(unwrapped_pattern, exp.ByteString)
+                    else unwrapped_pattern
+                )
+                group = exp.Literal.number(
+                    0 if regexp_capture_group_count(count_target) == 0 else 1
+                )
+
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_params.name:
+                if ch in ("e", "g"):
+                    continue
+                if ch == "s":
+                    mapped = "n"
+                elif ch == "n":
+                    mapped = "m"
+                elif ch in "cimu":
+                    mapped = ch
+                else:
+                    unsupported_flags.append(ch)
+                    continue
+                if mapped in ("m", "n") and mapped in translated:
+                    continue
+                translated.append(mapped)
+
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in MySQL."
+                )
+            params = exp.Literal.string("".join(translated)) if translated else None
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        if unwrapped_group is not None and not (
+            unwrapped_group.is_int and unwrapped_group.to_py() == 0
+        ):
+            self.unsupported("MySQL REGEXP_SUBSTR does not support extracting capture groups.")
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if params is not None:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occurrence if occurrence is not None else exp.Literal.number(1),
+                    params,
+                ]
+            )
+        elif occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)
