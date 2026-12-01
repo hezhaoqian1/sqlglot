@@ -13,7 +13,7 @@ from sqlglot.dialects.dialect import (
     property_sql,
     var_map_sql,
 )
-from sqlglot.generator import Generator
+from sqlglot.generator import Generator, unsupported_args
 from sqlglot.generators.mysql import MySQLGenerator
 
 
@@ -472,3 +472,21 @@ class StarRocksGenerator(MySQLGenerator):
         kind = expression.text("kind").upper()
         boundary = exp.var("CEIL" if kind == "END" else "FLOOR") if kind else None
         return self.func("TIME_SLICE", expression.this, interval, boundary)
+
+    @unsupported_args("position", "occurrence", "parameters")
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        if not expression.this or not expression.expression:
+            return self.func("REGEXP_EXTRACT", expression.this, expression.expression)
+        group = expression.args.get("group")
+        if group is None:
+            group = exp.Literal.number(0)
+        return self.func("REGEXP_EXTRACT", expression.this, expression.expression, group)
+
+    @unsupported_args("position", "occurrence", "parameters")
+    def regexpextractall_sql(self, expression: exp.RegexpExtractAll) -> str:
+        if not expression.this or not expression.expression:
+            return self.func("REGEXP_EXTRACT_ALL", expression.this, expression.expression)
+        group = expression.args.get("group")
+        if group is None:
+            group = exp.Literal.number(0)
+        return self.func("REGEXP_EXTRACT_ALL", expression.this, expression.expression, group)

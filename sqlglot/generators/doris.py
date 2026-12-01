@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     time_format,
     weekstart_unit_to_str,
 )
+from sqlglot.generator import unsupported_args
 from sqlglot.generators.mysql import MySQLGenerator
 
 
@@ -662,3 +663,12 @@ class DorisGenerator(MySQLGenerator):
         return self.func(
             "GROUP_CONCAT", this, expression.args.get("separator") or exp.Literal.string(",")
         )
+
+    @unsupported_args("position", "occurrence", "parameters")
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        if not expression.this or not expression.expression:
+            return self.func("REGEXP_EXTRACT", expression.this, expression.expression)
+        group = expression.args.get("group")
+        if group is None:
+            group = exp.Literal.number(0)
+        return self.func("REGEXP_EXTRACT", expression.this, expression.expression, group)

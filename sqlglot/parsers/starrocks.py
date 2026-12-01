@@ -5,6 +5,7 @@ from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
     build_date_delta_with_interval,
     build_like,
+    build_regexp_extract,
     build_timestamp_trunc,
 )
 from sqlglot.helper import is_int, seq_get
@@ -74,6 +75,8 @@ class StarRocksParser(MySQLParser):
         "LIKE": build_like(exp.Like),
         "TO_DAYS": exp.ToDays.from_arg_list,
         "REGEXP": exp.RegexpLike.from_arg_list,
+        "REGEXP_EXTRACT": build_regexp_extract(exp.RegexpExtract),
+        "REGEXP_EXTRACT_ALL": build_regexp_extract(exp.RegexpExtractAll),
         # StarRocks' MAP() is a variadic constructor: MAP(k1, v1, k2, v2, ...)
         # https://docs.starrocks.io/docs/sql-reference/sql-functions/map-functions/map/
         "MAP": parser.build_var_map,
