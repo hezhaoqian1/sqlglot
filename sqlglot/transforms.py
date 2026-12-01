@@ -100,7 +100,7 @@ def _try_parse_iso_date(expr: exp.Expr) -> datetime.date | None:
 
 
 def unnest_generate_date_array_using_recursive_cte(expression: exp.Expr) -> exp.Expr:
-    if not isinstance(expression, exp.Select):
+    if not isinstance(expression, (exp.Select, exp.SetOperation)):
         return expression
 
     from sqlglot.optimizer.scope import find_all_in_scope
@@ -1879,6 +1879,90 @@ def eliminate_full_outer_join(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def _rename_cte_refs(
+    scope_root: exp.Expr,
+    old_lower: str,
+    new_name: str,
+    skip_with: exp.With | None = None,
+) -> None:
+    stack: list[exp.Expr] = [scope_root]
+    while stack:
+        node = stack.pop()
+        if node is skip_with:
+            continue
+        if isinstance(node, exp.Table):
+            if not node.db and not node.catalog and node.name.lower() == old_lower:
+                orig_ident = node.this
+                node.set("this", exp.to_identifier(new_name))
+                if not node.args.get("alias") and isinstance(orig_ident, exp.Identifier):
+                    node.set("alias", exp.TableAlias(this=orig_ident.copy()))
+            continue
+        child_with = node.args.get("with_") if node is not scope_root else None
+        if (
+            isinstance(child_with, exp.With)
+            and child_with is not skip_with
+            and any(c.alias and c.alias.lower() == old_lower for c in child_with.expressions)
+        ):
+            for child_cte in child_with.expressions:
+                if child_cte.alias and child_cte.alias.lower() == old_lower:
+                    if not child_with.recursive and child_cte.this:
+                        stack.append(child_cte.this)
+                    break
+                stack.append(child_cte)
+            continue
+        for child in node.iter_expressions():
+            stack.append(child)
+
+
+def _has_outer_table_ref(
+    root: exp.Expr,
+    owner: exp.Expr | None,
+    alias_lower: str,
+) -> bool:
+    for tbl in root.find_all(exp.Table):
+        if tbl.db or tbl.catalog or tbl.name.lower() != alias_lower:
+            continue
+        shadowed_or_inside = False
+        prev: exp.Expr = tbl
+        anc: exp.Expr | None = tbl.parent
+        while anc is not None:
+            if anc is owner:
+                shadowed_or_inside = True
+                break
+            anc_with = anc.args.get("with_")
+            if isinstance(anc_with, exp.With):
+                defining_idx: int | None = None
+                for idx, cte in enumerate(anc_with.expressions):
+                    if cte.alias and cte.alias.lower() == alias_lower:
+                        defining_idx = idx
+                        break
+                if defining_idx is not None:
+                    # References inside a CTE that precedes the defining CTE (or inside the
+                    # defining CTE itself when non-recursive) are NOT shadowed by this WITH.
+                    if prev is anc_with:
+                        # Find which CTE of anc_with contains tbl
+                        cte_anc: exp.Expr | None = tbl.parent
+                        while cte_anc is not None and cte_anc.parent is not anc_with:
+                            cte_anc = cte_anc.parent
+                        if isinstance(cte_anc, exp.CTE):
+                            cte_idx = anc_with.expressions.index(cte_anc)
+                            if cte_idx > defining_idx or (
+                                cte_idx == defining_idx and anc_with.recursive
+                            ):
+                                shadowed_or_inside = True
+                                break
+                    else:
+                        shadowed_or_inside = True
+                        break
+            if anc is root:
+                break
+            prev = anc
+            anc = anc.parent
+        if not shadowed_or_inside:
+            return True
+    return False
+
+
 def move_ctes_to_top_level(expression: E) -> E:
     """
     Some dialects (e.g. Hive, T-SQL, Spark prior to version 3) only allow CTEs to be
@@ -1888,13 +1972,51 @@ def move_ctes_to_top_level(expression: E) -> E:
 
     are invalid in those dialects. This transformation can be used to ensure all CTEs are
     moved to the top level so that the final SQL code is valid from a syntax standpoint.
-
-    TODO: handle name clashes whilst moving CTEs (it can get quite tricky & costly).
     """
     top_level_with: exp.With | None = expression.args.get("with_")
-    for inner_with in expression.find_all(exp.With):
+    occupied_cte_lower: set[str] = {
+        cte.alias.lower()
+        for cte in (top_level_with.expressions if top_level_with else ())
+        if cte.alias
+    }
+    reserved_names: set[str] = {cte.alias for cte in expression.find_all(exp.CTE) if cte.alias} | {
+        tbl.name
+        for tbl in expression.find_all(exp.Table)
+        if not tbl.db and not tbl.catalog and tbl.name
+    }
+    reserved_lower: set[str] = {name.lower() for name in reserved_names}
+
+    for inner_with in list(expression.find_all(exp.With)):
         if inner_with.parent is expression:
             continue
+
+        owner = inner_with.parent
+        ctes = list(inner_with.expressions)
+        for idx, cte in enumerate(ctes):
+            alias = cte.alias
+            if not alias:
+                continue
+            alias_lower = alias.lower()
+            if alias_lower in occupied_cte_lower or _has_outer_table_ref(
+                expression, owner, alias_lower
+            ):
+                new_name = _find_unique_name_ci(reserved_names, reserved_lower, alias)
+                occupied_cte_lower.add(new_name.lower())
+                cte_alias = cte.args.get("alias")
+                if isinstance(cte_alias, exp.TableAlias):
+                    cte_alias.set("this", exp.to_identifier(new_name))
+                else:
+                    cte.set("alias", exp.TableAlias(this=exp.to_identifier(new_name)))
+                if inner_with.recursive and cte.this:
+                    _rename_cte_refs(cte.this, alias_lower, new_name)
+                for later_cte in ctes[idx + 1 :]:
+                    _rename_cte_refs(later_cte, alias_lower, new_name)
+                if owner is not None:
+                    _rename_cte_refs(owner, alias_lower, new_name, skip_with=inner_with)
+            else:
+                occupied_cte_lower.add(alias_lower)
+                reserved_names.add(alias)
+                reserved_lower.add(alias_lower)
 
         if not top_level_with:
             top_level_with = inner_with.pop()
@@ -1903,10 +2025,17 @@ def move_ctes_to_top_level(expression: E) -> E:
             if inner_with.recursive:
                 top_level_with.set("recursive", True)
 
-            parent_cte = inner_with.find_ancestor(exp.CTE)
+            parent_cte: exp.CTE | None = None
+            anc: exp.Expr | None = inner_with.parent
+            while anc is not None and anc is not expression:
+                if isinstance(anc, exp.CTE) and anc in top_level_with.expressions:
+                    parent_cte = anc
+                    break
+                anc = anc.parent
+
             inner_with.pop()
 
-            if parent_cte:
+            if parent_cte is not None:
                 i = top_level_with.expressions.index(parent_cte)
                 top_level_with.expressions[i:i] = inner_with.expressions
                 top_level_with.set("expressions", top_level_with.expressions)
@@ -2013,11 +2142,45 @@ def move_schema_columns_to_partitioned_by(expression: exp.Expr) -> exp.Expr:
 
     if isinstance(schema, exp.Schema) and is_partitionable:
         prop = expression.find(exp.PartitionedByProperty)
-        if prop and prop.this and not isinstance(prop.this, exp.Schema):
-            columns: set[str] = {v.name.upper() for v in prop.this.expressions}
-            schema_exprs: list[exp.Expr] = schema.expressions
-            partitions = [col for col in schema_exprs if col.name.upper() in columns]
-            schema.set("expressions", [e for e in schema_exprs if e not in partitions])
+        if prop and prop.this and prop.this.expressions:
+            col_defs: dict[str, exp.ColumnDef] = {
+                col.name.upper(): col
+                for col in schema.expressions
+                if isinstance(col, exp.ColumnDef) and col.name
+            }
+            ordered_names: list[str] = []
+            for v in prop.this.expressions:
+                if not (
+                    isinstance(v, exp.Identifier)
+                    or (isinstance(v, exp.Column) and not v.table)
+                    or (isinstance(v, exp.Literal) and v.is_string)
+                ):
+                    return expression
+                key = v.name.upper()
+                if key not in col_defs:
+                    return expression
+                if key not in ordered_names:
+                    ordered_names.append(key)
+
+            expression = expression.copy()
+            schema = expression.this
+            prop = expression.find(exp.PartitionedByProperty)
+            assert isinstance(schema, exp.Schema) and prop is not None
+            col_defs = {
+                col.name.upper(): col
+                for col in schema.expressions
+                if isinstance(col, exp.ColumnDef) and col.name
+            }
+            partitions: list[exp.Expr] = [col_defs[key] for key in ordered_names]
+            partition_set = set(ordered_names)
+            schema.set(
+                "expressions",
+                [
+                    e
+                    for e in schema.expressions
+                    if not (isinstance(e, exp.ColumnDef) and e.name.upper() in partition_set)
+                ],
+            )
             prop.replace(exp.PartitionedByProperty(this=exp.Schema(expressions=partitions)))
             expression.set("this", schema)
 
@@ -2033,17 +2196,31 @@ def move_partitioned_by_to_schema_columns(expression: exp.Expr) -> exp.Expr:
     assert isinstance(expression, exp.Create)
     prop = expression.find(exp.PartitionedByProperty)
     if (
-        prop
+        isinstance(expression.this, exp.Schema)
+        and prop
         and prop.this
         and isinstance(prop.this, exp.Schema)
+        and prop.this.expressions
         and all(isinstance(e, exp.ColumnDef) and e.kind for e in prop.this.expressions)
     ):
-        prop_this = exp.Tuple(
-            expressions=[exp.to_identifier(e.this) for e in prop.this.expressions]
+        expression = expression.copy()
+        schema = expression.this
+        prop = expression.find(exp.PartitionedByProperty)
+        assert (
+            isinstance(schema, exp.Schema)
+            and prop is not None
+            and isinstance(prop.this, exp.Schema)
         )
-        schema: exp.Schema = expression.this
+        prop_this = exp.Tuple(
+            expressions=[exp.to_identifier(e.this.copy()) for e in prop.this.expressions]
+        )
+        existing_cols = {
+            e.name.upper() for e in schema.expressions if isinstance(e, exp.ColumnDef) and e.name
+        }
         for e in prop.this.expressions:
-            schema.append("expressions", e)
+            if e.name.upper() not in existing_cols:
+                schema.append("expressions", e.copy())
+                existing_cols.add(e.name.upper())
         prop.set("this", prop_this)
 
     return expression

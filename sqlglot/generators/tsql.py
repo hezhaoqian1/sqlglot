@@ -340,6 +340,10 @@ class TSQLGenerator(generator.Generator):
         return super().select_sql(expression)
 
     def set_operations(self, expression: exp.SetOperation) -> str:
+        transformed = transforms.unnest_generate_date_array_using_recursive_cte(expression)
+        if isinstance(transformed, exp.SetOperation):
+            expression = transformed
+
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
         order = expression.args.get("order")

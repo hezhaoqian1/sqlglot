@@ -71,12 +71,14 @@ _CANONICALIZE_TYPES = tuple(
         exp.DateDiff,
         # remove_redundant_casts
         exp.Cast,
-        # ensure_bools (Connector, Not, If, Where, Having)
+        # ensure_bools (Connector, Not, If, Where, Having, Qualify, Join)
         exp.Connector,
         exp.Not,
         exp.If,
         exp.Where,
         exp.Having,
+        exp.Qualify,
+        exp.Join,
         # remove_ascending_order
         exp.Ordered,
     }
@@ -151,19 +153,32 @@ def remove_redundant_casts(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def _unwrap_parens(node: exp.Expr | None) -> exp.Expr | None:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    return node
+
+
 def ensure_bools(expression: exp.Expr, replace_func: t.Callable[[exp.Expr], None]) -> exp.Expr:
+    def _replace(node: exp.Expr | None) -> None:
+        unwrapped = _unwrap_parens(node)
+        if unwrapped is not None:
+            replace_func(unwrapped)
+
     if isinstance(expression, exp.Connector):
-        replace_func(expression.left)
-        replace_func(expression.right)
+        _replace(expression.left)
+        _replace(expression.right)
     elif isinstance(expression, exp.Not):
-        replace_func(expression.this)
+        _replace(expression.this)
         # We can't replace num in CASE x WHEN num ..., because it's not the full predicate
     elif isinstance(expression, exp.If) and not (
         isinstance(expression.parent, exp.Case) and expression.parent.this
     ):
-        replace_func(expression.this)
-    elif isinstance(expression, (exp.Where, exp.Having)):
-        replace_func(expression.this)
+        _replace(expression.this)
+    elif isinstance(expression, (exp.Where, exp.Having, exp.Qualify)):
+        _replace(expression.this)
+    elif isinstance(expression, exp.Join) and expression.args.get("on"):
+        _replace(expression.args["on"])
 
     return expression
 

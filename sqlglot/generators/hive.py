@@ -263,7 +263,9 @@ class HiveGenerator(generator.Generator):
         exp.Insert,
         exp.Select,
         exp.Subquery,
-        exp.SetOperation,
+        exp.Union,
+        exp.Intersect,
+        exp.Except,
     }
 
     SUPPORTED_JSON_PATH_PARTS = {
