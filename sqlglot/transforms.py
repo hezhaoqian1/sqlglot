@@ -140,13 +140,26 @@ def unnest_generate_series(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
-def _expand_select_aliases(expr: exp.Expr, select: exp.Select) -> exp.Expr:
-    expression_by_alias: dict[str, exp.Expr] = {
-        s.alias: s.this for s in select.selects if isinstance(s, exp.Alias)
-    }
+def _resolve_select_ordinal(expr: exp.Expr, selects: list[exp.Expr]) -> exp.Expr | None:
+    if isinstance(expr, exp.Literal) and expr.is_int:
+        pos = int(expr.to_py())
+        if 1 <= pos <= len(selects) and not any(s.is_star for s in selects[:pos]):
+            return selects[pos - 1].unalias().copy()
+    return None
+
+
+def _expand_select_aliases(
+    expr: exp.Expr,
+    select: exp.Select,
+    expression_by_alias: dict[str, exp.Expr] | None = None,
+) -> exp.Expr:
+    from sqlglot.optimizer.scope import find_all_in_scope
+
+    if expression_by_alias is None:
+        expression_by_alias = {s.alias: s.this for s in select.selects if isinstance(s, exp.Alias)}
     if not expression_by_alias:
         return expr
-    for col in list(expr.find_all(exp.Column)):
+    for col in list(find_all_in_scope(expr, exp.Column)):
         if not col.table and (aliased := expression_by_alias.get(col.name)):
             replacement: exp.Expr = aliased.copy()
             if isinstance(replacement, exp.Binary) and isinstance(
@@ -159,12 +172,49 @@ def _expand_select_aliases(expr: exp.Expr, select: exp.Select) -> exp.Expr:
     return expr
 
 
+def _find_unique_name_ci(taken: set[str], taken_lower: set[str], base: str) -> str:
+    candidate = base
+    i = 2
+    while candidate in taken or candidate.lower() in taken_lower:
+        candidate = f"{base}_{i}"
+        i += 1
+    taken.add(candidate)
+    taken_lower.add(candidate.lower())
+    return candidate
+
+
+def _duplicate_output_names_lower(selects: list[exp.Expr]) -> set[str]:
+    seen: set[str] = set()
+    dups: set[str] = set()
+    for select in selects:
+        if select.is_star:
+            continue
+        name = select.output_name
+        if name:
+            lower = name.lower()
+            if lower in seen:
+                dups.add(lower)
+            else:
+                seen.add(lower)
+    return dups
+
+
 def _retarget_outer_order(
     order: exp.Order,
     inner: exp.Select,
     taken_names: set[str],
     allow_inner_project: bool = True,
+    duplicate_outer_aliases_lower: set[str] | None = None,
+    subquery_alias: str = "_t",
 ) -> exp.Order:
+    from sqlglot.optimizer.scope import find_all_in_scope
+
+    dup_lower = duplicate_outer_aliases_lower or set()
+
+    def _outer_col(name: str, quoted: bool | None = None) -> exp.Column:
+        table = subquery_alias if name.lower() in dup_lower else None
+        return exp.column(name, table=table, quoted=quoted)
+
     projected_names = set(inner.named_selects)
     projected_by_expr: dict[exp.Expr, tuple[str, bool | None]] = {}
     unqualified_col_selects: set[str] = set()
@@ -186,6 +236,17 @@ def _retarget_outer_order(
         projected_by_expr.pop(dup, None)
 
     has_joins = bool(inner.args.get("joins"))
+    synth_taken = set(taken_names)
+    synth_taken_lower = {name.lower() for name in synth_taken}
+    for col in find_all_in_scope(order, exp.Column):
+        if not col.table and col.name:
+            synth_taken.add(col.name)
+            synth_taken_lower.add(col.name.lower())
+
+    def _new_order_alias() -> str:
+        alias = _find_unique_name_ci(synth_taken, synth_taken_lower, "_o")
+        taken_names.add(alias)
+        return alias
 
     for ordered in order.expressions:
         if not isinstance(ordered, exp.Ordered):
@@ -194,55 +255,78 @@ def _retarget_outer_order(
         if expr is None or expr.is_int:
             continue
 
+        if isinstance(expr, exp.Column) and not expr.table and expr.name in projected_names:
+            continue
+
         matched = projected_by_expr.get(expr)
         if matched is not None:
             alias_name, quoted = matched
-            ordered.set("this", exp.column(alias_name, quoted=quoted))
+            ordered.set("this", _outer_col(alias_name, quoted=quoted))
             continue
 
         if isinstance(expr, exp.Column):
             quoted = expr.this.args.get("quoted") if isinstance(expr.this, exp.Identifier) else None
-            if not expr.table and expr.name in projected_names:
-                continue
             if expr.table and not has_joins and expr.name in unqualified_col_selects:
-                ordered.set("this", exp.column(expr.name, quoted=quoted))
+                ordered.set("this", _outer_col(expr.name, quoted=quoted))
                 continue
             if inner.is_star:
                 if not expr.table:
                     continue
                 if not has_joins:
-                    ordered.set("this", exp.column(expr.name, quoted=quoted))
+                    ordered.set("this", _outer_col(expr.name, quoted=quoted))
                     continue
                 if allow_inner_project:
-                    alias = find_new_name(taken_names, "_o")
-                    taken_names.add(alias)
+                    alias = _new_order_alias()
                     inner.select(exp.alias_(expr.copy(), alias), copy=False)
-                    ordered.set("this", exp.column(alias))
+                    ordered.set("this", _outer_col(alias))
                 continue
             if allow_inner_project:
                 if expr.name not in taken_names:
                     inner.select(expr.copy(), copy=False)
                     taken_names.add(expr.name)
+                    synth_taken.add(expr.name)
+                    synth_taken_lower.add(expr.name.lower())
                     projected_names.add(expr.name)
-                    if expr.table:
-                        ordered.set("this", exp.column(expr.name, quoted=quoted))
+                    if expr.table or expr.name.lower() in dup_lower:
+                        ordered.set("this", _outer_col(expr.name, quoted=quoted))
                 else:
-                    alias = find_new_name(taken_names, "_o")
-                    taken_names.add(alias)
+                    alias = _new_order_alias()
                     inner.select(exp.alias_(expr.copy(), alias), copy=False)
-                    ordered.set("this", exp.column(alias))
+                    ordered.set("this", _outer_col(alias))
             continue
 
-        if not expr.find(exp.Window, exp.AggFunc, exp.Query) and all(
-            not c.table and c.name in projected_names for c in expr.find_all(exp.Column)
-        ):
-            continue
+        if not expr.find(exp.Window, exp.AggFunc, exp.Query):
+            cols = list(find_all_in_scope(expr, exp.Column))
+            retargets: list[tuple[exp.Column, exp.Column]] = []
+            all_projected = True
+            for c in cols:
+                if not c.table and c.name in projected_names:
+                    continue
+                col_match = projected_by_expr.get(c)
+                if col_match is not None:
+                    alias_name, quoted = col_match
+                    retargets.append((c, _outer_col(alias_name, quoted=quoted)))
+                elif (
+                    c.table
+                    and not has_joins
+                    and (c.name in unqualified_col_selects or inner.is_star)
+                ):
+                    quoted = (
+                        c.this.args.get("quoted") if isinstance(c.this, exp.Identifier) else None
+                    )
+                    retargets.append((c, _outer_col(c.name, quoted=quoted)))
+                else:
+                    all_projected = False
+                    break
+            if all_projected:
+                for old_col, new_col in retargets:
+                    old_col.replace(new_col)
+                continue
 
         if allow_inner_project:
-            alias = find_new_name(taken_names, "_o")
-            taken_names.add(alias)
+            alias = _new_order_alias()
             inner.select(exp.alias_(_expand_select_aliases(expr.copy(), inner), alias), copy=False)
-            ordered.set("this", exp.column(alias))
+            ordered.set("this", _outer_col(alias))
 
     return order
 
@@ -259,54 +343,140 @@ def eliminate_distinct_on(expression: exp.Expr) -> exp.Expr:
     Returns:
         The transformed expression.
     """
+    distinct = expression.args.get("distinct") if isinstance(expression, exp.Select) else None
+    distinct_on = distinct.args.get("on") if distinct else None
     if (
         isinstance(expression, exp.Select)
-        and expression.args.get("distinct")
-        and isinstance(expression.args["distinct"].args.get("on"), exp.Tuple)
+        and isinstance(distinct_on, exp.Tuple)
+        and distinct_on.expressions
     ):
-        row_number_window_alias = find_new_name(expression.named_selects, "_row_number")
+        qualify = expression.args.get("qualify")
+        if qualify and qualify.this:
+            expression = eliminate_qualify(expression)
+            if not isinstance(expression, exp.Select):
+                return expression
+        else:
+            expression = expression.copy()
 
+        from sqlglot.optimizer.scope import find_all_in_scope
+
+        orig_selects = list(expression.selects)
         distinct_cols = expression.args["distinct"].pop().args["on"].expressions
-        window = exp.Window(this=exp.RowNumber(), partition_by=distinct_cols)
-
         order: exp.Order | None = expression.args.get("order")
+
+        # Reserve unqualified columns referenced in DISTINCT ON / ORDER BY so synthetic
+        # `_row_number` / `_col` aliases never shadow table columns in outer ORDER BY.
+        clause_col_names: set[str] = set()
+        for clause in (*distinct_cols, *(order.expressions if order else ())):
+            for col in find_all_in_scope(clause, exp.Column):
+                if not col.table and col.name:
+                    clause_col_names.add(col.name)
+
+        existing_names = set(expression.named_selects) | clause_col_names
+        existing_lower = {name.lower() for name in existing_names}
+        row_number_window_alias = _find_unique_name_ci(
+            existing_names, existing_lower, "_row_number"
+        )
+
+        resolved_distinct_cols: list[exp.Expr] = []
+        for col in distinct_cols:
+            ordinal_expr = _resolve_select_ordinal(col, orig_selects)
+            if ordinal_expr is not None:
+                resolved_distinct_cols.append(ordinal_expr)
+            else:
+                resolved_distinct_cols.append(_expand_select_aliases(col.copy(), expression))
+
+        window = exp.Window(this=exp.RowNumber(), partition_by=resolved_distinct_cols)
+
         outer_order: exp.Order | None = order.copy() if order else None
         if order:
-            window.set("order", _expand_select_aliases(order.pop(), expression))
+            window_order = order.pop()
+            for ordered in window_order.expressions:
+                if isinstance(ordered, exp.Ordered) and ordered.this is not None:
+                    ordinal_expr = _resolve_select_ordinal(ordered.this, orig_selects)
+                    if ordinal_expr is not None:
+                        ordered.set("this", ordinal_expr)
+                    else:
+                        ordered.set("this", _expand_select_aliases(ordered.this, expression))
+            window.set("order", window_order)
         else:
-            window.set("order", exp.Order(expressions=[c.copy() for c in distinct_cols]))
+            window.set("order", exp.Order(expressions=[c.copy() for c in resolved_distinct_cols]))
 
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
+        with_ = expression.args.get("with_")
 
         expression.select(exp.alias_(window, row_number_window_alias), copy=False)
 
         # We add aliases to the projections so that we can safely reference them in the outer query
         new_selects: list[exp.Expr] = []
+        has_star = False
         taken_names = {row_number_window_alias}
+        taken_lower = {row_number_window_alias.lower()}
+        synth_reserved = set(taken_names) | clause_col_names
+        synth_reserved_lower = {name.lower() for name in synth_reserved}
         for select in expression.selects[:-1]:
             if select.is_star:
-                new_selects = [exp.Star()]
-                break
+                has_star = True
+                continue
 
-            if not isinstance(select, exp.Alias):
-                alias = find_new_name(taken_names, select.output_name or "_col")
+            if isinstance(select, exp.Alias):
+                orig_alias = select.args.get("alias")
+                out_name = select.output_name
+                if not orig_alias or out_name in taken_names or out_name.lower() in taken_lower:
+                    unique_alias = _find_unique_name_ci(
+                        synth_reserved, synth_reserved_lower, out_name or "_col"
+                    )
+                    taken_names.add(unique_alias)
+                    taken_lower.add(unique_alias.lower())
+                    select.set("alias", exp.to_identifier(unique_alias))
+                    if orig_alias:
+                        new_selects.append(exp.alias_(exp.column(unique_alias), orig_alias.copy()))
+                    else:
+                        new_selects.append(exp.column(unique_alias))
+                    continue
+                taken_names.add(out_name)
+                taken_lower.add(out_name.lower())
+                synth_reserved.add(out_name)
+                synth_reserved_lower.add(out_name.lower())
+                new_selects.append(orig_alias.copy())
+            else:
+                if isinstance(select, exp.Column) and select.output_name:
+                    alias = _find_unique_name_ci(taken_names, taken_lower, select.output_name)
+                    synth_reserved.add(alias)
+                    synth_reserved_lower.add(alias.lower())
+                else:
+                    alias = _find_unique_name_ci(synth_reserved, synth_reserved_lower, "_col")
+                    taken_names.add(alias)
+                    taken_lower.add(alias.lower())
                 quoted: bool | None = (
                     select.this.args.get("quoted") if isinstance(select, exp.Column) else None
                 )
                 select = select.replace(exp.alias_(select, alias, quoted=quoted))
+                new_selects.append(select.args["alias"].copy())
 
-            taken_names.add(select.output_name)
-            new_selects.append(select.args["alias"])
+        if has_star:
+            new_selects = [exp.Star()]
 
+        dup_outer_lower = _duplicate_output_names_lower(new_selects)
         outer = (
             exp.select(*new_selects, copy=False)
             .from_(expression.subquery("_t", copy=False), copy=False)
             .where(exp.column(row_number_window_alias).eq(1), copy=False)
         )
+        if with_:
+            outer.set("with_", with_.pop())
         if limit or offset:
             if outer_order:
-                outer.set("order", _retarget_outer_order(outer_order, expression, taken_names))
+                outer.set(
+                    "order",
+                    _retarget_outer_order(
+                        outer_order,
+                        expression,
+                        taken_names,
+                        duplicate_outer_aliases_lower=dup_outer_lower,
+                    ),
+                )
             if limit:
                 outer.set("limit", limit.pop())
             if offset:
@@ -330,7 +500,10 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
     newly aliased projection is referenced in the QUALIFY clause, it will be replaced by the
     corresponding expression to avoid creating invalid column references.
     """
-    if isinstance(expression, exp.Select) and expression.args.get("qualify"):
+    qualify = expression.args.get("qualify") if isinstance(expression, exp.Select) else None
+    if isinstance(expression, exp.Select) and qualify and qualify.this:
+        from sqlglot.optimizer.scope import find_all_in_scope
+
         parent = expression.parent
         if isinstance(parent, exp.Insert) and isinstance(parent.parent, exp.MultitableInserts):
             # A FROM-first multi-table INSERT branch shares its parent's FROM, so it can't be wrapped
@@ -338,59 +511,281 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
                 "QUALIFY is not supported in a FROM-first multi-table INSERT branch"
             )
 
+        expression = expression.copy()
+
         distinct = expression.args.get("distinct")
+        distinct_on = distinct.args.get("on") if distinct else None
         order = expression.args.get("order")
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
-
-        taken = set(expression.named_selects)
-        for select in expression.selects:
-            if not select.alias_or_name:
-                alias = find_new_name(taken, "_c")
-                select.replace(exp.alias_(select, alias))
-                taken.add(alias)
-
-        def _select_alias_or_name(select: exp.Expr) -> str | exp.Column:
-            alias_or_name = select.alias_or_name
-            identifier = select.args.get("alias") or select.this
-            if isinstance(identifier, exp.Identifier):
-                return exp.column(alias_or_name, quoted=identifier.args.get("quoted"))
-            return alias_or_name
-
-        outer_selects = exp.select(*map(_select_alias_or_name, expression.selects))
+        with_ = expression.args.get("with_")
         qualify_filters: exp.Expr = expression.args["qualify"].pop().this
-        expression_by_alias: dict[str, exp.Expr] = {
-            select.alias: select.this
-            for select in expression.selects
-            if isinstance(select, exp.Alias)
+
+        taken: set[str] = {
+            s.alias_or_name
+            for s in expression.selects
+            if isinstance(s, (exp.Alias, exp.Column)) and not s.is_star and s.alias_or_name
+        }
+        seen_names: set[str] = set()
+        seen_lower: set[str] = set()
+        taken_lower: set[str] = {name.lower() for name in taken}
+
+        # Reserve unqualified column names from QUALIFY / ORDER BY / DISTINCT ON before assigning
+        # synthetic aliases (`_c`, `_w`, `_a`, `_q`, `_d`, `_o`) so they never shadow table cols.
+        synth_reserved = set(taken)
+        synth_reserved_lower = set(taken_lower)
+        for clause in (
+            qualify_filters,
+            order,
+            distinct_on if isinstance(distinct_on, exp.Tuple) else None,
+        ):
+            if clause is not None:
+                for col in find_all_in_scope(clause, exp.Column):
+                    if not col.table and col.name:
+                        synth_reserved.add(col.name)
+                        synth_reserved_lower.add(col.name.lower())
+
+        outer_select_exprs: list[exp.Expr] = []
+        has_star = False
+        for select in list(expression.selects):
+            if select.is_star:
+                has_star = True
+                continue
+
+            if isinstance(select, (exp.Alias, exp.Column)):
+                orig_name = select.alias_or_name
+                identifier = select.args.get("alias") or select.this
+                quoted = (
+                    identifier.args.get("quoted")
+                    if isinstance(identifier, exp.Identifier)
+                    else None
+                )
+                if (
+                    orig_name
+                    and orig_name not in seen_names
+                    and orig_name.lower() not in seen_lower
+                ):
+                    seen_names.add(orig_name)
+                    seen_lower.add(orig_name.lower())
+                    outer_select_exprs.append(exp.column(orig_name, quoted=quoted))
+                else:
+                    unique_alias = _find_unique_name_ci(
+                        synth_reserved, synth_reserved_lower, orig_name or "_c"
+                    )
+                    taken.add(unique_alias)
+                    taken_lower.add(unique_alias.lower())
+                    seen_names.add(unique_alias)
+                    seen_lower.add(unique_alias.lower())
+                    if isinstance(select, exp.Alias):
+                        orig_alias = select.args.get("alias")
+                        select.set("alias", exp.to_identifier(unique_alias))
+                        if orig_alias:
+                            outer_select_exprs.append(
+                                exp.alias_(exp.column(unique_alias), orig_alias.copy())
+                            )
+                        else:
+                            outer_select_exprs.append(exp.column(unique_alias))
+                    else:
+                        select.replace(exp.alias_(select, unique_alias))
+                        if orig_name:
+                            outer_select_exprs.append(
+                                exp.alias_(
+                                    exp.column(unique_alias),
+                                    exp.to_identifier(orig_name, quoted=quoted),
+                                )
+                            )
+                        else:
+                            outer_select_exprs.append(exp.column(unique_alias))
+            else:
+                alias = _find_unique_name_ci(synth_reserved, synth_reserved_lower, "_c")
+                taken.add(alias)
+                taken_lower.add(alias.lower())
+                seen_names.add(alias)
+                seen_lower.add(alias.lower())
+                select.replace(exp.alias_(select, alias))
+                outer_select_exprs.append(exp.column(alias))
+
+        if has_star:
+            outer_select_exprs = [exp.Star()]
+
+        dup_outer_lower = _duplicate_output_names_lower(outer_select_exprs)
+        outer_selects = exp.select(*outer_select_exprs, copy=False)
+
+        orig_alias_map: dict[str, exp.Expr] = {
+            s.alias: s.this for s in expression.selects if isinstance(s, exp.Alias) and s.alias
         }
 
-        select_candidates = (exp.Window,) if expression.is_star else (exp.Window, exp.Column)
-        for select_candidate in list(qualify_filters.find_all(*select_candidates)):
-            if isinstance(select_candidate, exp.Window):
-                if expression_by_alias:
-                    for column in select_candidate.find_all(exp.Column):
-                        expr = expression_by_alias.get(column.name)
-                        if expr:
-                            column.replace(expr)
+        projected_names: set[str] = set(seen_names)
+        projected_by_expr: dict[exp.Expr, tuple[str, bool | None]] = {}
+        unqualified_col_selects: set[str] = set()
+        ambiguous_exprs: set[exp.Expr] = set()
+        for select in expression.selects:
+            if select.is_star:
+                continue
+            name = select.alias_or_name
+            if not name:
+                continue
+            unaliased = select.unalias()
+            ident = select.args.get("alias") or select.this
+            quoted = ident.args.get("quoted") if isinstance(ident, exp.Identifier) else None
+            if isinstance(unaliased, exp.Column) and not unaliased.table and unaliased.name == name:
+                unqualified_col_selects.add(name)
+            if unaliased in projected_by_expr:
+                ambiguous_exprs.add(unaliased)
+            else:
+                projected_by_expr[unaliased] = (name, quoted)
+        for dup in ambiguous_exprs:
+            projected_by_expr.pop(dup, None)
 
-                alias = find_new_name(expression.named_selects, "_w")
-                expression.select(exp.alias_(select_candidate, alias), copy=False)
-                taken.add(alias)
-                column = exp.column(alias)
+        has_joins = bool(expression.args.get("joins"))
 
-                if isinstance(select_candidate.parent, exp.Qualify):
-                    qualify_filters = column
-                else:
-                    select_candidate.replace(column)
-            elif select_candidate.name not in expression.named_selects and not (
-                select_candidate.find_ancestor(exp.Window)
+        def _project_expr(expr_to_project: exp.Expr, prefix: str) -> exp.Column:
+            alias = _find_unique_name_ci(synth_reserved, synth_reserved_lower, prefix)
+            taken.add(alias)
+            taken_lower.add(alias.lower())
+            expression.select(exp.alias_(expr_to_project, alias), copy=False)
+            projected_names.add(alias)
+            return exp.column(alias)
+
+        # 1. Project top-level window functions in QUALIFY into the inner subquery
+        for window in [
+            w
+            for w in find_all_in_scope(qualify_filters, exp.Window)
+            if not w.find_ancestor(exp.Window)
+        ]:
+            expanded_window = _expand_select_aliases(window.copy(), expression, orig_alias_map)
+            col = _project_expr(expanded_window, "_w")
+            if window is qualify_filters:
+                qualify_filters = col
+            else:
+                window.replace(col)
+
+        # 2. Project non-window aggregate functions in QUALIFY into the inner subquery
+        for agg in [
+            a
+            for a in find_all_in_scope(qualify_filters, exp.AggFunc)
+            if not a.find_ancestor(exp.AggFunc, exp.Window)
+        ]:
+            matched = projected_by_expr.get(agg)
+            if matched is not None:
+                alias_name, quoted = matched
+                col = exp.column(alias_name, quoted=quoted)
+            else:
+                expanded_agg = _expand_select_aliases(agg.copy(), expression, orig_alias_map)
+                col = _project_expr(expanded_agg, "_a")
+            if agg is qualify_filters:
+                qualify_filters = col
+            else:
+                agg.replace(col)
+
+        # 3. Project/retarget columns remaining in QUALIFY outside child scopes
+        for col in list(find_all_in_scope(qualify_filters, exp.Column)):
+            if not col.table:
+                if col.name in projected_names or expression.is_star:
+                    continue
+                expression.select(col.copy(), copy=False)
+                taken.add(col.name)
+                taken_lower.add(col.name.lower())
+                synth_reserved.add(col.name)
+                synth_reserved_lower.add(col.name.lower())
+                projected_names.add(col.name)
+                continue
+
+            matched = projected_by_expr.get(col)
+            if matched is not None:
+                alias_name, quoted = matched
+                replacement = exp.column(alias_name, quoted=quoted)
+            elif not has_joins and (col.name in unqualified_col_selects or expression.is_star):
+                quoted = (
+                    col.this.args.get("quoted") if isinstance(col.this, exp.Identifier) else None
+                )
+                replacement = exp.column(col.name, quoted=quoted)
+            elif (
+                not expression.is_star
+                and col.name not in taken
+                and col.name.lower() not in taken_lower
             ):
-                # A column that is only read by a window function is computed by the window
-                # itself, so projecting it in the subquery is redundant and can even produce
-                # invalid SQL, e.g. when the query is grouped
-                expression.select(select_candidate.copy(), copy=False)
-                taken.add(select_candidate.name)
+                quoted = (
+                    col.this.args.get("quoted") if isinstance(col.this, exp.Identifier) else None
+                )
+                expression.select(col.copy(), copy=False)
+                taken.add(col.name)
+                taken_lower.add(col.name.lower())
+                synth_reserved.add(col.name)
+                synth_reserved_lower.add(col.name.lower())
+                projected_names.add(col.name)
+                projected_by_expr[col.copy()] = (col.name, quoted)
+                replacement = exp.column(col.name, quoted=quoted)
+            else:
+                col_copy = col.copy()
+                replacement = _project_expr(col_copy, "_q")
+                projected_by_expr[col_copy] = (replacement.name, None)
+
+            if col is qualify_filters:
+                qualify_filters = replacement
+            else:
+                col.replace(replacement)
+
+        def _outer_col_q(name: str, quoted: bool | None = None) -> exp.Column:
+            table = "_t" if name.lower() in dup_outer_lower else None
+            return exp.column(name, table=table, quoted=quoted)
+
+        if isinstance(distinct_on, exp.Tuple):
+            for on_expr in list(distinct_on.expressions):
+                if on_expr.is_int:
+                    continue
+                if (
+                    isinstance(on_expr, exp.Column)
+                    and not on_expr.table
+                    and (on_expr.name in projected_names or expression.is_star)
+                ):
+                    continue
+                matched = projected_by_expr.get(on_expr)
+                if matched is not None:
+                    alias_name, quoted = matched
+                    on_expr.replace(_outer_col_q(alias_name, quoted=quoted))
+                elif isinstance(on_expr, exp.Column):
+                    quoted = (
+                        on_expr.this.args.get("quoted")
+                        if isinstance(on_expr.this, exp.Identifier)
+                        else None
+                    )
+                    if (
+                        on_expr.table
+                        and not has_joins
+                        and (on_expr.name in unqualified_col_selects or expression.is_star)
+                    ):
+                        on_expr.replace(_outer_col_q(on_expr.name, quoted=quoted))
+                    elif (
+                        not expression.is_star
+                        and on_expr.name not in taken
+                        and on_expr.name.lower() not in taken_lower
+                    ):
+                        expression.select(on_expr.copy(), copy=False)
+                        taken.add(on_expr.name)
+                        taken_lower.add(on_expr.name.lower())
+                        synth_reserved.add(on_expr.name)
+                        synth_reserved_lower.add(on_expr.name.lower())
+                        projected_names.add(on_expr.name)
+                        projected_by_expr[on_expr.copy()] = (on_expr.name, quoted)
+                        if on_expr.table or on_expr.name.lower() in dup_outer_lower:
+                            on_expr.replace(_outer_col_q(on_expr.name, quoted=quoted))
+                    else:
+                        on_copy = on_expr.copy()
+                        replacement = _project_expr(on_copy, "_d")
+                        projected_by_expr[on_copy] = (replacement.name, None)
+                        on_expr.replace(_outer_col_q(replacement.name))
+                elif not (
+                    not on_expr.find(exp.Window, exp.AggFunc, exp.Query)
+                    and all(
+                        not c.table and (c.name in projected_names or expression.is_star)
+                        for c in find_all_in_scope(on_expr, exp.Column)
+                    )
+                ):
+                    expanded_on = _expand_select_aliases(on_expr.copy(), expression, orig_alias_map)
+                    replacement = _project_expr(expanded_on, "_d")
+                    projected_by_expr[on_expr.copy()] = (replacement.name, None)
+                    on_expr.replace(_outer_col_q(replacement.name))
 
         if distinct:
             outer_selects.set("distinct", distinct.pop())
@@ -398,13 +793,19 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
             outer_selects.set(
                 "order",
                 _retarget_outer_order(
-                    order.pop(), expression, taken, allow_inner_project=not bool(distinct)
+                    order.pop(),
+                    expression,
+                    taken,
+                    allow_inner_project=not bool(distinct) or isinstance(distinct_on, exp.Tuple),
+                    duplicate_outer_aliases_lower=dup_outer_lower,
                 ),
             )
         if limit:
             outer_selects.set("limit", limit.pop())
         if offset:
             outer_selects.set("offset", offset.pop())
+        if with_:
+            outer_selects.set("with_", with_.pop())
 
         return outer_selects.from_(expression.subquery(alias="_t", copy=False), copy=False).where(
             qualify_filters, copy=False
