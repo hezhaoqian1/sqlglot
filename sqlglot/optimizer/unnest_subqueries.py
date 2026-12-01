@@ -4,10 +4,10 @@ from sqlglot import exp
 from sqlglot.helper import name_sequence
 from sqlglot.optimizer.scope import Scope, ScopeType, find_in_scope, traverse_scope
 from sqlglot.optimizer.helpers import (
+    has_unqualified_correlated_column,
     is_auto_grouping_element,
     is_implicit_group_by_all,
     projection_has_aggregate,
-    unqualified_tvf_columns,
 )
 from sqlglot._typing import E
 
@@ -72,7 +72,7 @@ def unnest_subqueries(expression: E) -> E:
                 # An ungrouped aggregate can produce a row even when the joined input is empty.
                 continue
 
-        if _has_unqualified_tvf_correlation(scope):
+        if has_unqualified_correlated_column(scope):
             continue
 
         if scope.external_columns:
@@ -83,17 +83,6 @@ def unnest_subqueries(expression: E) -> E:
             unnest(select, parent, next_alias_name)
 
     return expression
-
-
-def _has_unqualified_tvf_correlation(scope: Scope) -> bool:
-    return bool(
-        unqualified_tvf_columns(scope)
-        or any(
-            child.can_be_correlated and unqualified_tvf_columns(child)
-            for child in scope.traverse()
-            if child is not scope
-        )
-    )
 
 
 def unnest(select, parent_select, next_alias_name):
@@ -459,7 +448,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
     # for all external columns in the where statement, find the relevant predicate
     # keys to convert it into a join
     for column in external_columns:
-        if column.find_ancestor(exp.Where) is not where:
+        if not column.table or column.find_ancestor(exp.Where) is not where:
             return
 
         # The predicate is replaced with TRUE below, which is only sound if its result flows

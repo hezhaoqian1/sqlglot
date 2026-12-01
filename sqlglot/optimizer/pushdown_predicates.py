@@ -8,6 +8,7 @@ from sqlglot import Dialect, Schema, exp
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
+    has_unqualified_column,
     is_comma_join,
     projection_has_aggregate,
 )
@@ -508,6 +509,8 @@ def nodes_for_predicate(
     if predicate.find(*exp.NONDETERMINISTIC_FUNCTIONS):
         return {}
     nodes: dict[str, exp.Expr] = {}
+    if has_unqualified_column(predicate):
+        return {}
     columns, has_subquery = _predicate_columns(predicate)
     tables = {c.table for c in columns if c.table}
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)

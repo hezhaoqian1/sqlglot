@@ -6,11 +6,22 @@ import typing as t
 from collections import Counter
 
 from sqlglot import alias, exp
-from sqlglot.dialects.dialect import AliasPrecedence, Dialect, DialectType, UsingColumnOrder
+from sqlglot.dialects.dialect import (
+    AliasPrecedence,
+    Dialect,
+    DialectType,
+    NormalizationStrategy,
+    UsingColumnOrder,
+)
 from sqlglot.errors import OptimizeError, highlight_sql
 from sqlglot.helper import tsort
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.helpers import is_comma_join, is_implicit_group_by_all, is_lambda_param
+from sqlglot.optimizer.helpers import (
+    SHADOWED_OUTER_META,
+    is_comma_join,
+    is_implicit_group_by_all,
+    is_lambda_param,
+)
 from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import (
     Scope,
@@ -96,6 +107,10 @@ def qualify_columns(
         is_select = isinstance(scope_expression, exp.Select)
 
         _separate_pseudocolumns(scope, pseudocolumns)
+
+        for node in scope.walk():
+            if isinstance(node, exp.Column) and node.meta_get(SHADOWED_OUTER_META):
+                node.meta.pop(SHADOWED_OUTER_META, None)
 
         resolver = Resolver(scope, schema)
 
@@ -185,15 +200,27 @@ def qualify_columns(
     return expression
 
 
+def _is_valid_shadowed_outer(column: exp.Column, scope: Scope) -> bool:
+    return bool(
+        column.meta_get(SHADOWED_OUTER_META)
+        and (scope.can_be_correlated or id(column) not in scope.column_index)
+    )
+
+
 def validate_qualify_columns(expression: E, sql: str | None = None) -> E:
     """Raise an `OptimizeError` if any columns aren't qualified"""
     all_unqualified_columns = []
     for scope in traverse_scope(expression):
         if isinstance(scope.expression, exp.Select):
-            unqualified_columns = scope.unqualified_columns
+            unqualified_columns = [
+                c for c in scope.unqualified_columns if not _is_valid_shadowed_outer(c, scope)
+            ]
+            external_columns = [
+                c for c in scope.external_columns if not _is_valid_shadowed_outer(c, scope)
+            ]
 
-            if scope.external_columns and not scope.is_correlated_subquery and not scope.pivots:
-                column = scope.external_columns[0]
+            if external_columns and not scope.is_correlated_subquery and not scope.pivots:
+                column = external_columns[0]
                 for_table = f" for table: '{column.table}'" if column.table else ""
                 line = column.this.meta_get("line")
                 col = column.this.meta_get("col")
@@ -424,7 +451,11 @@ def _expand_using(
                 columns_to_expand.append((col, tvf_node))
 
         for column, tvf_table in columns_to_expand:
-            if not column.table and (groups := column_tables.get(column.name)):
+            if (
+                not column.table
+                and not column.meta_get(SHADOWED_OUTER_META)
+                and (groups := column_tables.get(column.name))
+            ):
                 coalesce_tables: Iterable[str] | None = None
                 join_context = resolver._get_column_join_context(tvf_table or column)
                 if join_context is not None:
@@ -653,11 +684,17 @@ def _expand_alias_refs(
                     table = outer_table
                 elif has_outer:
                     skip_replace = True
+                    _mark_shadowed_outer(column, dialect)
 
             if table and (not alias_expr or skip_replace or prefer_column):
                 column.set("table", table)
                 replaced = True
-            elif not column.table and alias_expr and not skip_replace:
+            elif (
+                not column.table
+                and not column.meta_get(SHADOWED_OUTER_META)
+                and alias_expr
+                and not skip_replace
+            ):
                 # For queries like SELECT x + 1 AS y FROM read_parquet('f') WHERE y > 1, we can't
                 # determine whether y in y > 1 refers to the alias or a source column, so we bail
                 if resolver.has_unknown_sources:
@@ -1424,6 +1461,8 @@ def _convert_columns_to_dots(
                     return True
         return False
 
+    column_scope_map: dict[int, Scope] | None = None
+
     for column in itertools.chain(scope.columns, scope.stars):
         if isinstance(column, exp.Dot):
             continue
@@ -1550,6 +1589,8 @@ def _convert_columns_to_dots(
                 if is_star
                 else (root_resolver or resolver,)
             )
+            shadowing_sources: set[str] | None = None
+            is_shadowed = False
             for source_resolver in resolvers:
                 selected_sources = source_resolver.scope.selected_sources
                 if not column.db and column.table in selected_sources:
@@ -1589,10 +1630,33 @@ def _convert_columns_to_dots(
                         )
                     ):
                         column_table = None
+                    elif not was_qualified:
+                        if source_resolver is not resolver:
+                            if shadowing_sources and column_table.name in shadowing_sources:
+                                is_shadowed = True
+                        elif id(column) not in scope.column_index:
+                            if column_scope_map is None:
+                                column_scope_map = _build_column_scope_map(scope)
+                            is_shadowed = column_table.name in _get_shadowing_sources(
+                                scope, column, column_scope_map
+                            )
                     break
+
+                if shadowing_sources is None:
+                    shadowing_sources = set()
+                    if id(column) not in scope.column_index:
+                        if column_scope_map is None:
+                            column_scope_map = _build_column_scope_map(scope)
+                        shadowing_sources.update(
+                            _get_shadowing_sources(scope, column, column_scope_map)
+                        )
+                shadowing_sources.update(_scope_source_names(source_resolver.scope))
 
             if column_table:
                 converted = True
+                column_table_name = (
+                    column_table.name if isinstance(column_table, exp.Identifier) else column_table
+                )
 
                 # The column becomes the root of the Dots, so other scopes' references to it,
                 # e.g. a correlated subquery's, stay in the tree
@@ -1601,13 +1665,26 @@ def _convert_columns_to_dots(
                 column.set("catalog", None)
                 column.set("db", None)
                 column.set("this", root)
-                column.set("table", exp.to_identifier(column_table))
+                column.set("table", None if is_shadowed else exp.to_identifier(column_table))
 
                 if dot_parts:
                     # Remove the actual column parts from the rest of dot parts
                     column.meta["dot_parts"] = dot_parts[2 if was_qualified else 1 :]
 
                 placeholder.replace(column)
+                if is_shadowed:
+                    _mark_shadowed_outer(column, resolver.dialect)
+                    if is_star and resolver.dialect.SUPPORTS_STRUCT_STAR_EXPANSION:
+                        col_type = _resolve_column_type(
+                            source_resolver.schema,
+                            source_resolver.scope.sources.get(column_table_name),
+                            root.name,
+                            alias_cols=_get_source_alias_columns(
+                                source_resolver.scope, column_table_name
+                            ),
+                        )
+                        if col_type:
+                            column.type = col_type.copy()
 
     if converted:
         # We want to re-aggregate the converted columns, otherwise they'd be skipped in
@@ -1718,21 +1795,86 @@ def _agg_references_local_source(agg: exp.Expr, scope: Scope, resolver: Resolver
     return False
 
 
+def _scope_source_names(scope: Scope) -> set[str]:
+    names = {name for name, _ in scope.references if name}
+    if scope.pivots:
+        names.update(pivot.alias for pivot in scope.pivots if pivot.alias)
+    return names
+
+
+def _build_column_scope_map(scope: Scope) -> dict[int, Scope]:
+    mapping: dict[int, Scope] = {}
+    for inner in scope.traverse():
+        if inner is not scope:
+            for col_id in inner.column_index:
+                mapping[col_id] = inner
+    return mapping
+
+
+def _mark_shadowed_outer(column: exp.Column, dialect: Dialect) -> None:
+    column.meta[SHADOWED_OUTER_META] = True
+    if not dialect.CYCLIC_SELF_ALIAS_SHADOWS_OUTER:
+        return
+
+    node: exp.Expr = column
+    while isinstance(node.parent, exp.Paren) or (
+        isinstance(node.parent, exp.Dot) and node.parent.this is node
+    ):
+        node = node.parent
+
+    parent = node.parent
+    if (
+        isinstance(parent, exp.Alias)
+        and parent.this is node
+        and isinstance(parent.parent, exp.Select)
+    ):
+        alias_name = parent.alias
+        col_name = column.name
+        out_name = node.output_name
+        if dialect.NORMALIZATION_STRATEGY == NormalizationStrategy.CASE_INSENSITIVE:
+            matches = alias_name.lower() == col_name.lower() == out_name.lower()
+        else:
+            matches = alias_name == col_name == out_name
+        if matches:
+            parent.replace(node)
+
+
+def _get_shadowing_sources(
+    scope: Scope,
+    column: exp.Column,
+    column_scope_map: dict[int, Scope] | None = None,
+) -> set[str]:
+    if id(column) in scope.column_index:
+        return set()
+
+    if column_scope_map is not None:
+        column_scope = column_scope_map.get(id(column))
+    else:
+        column_scope = next(
+            (
+                inner
+                for inner in scope.traverse()
+                if inner is not scope and id(column) in inner.column_index
+            ),
+            None,
+        )
+
+    shadowing: set[str] = set()
+    while column_scope is not None and column_scope is not scope:
+        shadowing.update(_scope_source_names(column_scope))
+        column_scope = column_scope.parent
+    return shadowing
+
+
 def _resolve_outer_column(
     column: exp.Column, resolver: Resolver, *, stop_on_unknown: bool = False
 ) -> tuple[exp.Identifier | None, bool]:
     column_name = column.name
     scope = resolver.scope
-    shadowing_sources = set(scope.selected_sources)
+    shadowing_sources = _scope_source_names(scope)
 
     # Correlated columns can reach this scope from a descendant with shadowing aliases.
-    if id(column) not in scope.column_index:
-        column_scope: Scope | None = next(
-            (inner for inner in scope.traverse() if id(column) in inner.column_index), None
-        )
-        while column_scope and column_scope is not scope:
-            shadowing_sources.update(column_scope.selected_sources)
-            column_scope = column_scope.parent
+    shadowing_sources.update(_get_shadowing_sources(scope, column))
 
     for outer_resolver in resolver.outer_resolvers():
         source_columns = outer_resolver._get_all_source_columns()
@@ -1756,6 +1898,7 @@ def _resolve_outer_column(
 
         scope = outer_resolver.scope
         shadowing_sources.update(source_columns)
+        shadowing_sources.update(_scope_source_names(scope))
 
     return None, False
 
@@ -1851,6 +1994,16 @@ def _qualify_columns(
             for col_id in inner.column_index:
                 udtf_column_sources[col_id] = udtf.lateral_sources
 
+    column_scope_map: dict[int, Scope] | None = None
+
+    def _is_shadowed_in_descendant(col: exp.Column, table_name: str) -> bool:
+        nonlocal column_scope_map
+        if id(col) in scope.column_index:
+            return False
+        if column_scope_map is None:
+            column_scope_map = _build_column_scope_map(scope)
+        return table_name in _get_shadowing_sources(scope, col, column_scope_map)
+
     for column in scope.columns:
         column_table = column.table
         column_name = column.name
@@ -1887,6 +2040,9 @@ def _qualify_columns(
                 raise OptimizeError(f"Unknown column: {column_name}")
 
         if not column_table:
+            if column.meta_get(SHADOWED_OUTER_META):
+                continue
+
             if scope.pivots and not column.find_ancestor(exp.Pivot):
                 if resolver.dialect.TABLE_ALIASES_SHADOW_COLUMN_NAMES and any(
                     pivot.alias == column_name for pivot in scope.pivots
@@ -1896,7 +2052,11 @@ def _qualify_columns(
 
                 # If the column is under the Pivot expression, we need to qualify it
                 # using the name of the pivoted source instead of the pivot's alias
-                column.set("table", exp.to_identifier(scope.pivots[-1].alias))
+                pivot_alias = scope.pivots[-1].alias
+                if pivot_alias and _is_shadowed_in_descendant(column, pivot_alias):
+                    _mark_shadowed_outer(column, resolver.dialect)
+                else:
+                    column.set("table", exp.to_identifier(pivot_alias))
                 continue
 
             # column_table can be a '' because bigquery unnest has no table alias
@@ -1924,7 +2084,10 @@ def _qualify_columns(
             )
 
             if table:
-                column.set("table", table)
+                if _is_shadowed_in_descendant(column, table.name):
+                    _mark_shadowed_outer(column, resolver.dialect)
+                else:
+                    column.set("table", table)
             elif scope.can_be_correlated and has_unknown:
                 raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
             elif (
@@ -1934,13 +2097,15 @@ def _qualify_columns(
                 in (lateral_sources if lateral_sources is not None else scope.selected_sources)
                 and not has_unknown
             ):
-                outer_table = (
-                    _get_outer_column_table(column, resolver)
+                outer_table, has_outer = (
+                    _resolve_outer_column(column, resolver)
                     if resolver.dialect.OUTER_COLUMNS_SHADOW_TABLE_ALIASES
-                    else None
+                    else (None, False)
                 )
                 if outer_table:
                     column.set("table", outer_table)
+                elif has_outer:
+                    _mark_shadowed_outer(column, resolver.dialect)
                 else:
                     # BigQuery and Postgres allow tables to be referenced as columns, treating them as structs/records
                     scope.replace(column, exp.TableColumn(this=column.this))
@@ -2034,7 +2199,8 @@ def _expand_stars(
                 for unannotated_scope in unannotated_scopes:
                     annotator.annotate_scope(unannotated_scope)
                 unannotated_scopes.clear()
-                annotator.annotate_expression(struct_star.this, scope)
+                if not struct_star.this.type or struct_star.this.is_type(exp.DType.UNKNOWN):
+                    annotator.annotate_expression(struct_star.this, scope)
 
     scope_expression = scope.expression
 

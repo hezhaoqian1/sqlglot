@@ -727,6 +727,13 @@ class Dialect(metaclass=_Dialect):
         SELECT (SELECT x FROM (SELECT 1 AS y) AS x) FROM (SELECT 2 AS x) AS t
     """
 
+    CYCLIC_SELF_ALIAS_SHADOWS_OUTER = False
+    """
+    Whether aliasing an unqualified outer column projection to its own name (e.g. `SELECT v AS v`)
+    triggers a cyclic lateral alias error because the dialect resolves bare names against same-level
+    SELECT aliases before outer scopes (e.g. DuckDB).
+    """
+
     SUPPORTS_STRUCT_STAR_EXPANSION = False
     """
     Whether the dialect supports expanding struct fields using star notation (e.g., struct_col.*).

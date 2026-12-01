@@ -240,6 +240,7 @@ def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
         or join.args.get("using")
         or join.args.get("nearest")
         or _is_correlated_join_source(join)
+        or has_unqualified_column(join.args.get("on"))
         or (is_comma_join(join) and comma_join_has_tighter_follower(join))
         or not join.alias_or_name
         for join in joins

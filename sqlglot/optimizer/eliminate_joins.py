@@ -7,8 +7,10 @@ from sqlglot import Schema, expressions as exp
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
+    has_unqualified_correlated_column,
     is_auto_grouping_element,
     is_comma_join,
+    unqualified_having_or_qualify_columns,
     unqualified_tvf_columns,
 )
 from sqlglot.optimizer.normalize import normalized
@@ -125,6 +127,8 @@ def eliminate_joins(
             scope.unqualified_columns
             or scope.scans_all_subscope_columns
             or unqualified_tvf_columns(scope)
+            or has_unqualified_correlated_column(scope, include_self=False)
+            or (scope.can_be_correlated and unqualified_having_or_qualify_columns(scope))
         ):
             continue
 
@@ -276,7 +280,9 @@ def _join_is_used(scope: Scope, join: exp.Join, alias: str, inner_source: Scope)
         stack.extend(child.udtf_scopes)
         stack.extend(d for d in child.derived_table_scopes if d is not inner_source)
 
-        if child.can_be_correlated and unqualified_tvf_columns(child):
+        if child.can_be_correlated and (
+            unqualified_tvf_columns(child) or unqualified_having_or_qualify_columns(child)
+        ):
             return True
 
         if (
