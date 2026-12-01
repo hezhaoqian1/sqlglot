@@ -154,6 +154,20 @@ def _is_pure_mul_chain(node: exp.Expr) -> bool:
     return True
 
 
+def _is_float_regroup(parent: exp.Expr, this: exp.Binary, dialect: DialectType) -> bool:
+    if parent.is_type(*exp.DataType.FLOAT_TYPES) or this.is_type(*exp.DataType.FLOAT_TYPES):
+        return True
+    resolved = Dialect.get_or_raise(dialect)
+    if not resolved.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY:
+        return True
+    if type(resolved) is not Dialect:
+        return not (
+            parent.is_type(*exp.DataType.INTEGER_TYPES)
+            and this.is_type(*exp.DataType.INTEGER_TYPES)
+        )
+    return False
+
+
 def simplify_parens(expression: exp.Expr, dialect: DialectType) -> exp.Expr:
     if not isinstance(expression, exp.Paren):
         return expression
@@ -189,12 +203,19 @@ def simplify_parens(expression: exp.Expr, dialect: DialectType) -> exp.Expr:
         not isinstance(parent, (exp.Condition, exp.Binary))
         or isinstance(parent, exp.Paren)
         or not isinstance(this, exp.Binary)
-        or (isinstance(this, exp.Add) and isinstance(parent, exp.Add))
+        or (
+            isinstance(this, exp.Add)
+            and isinstance(parent, exp.Add)
+            and (parent.this is expression or not _is_float_regroup(parent, this, dialect))
+        )
         or (
             isinstance(this, exp.Mul)
             and isinstance(parent, exp.Mul)
             # a left operand never regroups when unwrapped; a right operand does unless pure Mul
-            and (parent.this is expression or _is_pure_mul_chain(this.this))
+            and (
+                parent.this is expression
+                or (_is_pure_mul_chain(this.this) and not _is_float_regroup(parent, this, dialect))
+            )
         )
         or (isinstance(this, exp.Mul) and isinstance(parent, (exp.Add, exp.Sub)))
     ):
@@ -348,9 +369,14 @@ def _parenthesize_nested_connector(expression: exp.Expr, parent: exp.Expr | None
 
 
 def always_true(expression: object) -> bool:
-    return (isinstance(expression, exp.Boolean) and expression.this) or (
-        isinstance(expression, exp.Literal) and expression.is_number and not is_zero(expression)
-    )
+    if isinstance(expression, exp.Boolean):
+        return bool(expression.this)
+    if isinstance(expression, exp.Literal) and expression.is_number:
+        val = expression.to_py()
+        if val == 0:
+            return False
+        return expression.is_int or float(val) != 0.0
+    return False
 
 
 def always_false(expression: object) -> bool:
@@ -715,11 +741,13 @@ class Simplifier:
             schema=ensure_schema(None, dialect=self.dialect), overwrite_types=False
         )
 
-    # Value ranges for byte-sized signed/unsigned integers
+    # Value ranges for byte-sized and 64-bit signed/unsigned integers
     TINYINT_MIN: t.ClassVar = -128
     TINYINT_MAX: t.ClassVar = 127
     UTINYINT_MIN: t.ClassVar = 0
     UTINYINT_MAX: t.ClassVar = 255
+    BIGINT_MIN: t.ClassVar = -(2**63)
+    BIGINT_MAX: t.ClassVar = 2**63 - 1
 
     COMPLEMENT_COMPARISONS: t.ClassVar = {
         exp.LT: exp.GTE,
@@ -1153,6 +1181,19 @@ class Simplifier:
             l: t.Any
             r: t.Any
             if lr.is_number and rr.is_number:
+                if (
+                    ll.is_type(*exp.DataType.FLOAT_TYPES)
+                    or not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+                    or (
+                        type(self.dialect) is not Dialect
+                        and (
+                            not lr.is_int
+                            or not rr.is_int
+                            or not ll.is_type(*exp.DataType.INTEGER_TYPES)
+                        )
+                    )
+                ):
+                    return None
                 l = lr.to_py()
                 r = rr.to_py()
             elif lr.is_string and rr.is_string:
@@ -1422,6 +1463,14 @@ class Simplifier:
 
             if r.is_number and (
                 var.is_string
+                or not const.is_int
+                or not r.is_int
+                or var.is_type(*exp.DataType.FLOAT_TYPES)
+                or l.is_type(*exp.DataType.FLOAT_TYPES)
+                or (
+                    type(self.dialect) is not Dialect
+                    and not var.is_type(*exp.DataType.INTEGER_TYPES)
+                )
                 or (var.type and not var.is_type(*exp.DataType.NUMERIC_TYPES, exp.DType.UNKNOWN))
             ):
                 return expression
@@ -1448,10 +1497,27 @@ class Simplifier:
     def _is_inverse_date_op(self, expression: exp.Expr) -> TypeIs[exp.IntervalOp]:
         return type(expression) in self.INVERSE_DATE_OPS
 
+    def _is_non_associative_arithmetic(self, expression: exp.Binary) -> bool:
+        if (
+            expression.is_type(*exp.DataType.FLOAT_TYPES)
+            or not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+        ):
+            return True
+        if type(self.dialect) is not Dialect:
+            return not expression.is_type(*exp.DataType.INTEGER_TYPES, *exp.DataType.TEMPORAL_TYPES)
+        return False
+
     @annotate_types_on_change
     @catch(OverflowError, ValueError)
     def simplify_literals(self, expression: exp.Expr, root: bool = True) -> exp.Expr:
         if isinstance(expression, exp.Binary) and not isinstance(expression, exp.Connector):
+            if isinstance(expression, (exp.Add, exp.Mul)) and self._is_non_associative_arithmetic(
+                expression
+            ):
+                return (
+                    self._simplify_binary(expression, expression.left, expression.right)
+                    or expression
+                )
             return self._flat_simplify(expression, self._simplify_binary, root)
 
         if isinstance(expression, exp.Neg) and isinstance(expression.this, exp.Neg):
@@ -1522,17 +1588,38 @@ class Simplifier:
             return exp.null()
 
         if a.is_number and b.is_number:
+            if type(self.dialect) is not Dialect and (not a.is_int or not b.is_int):
+                return None
+
             num_a = a.to_py()
             num_b = b.to_py()
 
+            check_int64 = not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+            if check_int64 and not (
+                self.BIGINT_MIN <= num_a <= self.BIGINT_MAX
+                and self.BIGINT_MIN <= num_b <= self.BIGINT_MAX
+            ):
+                return None
+
             if isinstance(expression, exp.Add):
-                return exp.Literal.number(num_a + num_b)
+                result = num_a + num_b
+                if check_int64 and not (self.BIGINT_MIN <= result <= self.BIGINT_MAX):
+                    return None
+                return exp.Literal.number(result)
             if isinstance(expression, exp.Mul):
-                return exp.Literal.number(num_a * num_b)
+                result = num_a * num_b
+                if check_int64 and not (self.BIGINT_MIN <= result <= self.BIGINT_MAX):
+                    return None
+                return exp.Literal.number(result)
 
             # We only simplify Sub, Div if a and b have the same parent because they're not associative
             if isinstance(expression, exp.Sub):
-                return exp.Literal.number(num_a - num_b) if a.parent is b.parent else None
+                if a.parent is not b.parent:
+                    return None
+                result = num_a - num_b
+                if check_int64 and not (self.BIGINT_MIN <= result <= self.BIGINT_MAX):
+                    return None
+                return exp.Literal.number(result)
             if isinstance(expression, exp.Div):
                 # engines have differing int div behavior so intdiv is not safe
                 if (

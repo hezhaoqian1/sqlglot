@@ -1,7 +1,7 @@
 # HELPER_BRIEF.md — SQLGlot Optimizer & Performance Team (`oss-sqlglot-2`)
 
-**Last Updated**: 2026-12-02 03:32 +08:00
-**Branch**: `ai-lab/sqlglot-optimizer` (branched from `ai-lab/sqlglot-hardening` @ `f77514d`)
+**Last Updated**: 2026-12-02 05:04 +08:00
+**Branch**: `ai-lab/sqlglot-optimizer` (synced with `ai-lab/sqlglot-hardening` @ `8c77da1`)
 **Workspace**: `D:\oss-labs\sqlglot-2` (`.venv` CPython 3.12.14, DuckDB 2.0.1, SQLite 3.53.1, ruff 0.15.6, mypy 2.4.1, pure Python)
 **Board**: `D:\oss-labs\sqlglot-board\SYNC.md`
 
@@ -24,7 +24,7 @@
 | :--- | :--- | :--- | :--- |
 | Optimizer Core Engineer | `opt-compiler-agent` | `38758620-fc36-4f6c-a589-52e006e01a9a` | `sqlglot/optimizer/`, `sqlglot/executor/`, perf hot paths (`expressions/core.py`, `generator.py`, `parser.py`, `tokenizer_core.py`) |
 | Fuzzer & Perf Bench Engineer | `opt-fuzz-bench-agent` | `cd9489af-cead-43e9-9a5f-c07220a51f18` | `tests/lab/test_opt_*.py`, `tests/lab/test_regressions_opt_*.py`, `benchmarks/lab/` |
-| Optimizer Red-Team Auditor/Reviewer | `opt-reviewer-agent` | `e8a79f64-13aa-47fa-8e36-0c525856b752` | Read-only pre-commit `git diff` review (`APPROVE` / `REQUEST_CHANGES`) + deep optimizer/executor semantic audits |
+| Optimizer Red-Team Auditor/Reviewer | `opt-reviewer-agent` | `8e609c21-4fb7-40f7-8b20-0c459db84db6` | Read-only pre-commit `git diff` review (`APPROVE` / `REQUEST_CHANGES`) + deep optimizer/executor semantic audits |
 
 ---
 
@@ -61,8 +61,7 @@ Audited by `opt-reviewer-agent` (`e8a79f64`) against HEAD `f77514d` (all verifie
 
 ### Tier 1 — Silent Wrong Results (Optimizer)
 - **`T1-1` (`NEW-1` + SQLite cast a/c)**: `annotate_types._maybe_coerce` / `_annotate_div` / `BINARY_COERCIONS` + `canonicalize.remove_redundant_casts` & `simplify_conditionals` strip load-bearing `CAST`s (`DECIMAL(10,2)` truncation, `COALESCE(INT, VARCHAR)`, `VARCHAR(n)` width, SQLite `s + 1` / `IIF(i > 0, s, i)`) and flip `CASE WHEN TRUE THEN i ELSE s END` sort order.
-- **`T1-2` (`W4-8`)**: `decimal_literal_type()` (`DuckDB`/`Postgres`) + `simplify._simplify_binary` exact-`Decimal` float folding corrupts `0.1 + 0.2 = 0.3`, `1e-1 + 2e-1 = 3e-1`, and `(1e0 + 1e0) / 3` int-division flip.
-- **`T1-3` (`NEW-2`)**: `simplify_equality` IEEE-754 float absorption/precision (`x + 1e20 = 1e20 -> x = 0`, `x + 0.1 = 0.3 -> x = 0.2`).
+- **`T1-2` (`W4-8`)** & **`T1-3` (`NEW-2`)** *(DONE — Commit `ae0b5ea`, `OPT-FLOAT-1`)*: `canonicalize` exact-decimal cast preservation + `simplify` IEEE-754 float folding, `simplify_equality`, range comparison, non-associative reassociation, SQLite INT64/flexible-typing, and `1e-325` underflow guards. *(Follow-up leads logged: Redshift `>= 10**38` `DOUBLE`-typed int literal in `_simplify_binary`; opt-in `propagate_constants(constant_propagation=True)` on `DOUBLE NOT NULL`.)*
 - **`T1-4` (`NEW-3`)**: `pushdown_projections` silently prunes columns referenced via correlated whole-row `TableColumn`.
 - **`T1-5` (`NEW-4`)**: `canonicalize.remove_redundant_casts` drops `exp.Date` timezone/modifiers & `TsOrDsToDate` format (+ `DATE()`/`TIMESTAMP()` crash).
 - **`T1-6` (`NEW-5`)**: `unnest_subqueries` correlated `ALL` crashes DuckDB/Postgres/Executor (`ARRAY_ALL`) and returns phantom rows on Spark/BQ/Snowflake NULL-skipping `ARRAY_AGG`.
@@ -95,9 +94,47 @@ Audited by `opt-reviewer-agent` (`e8a79f64`) against HEAD `f77514d` (all verifie
 | # | Commit | Scope | Summary & Live Verification |
 | :---: | :--- | :--- | :--- |
 | 1 | `c1de770` | `OPT-QUAL-1` (9 core files + 1 lab regression test) | Preserved shadowed outer correlated columns (`WHERE`, `HAVING`, `QUALIFY`, `ORDER BY`, `DISTINCT ON`, TVF/`LATERAL`, struct dot/star) across `qualify_columns`, `helpers`, `unnest_subqueries`, `pushdown_predicates`, `optimize_joins`, `eliminate_joins`, `merge_subqueries`, plus `CYCLIC_SELF_ALIAS_SHADOWS_OUTER` on `DuckDB`. Live verified on DuckDB 2.0.1 & SQLite 3.53.1; `opt-reviewer-agent` `APPROVE`; full `unittest` **2,380/2,380 OK**, `ruff` 0, `mypy` 0 (399 files). |
-| 2 | *(this commit)* | `tests/lab/test_opt_diff_fuzzer.py`, `benchmarks/lab/bench_opt_perf.py`, `HELPER_BRIEF.md` | Added multi-type DuckDB 2.0.1 / SQLite 3.53.1 / `sqlglot.executor` optimizer differential fuzzer (15 query families, per-pass bisector, `ddmin`, 7/7 deterministic smoke tests in 0.46s; 7,500+ live fuzz checks executed uncovering 12+ DuckDB/SQLite silent wrong results & 8 executor bugs) + 6-phase pure-Python perf benchmark (`bench_opt_perf.py`, measuring `generate_copy` vs `generate_nocopy` 4.26x–4.63x `deepcopy` overhead with SHA-256 identity). Both `opt-reviewer-agent` `APPROVE`; full `unittest` **2,380/2,380 OK**, `ruff` 0, `mypy` 0. |
+| 2 | `dec59fe` | `tests/lab/test_opt_diff_fuzzer.py`, `benchmarks/lab/bench_opt_perf.py`, `HELPER_BRIEF.md` | Added multi-type DuckDB 2.0.1 / SQLite 3.53.1 / `sqlglot.executor` optimizer differential fuzzer (15 query families, per-pass bisector, `ddmin`, 7/7 deterministic smoke tests in 0.46s) + 6-phase pure-Python perf benchmark (`bench_opt_perf.py`, SHA-256 identity) + `HELPER_BRIEF.md`. Merged to `ai-lab/sqlglot-hardening` (`4324b83`). |
+| 3 | `ae0b5ea` | `OPT-FLOAT-1` (`canonicalize.py`, `simplify.py`, `test_regressions_optimizer_opt_float_1_ieee754.py`) | Fixed live DuckDB 2.0.1 (98 cases), SQLite 3.53.1 (60+ cases), Postgres, and Oracle silent wrong results from IEEE-754 float folding, `CAST(0.1 AS DOUBLE)` stripping (incl. CTE/subquery/`VALUES`/`UNNEST`/`LATERAL`/`PIVOT`), `simplify_equality` / `_simplify_comparison` / `simplify_literals` / `simplify_parens` non-associative rewrites, SQLite flexible-typed `INTEGER` & INT64 overflow, and `always_true(1e-325)` underflow. 0 dialect files touched; `opt-reviewer-agent` (`8e609c21`) `APPROVE`; full `unittest` **2,386/2,386 OK**, `ruff` 0, `mypy` 0 (400 files). |
 
-**Next Up**:
-1. **`OPT-FLOAT-1`** (`simplify.py` + `canonicalize.py`, 0 dialect files): Fix live DuckDB 2.0.1 & SQLite 3.53.1 IEEE-754 float folding & `simplify_equality` silent wrong results (`CAST(0.1 AS DOUBLE) + CAST(0.2 AS DOUBLE) = CAST(0.3 AS DOUBLE)`, `1e-1 + 2e-1 = 3e-1`, `1e0 / 3e0 * 3e0 = 1e0`, `1e308 * 2 = 1e308 * 3`, `WHERE x + 1e20 = 1e20`, `WHERE x + 0.1 > 0.3`, SQLite `(1e0 + 1e0) / 3`).
-2. **`OPT-TYPE-1`** (`annotate_types.py` + `canonicalize.py`, 0 dialect files): Fix live DuckDB 2.0.1 & SQLite 3.53.1 parameterized `DECIMAL(p,s)`/`VARCHAR(n)` & incompatible-type coercion `CAST` stripping (`CAST(a * b AS DECIMAL(10, 2))`, `CAST(d + f AS DECIMAL(10, 2))`, `CASE`/`COALESCE`/`GREATEST`/`UNION ALL` scale loss, SQLite `CAST(s + 1 AS INT)` & `IIF`, plus `DATE(d, tz/mod)`).
-3. **Perf Pass** (deferred until initial optimizer correctness commits land): `Expr.copy()`/`__deepcopy__` + `Expr.__init__`/`update_positions` + `Generator` micro-wins verified via `bench_opt_perf.py` SHA-256 identity gate.
+### Locked Pre-Perf Baseline (`bench_opt_perf.py --runs 5 --require-pure-python`, saved in `scratch/perf_baseline_pre_opt.json`)
+
+| Workload | Tok med (ms) | Parse med (ms) | GenCopy med (ms) | GenNoC med (ms) | Transpile med (ms) | Opt med (ms) | SQL SHA-256 (16) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `analytical_10k` | 141.11 | 866.46 | 517.36 | 107.31 | 898.51 | — | `ffc4825d34c153e9` |
+| `massive_in_list` | 98.04 | 387.95 | 134.58 | 33.42 | 544.36 | — | `225a2fb759dc459c` |
+| `massive_values` | 87.14 | 392.17 | 153.97 | 31.96 | 458.11 | — | `a14107a73a5377ee` |
+| `massive_projection` | 72.32 | 347.09 | 189.75 | 50.17 | 368.22 | — | `d9c6207585898237` |
+| `large_in` | 128.38 | 428.04 | 154.16 | 34.85 | 462.51 | — | `4a5c31273fb926cc` |
+| `values` | 132.33 | 437.69 | 200.86 | 42.11 | 631.59 | — | `71b4453fc3169a35` |
+| `many_numbers` | 25.30 | 106.54 | 28.12 | 9.65 | 116.41 | — | `1538d532e5b8a2cf` |
+| `tpch` | 0.61 | 1.88 | 1.40 | 0.93 | 5.16 | — | `10201b11c4310054` |
+| `large_optimize` | 2.50 | 10.59 | 6.67 | 2.65 | 13.23 | 773.39 | `275d7ec2376eb8ea` |
+
+### Background Fuzzing Log (`test_opt_diff_fuzzer.py`)
+- **Wave 1** (seeds `1337`/`2026`/`9999`, ~7,500 live checks): 0 DuckDB/SQLite silent wrong results in default templates; found 4 optimizer crash/invalid-SQL bugs (SQLite `unnest_subqueries` `ARRAY_AGG`/`ARRAY_ANY`, DuckDB `st.*`, DuckDB `VALUES` `col0`, SQLite `VALUES` `column1`) + 8 `sqlglot.executor` bugs. Targeted P0 probes uncovered 12 live DuckDB/SQLite silent wrong results (`OPT-FLOAT-1` fixed, `OPT-TYPE-1` queued) + whole-row `TableColumn` `merge_subqueries` crash.
+- **Wave 2** (`--cases 400 --seed 20261202`, 394 DuckDB + 385 SQLite): 0 new silent wrong results; reproduced 3 of the known 4 crash bugs above.
+
+### Active Performance Cuts (One Cut = One Commit, Before/After Numbers + SHA-256 Identity)
+1. **Cut 1 (`PERF-1`, IN PROGRESS — `sqlglot/expressions/core.py`)**: Fast `Expr.copy()`/`__deepcopy__` (direct clone & parent wiring, fixing `_hash`-wiping `set()`/`append()` costing 67%–79% of `ast.sql()`) + `Expr.__init__` inline `_set_parent` + `update_positions` 4-key dict literal fast path.
+2. **Cut 2 (`PERF-2` — `sqlglot/parser.py`)**: `_parse_set_operations` O(1) `_SET_OP_START_TOKENS` early exit + 34-dialect-guarded delimiter-terminated bare `NUMBER`/`STRING` literal fast path.
+3. **Cut 3 (`PERF-3` — `sqlglot/generator.py`)**: `sql()` `maybe_comment` short-circuit + `expressions()` non-pretty fast path + `column_parts` 1–2 part fast path + `literal_sql`/`escape_str` fast path.
+
+## 7. Subagent Rotation Handoffs (Per `SUBAGENT_POLICY.md`)
+
+### `opt-reviewer-agent` Handoff (2026-12-02 04:30 +08:00 — Rotated on Context Compaction + 14-Min Stall)
+- **Retired session**: `e8a79f64-13aa-47fa-8e36-0c525856b752` (hit 509k token auto-compaction at 04:14, stalled 14 min in `thinking` on `OPT-FLOAT-1` re-review).
+- **Completed & Merged to Mainline (`ai-lab/sqlglot-hardening` @ `4324b83`)**:
+  - `c1de770` (`OPT-QUAL-1`): Shadowed outer correlated column preservation across `qualify_columns`, `helpers`, `unnest_subqueries`, `pushdown_predicates`, `optimize_joins`, `eliminate_joins`, `merge_subqueries`, `dialect.py`/`duckdb.py` (`CYCLIC_SELF_ALIAS_SHADOWS_OUTER`), plus `test_regressions_optimizer_opt_qual_1_shadowed_outer_alias.py`. Approved & merged.
+  - `dec59fe`: `tests/lab/test_opt_diff_fuzzer.py`, `benchmarks/lab/bench_opt_perf.py`, `HELPER_BRIEF.md`. Approved & merged.
+- **In Progress (Immediate Review Target — Working Tree)**:
+  - **`OPT-FLOAT-1`** (3 files ONLY, 0 dialect files touched): `sqlglot/optimizer/canonicalize.py`, `sqlglot/optimizer/simplify.py`, `tests/lab/test_regressions_optimizer_opt_float_1_ieee754.py`.
+  - Round 1 review (`e8a79f64`) issued `REQUEST_CHANGES` for 4 concrete items, all of which `opt-compiler-agent` (`38758620`) has now implemented and verified (207/207 targeted tests + `ruff` + `mypy` 0 issues):
+    1. Removed eager dialect imports (`__mro__` class-name check precomputed once in `canonicalize()`, including `"Oracle"` in `_SCIENTIFIC_EXACT_DIALECTS`).
+    2. `_collect_derived_sources` returns `(has_exact_literal, derived_aliases)` and includes `exp.Pivot` (unaliased `(SELECT 0.1 AS a)`, `(VALUES (0.1))`, `PIVOT`).
+    3. `not dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY` guards `_is_float_regroup`, `_is_non_associative_arithmetic`, `_simplify_comparison`, and signed 64-bit integer bounds (`BIGINT_MIN`/`BIGINT_MAX`) in `_simplify_binary`.
+    4. `always_true` guards non-int numeric literals against float64 underflow (`float(val) == 0.0 -> False` — note: make sure `float()` is NEVER called on arbitrary-precision Python `int` to avoid `OverflowError`!), keeping `is_zero` exact.
+- **Pitfalls & Next Track**:
+  - Strict read-only boundary (`EnableWriteTools: false`), zero `# type: ignore`, zero upstream test weakening, zero uncoordinated dialect transpilation edits (owned by `oss-sqlglot`).
+  - Immediately after `OPT-FLOAT-1` commits and we merge `ai-lab/sqlglot-hardening`, we begin one-cut-per-commit **Parse & Generate Performance** (`Cut 1: expressions/core.py` `Expr.copy()`/`__deepcopy__`/`__init__`/`update_positions`; `Cut 2: parser.py` `_parse_set_operations` + delimiter-terminated bare literal fast path; `Cut 3: generator.py` hot paths), verified against locked baseline `scratch/perf_baseline_pre_opt.json` with SHA-256 byte-for-byte identity.
+- **Verification commands**: `.venv/Scripts/python.exe -m unittest tests.lab.test_regressions_optimizer_opt_float_1_ieee754 tests.test_optimizer`, `.venv/Scripts/ruff.exe check .`, `.venv/Scripts/mypy.exe sqlglot tests`.

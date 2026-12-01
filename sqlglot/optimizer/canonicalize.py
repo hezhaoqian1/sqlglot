@@ -22,6 +22,14 @@ def canonicalize(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
 
     _dialect = Dialect.get_or_raise(dialect)
     plus_is_string_concat = _dialect.PLUS_IS_STRING_CONCAT or type(_dialect) is Dialect
+    exact_decimal_mode = _exact_decimal_literal_mode(_dialect)
+    derived_sources: tuple[bool, set[str]] | None = None
+
+    def _get_derived_sources() -> tuple[bool, set[str]]:
+        nonlocal derived_sources
+        if derived_sources is None:
+            derived_sources = _collect_derived_sources(expression, exact_decimal_mode[1])
+        return derived_sources
 
     def _canonicalize(expression: exp.Expr) -> exp.Expr:
         if not isinstance(expression, _CANONICALIZE_TYPES):
@@ -30,7 +38,12 @@ def canonicalize(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
             expression = add_text_to_concat(expression)
         expression = replace_date_funcs(expression, dialect=_dialect)
         expression = coerce_type(expression, _dialect.PROMOTE_TO_INFERRED_DATETIME_TYPE)
-        expression = remove_redundant_casts(expression)
+        expression = remove_redundant_casts(
+            expression,
+            dialect=_dialect,
+            _exact_decimal_mode=exact_decimal_mode,
+            _get_derived_sources=_get_derived_sources,
+        )
         expression = ensure_bools(expression, _replace_int_predicate)
         expression = remove_ascending_order(expression)
         return expression
@@ -132,13 +145,112 @@ def coerce_type(node: exp.Expr, promote_to_inferred_datetime_type: bool) -> exp.
     return node
 
 
-def remove_redundant_casts(expression: exp.Expr) -> exp.Expr:
+_FLOAT_LITERAL_DIALECTS = frozenset({"BigQuery", "ClickHouse", "SQLite"})
+_SCIENTIFIC_EXACT_DIALECTS = frozenset({"Postgres", "Oracle"})
+
+
+def _exact_decimal_literal_mode(dialect: Dialect) -> tuple[bool, bool]:
+    """Return (uses_exact_decimal_literals, scientific_literals_are_exact)."""
+    if type(dialect) is Dialect:
+        return False, False
+
+    mro_names = {cls.__name__ for cls in type(dialect).__mro__}
+    if mro_names & _FLOAT_LITERAL_DIALECTS:
+        return False, False
+    return True, bool(mro_names & _SCIENTIFIC_EXACT_DIALECTS)
+
+
+def _is_exact_decimal_literal(node: exp.Expr, scientific_is_exact: bool = False) -> bool:
+    return (
+        isinstance(node, exp.Literal)
+        and node.is_number
+        and not node.is_int
+        and (scientific_is_exact or "e" not in node.this.lower())
+    )
+
+
+def _has_exact_decimal_literal(expression: exp.Expr, scientific_is_exact: bool = False) -> bool:
+    for node in expression.walk(prune=lambda n: isinstance(n, exp.Cast)):
+        if _is_exact_decimal_literal(node, scientific_is_exact):
+            return True
+    return False
+
+
+def _collect_derived_sources(
+    root: exp.Expr, scientific_is_exact: bool = False
+) -> tuple[bool, set[str]]:
+    if not _has_exact_decimal_literal(root, scientific_is_exact):
+        return False, set()
+
+    cte_names: set[str] = set()
+    derived: set[str] = set()
+    tables: list[exp.Table] = []
+    for node in root.find_all(
+        exp.CTE, exp.Subquery, exp.Values, exp.Unnest, exp.Lateral, exp.Pivot, exp.Table
+    ):
+        if isinstance(node, exp.Table):
+            tables.append(node)
+        elif alias := node.alias:
+            lowered = alias.lower()
+            derived.add(lowered)
+            if isinstance(node, exp.CTE):
+                cte_names.add(lowered)
+
+    if cte_names:
+        for table in tables:
+            if not table.db and table.name.lower() in cte_names and table.alias_or_name:
+                derived.add(table.alias_or_name.lower())
+
+    return True, derived
+
+
+def _may_be_exact_decimal(
+    expression: exp.Expr,
+    scientific_is_exact: bool = False,
+    get_derived_sources: t.Callable[[], tuple[bool, set[str]]] | None = None,
+) -> bool:
+    columns: list[exp.Column] = []
+    for node in expression.walk(prune=lambda n: isinstance(n, exp.Cast)):
+        if _is_exact_decimal_literal(node, scientific_is_exact):
+            return True
+        if get_derived_sources is not None and isinstance(node, exp.Column):
+            columns.append(node)
+
+    if columns and get_derived_sources is not None:
+        has_exact_literal, derived_aliases = get_derived_sources()
+        if has_exact_literal and any(
+            not col.table or col.table.lower() in derived_aliases for col in columns
+        ):
+            return True
+
+    return False
+
+
+def remove_redundant_casts(
+    expression: exp.Expr,
+    dialect: DialectType = None,
+    _exact_decimal_mode: tuple[bool, bool] | None = None,
+    _get_derived_sources: t.Callable[[], tuple[bool, set[str]]] | None = None,
+) -> exp.Expr:
     if (
         isinstance(expression, exp.Cast)
         and expression.this.type
         and expression.to == expression.this.type
         and not (is_positional_ordinal_slot(expression) and is_positional_literal(expression.this))
     ):
+        # Fixed-point decimal literals (e.g. 0.1) are annotated as DOUBLE by default, but concrete
+        # exact-decimal dialects parse them as DECIMAL; stripping CAST(0.1 AS DOUBLE) changes
+        # IEEE-754 float semantics to exact decimal arithmetic.
+        if expression.to.is_type(*exp.DataType.FLOAT_TYPES):
+            uses_exact, scientific_is_exact = (
+                _exact_decimal_mode
+                if _exact_decimal_mode is not None
+                else _exact_decimal_literal_mode(Dialect.get_or_raise(dialect))
+            )
+            if uses_exact and _may_be_exact_decimal(
+                expression.this, scientific_is_exact, _get_derived_sources
+            ):
+                return expression
         return exp.paren(expression.this, copy=False)
 
     if (
