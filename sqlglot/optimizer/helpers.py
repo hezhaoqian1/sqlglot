@@ -12,6 +12,7 @@ from sqlglot.optimizer.scope import (
 )
 
 WINDOW_HAS_AGGREGATE = "window_has_aggregate"
+SHADOWED_OUTER_META = "_shadowed_outer"
 
 
 def is_implicit_group_by_all(select: exp.Select) -> bool:
@@ -132,6 +133,55 @@ def unqualified_tvf_columns(scope: Scope) -> list[exp.Column]:
     return cols
 
 
+def unqualified_having_or_qualify_columns(scope: Scope) -> list[exp.Column]:
+    if not isinstance(scope.expression, exp.Select):
+        return []
+
+    named_selects = set(scope.expression.named_selects)
+    cols: list[exp.Column] = []
+    for clause in (scope.expression.args.get("having"), scope.expression.args.get("qualify")):
+        if not clause:
+            continue
+        is_having = isinstance(clause, exp.Having)
+        for node in walk_in_scope(clause):
+            if (
+                isinstance(node, exp.Column)
+                and not node.table
+                and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
+                and not is_lambda_param(node, clause)
+                and (
+                    node.meta_get(SHADOWED_OUTER_META)
+                    or node.name not in named_selects
+                    or (
+                        is_having
+                        and isinstance(
+                            node.find_ancestor(exp.AggFunc, exp.WithinGroup, exp.Having),
+                            (exp.AggFunc, exp.WithinGroup),
+                        )
+                    )
+                )
+            ):
+                cols.append(node)
+    return cols
+
+
+def has_unqualified_correlated_column(scope: Scope, *, include_self: bool = True) -> bool:
+    for cur in scope.traverse():
+        if cur is scope:
+            if not include_self:
+                continue
+        elif not cur.can_be_correlated:
+            continue
+
+        if (
+            any(not col.table for col in cur.external_columns)
+            or bool(unqualified_tvf_columns(cur))
+            or bool(unqualified_having_or_qualify_columns(cur))
+        ):
+            return True
+    return False
+
+
 def has_unqualified_column(expression: exp.Expr | None) -> bool:
     if not expression:
         return False
@@ -144,13 +194,7 @@ def has_unqualified_column(expression: exp.Expr | None) -> bool:
         return True
     for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
         subquery_scope = build_scope(subquery)
-        if subquery_scope and any(
-            (
-                any(not col.table for col in scope.external_columns)
-                or bool(unqualified_tvf_columns(scope))
-            )
-            for scope in subquery_scope.traverse()
-        ):
+        if subquery_scope and has_unqualified_correlated_column(subquery_scope):
             return True
     return False
 
