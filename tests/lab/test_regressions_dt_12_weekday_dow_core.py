@@ -232,6 +232,67 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
             "SELECT (DAYOFWEEK(d) - 1)",
         )
 
+    def test_b7_presto_trino_and_clickhouse_dow_modes(self) -> None:
+        # Presto/Trino EXTRACT(DOW|DAY_OF_WEEK) is ISO 1..7, not 0-based Sun=0..Sat=6
+        for src in ("presto", "trino"):
+            for part in ("DOW", "DAY_OF_WEEK"):
+                self.assertEqual(
+                    sqlglot.transpile(f"SELECT EXTRACT({part} FROM d)", read=src, write="duckdb")[
+                        0
+                    ],
+                    "SELECT ISODOW(d)",
+                )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="postgres", write="presto")[0],
+            "SELECT (DAY_OF_WEEK(d) % 7)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="presto")[0],
+            "SELECT DAY_OF_WEEK(d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 1)", read="clickhouse", write="presto")[0],
+            "SELECT (DAY_OF_WEEK(d) - 1)",
+        )
+
+        # ClickHouse modes 1/2/3 + preserving mode 0 and 3-arg tz as Anonymous
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 1)", read="clickhouse", write="clickhouse")[0],
+            "SELECT toDayOfWeek(d, 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 1)", read="clickhouse", write="mysql")[0],
+            "SELECT WEEKDAY(d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 2)", read="clickhouse", write="duckdb")[0],
+            "SELECT DAYOFWEEK(d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 3)", read="clickhouse", write="mysql")[0],
+            "SELECT DAYOFWEEK(d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT toDayOfWeek(d, 0)", read="clickhouse", write="clickhouse")[0],
+            "SELECT toDayOfWeek(d, 0)",
+        )
+        self.assertEqual(
+            sqlglot.transpile(
+                "SELECT toDayOfWeek(d, 1, 'UTC')", read="clickhouse", write="clickhouse"
+            )[0],
+            "SELECT toDayOfWeek(d, 1, 'UTC')",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="postgres", write="clickhouse")[0],
+            "SELECT toDayOfWeek(d, 2)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="clickhouse")[
+                0
+            ],
+            "SELECT toDayOfWeek(d)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

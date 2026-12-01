@@ -213,6 +213,8 @@ class ClickHouseGenerator(generator.Generator):
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True
     LIMIT_SUPPORTS_WITH_TIES = True
+    EXTRACT_DOW_IS_ZERO_BASED = False
+    EXTRACT_ISODOW_SUPPORTED = False
 
     STRING_TYPE_MAPPING: t.ClassVar = {
         exp.DType.BLOB: "String",
@@ -339,7 +341,6 @@ class ClickHouseGenerator(generator.Generator):
         exp.DateStrToDate: rename_func("toDate"),
         exp.DateSub: _datetime_delta_sql("DATE_SUB"),
         exp.DayOfMonth: rename_func("toDayOfMonth"),
-        exp.DayOfWeekIso: rename_func("toDayOfWeek"),
         exp.DayOfYear: rename_func("toDayOfYear"),
         exp.Explode: rename_func("arrayJoin"),
         exp.FarmFingerprint: rename_func("farmFingerprint64"),
@@ -458,6 +459,11 @@ class ClickHouseGenerator(generator.Generator):
         return self.func(
             "toDayOfWeek", expression.this, "2" if expression.args.get("zero_based") else "3"
         )
+
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        if expression.args.get("zero_based"):
+            return self.func("toDayOfWeek", expression.this, "1")
+        return self.func("toDayOfWeek", expression.this)
 
     def arrayremove_sql(self, expression: exp.ArrayRemove) -> str:
         return remove_from_array_using_filter(

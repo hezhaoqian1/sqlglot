@@ -74,6 +74,20 @@ def _build_without_extra_args(expr_type: type[exp.Func], name: str) -> t.Callabl
     )
 
 
+def _build_day_of_week(args: list) -> exp.Func:
+    if len(args) == 1:
+        return exp.DayOfWeekIso(this=args[0])
+    if len(args) == 2 and isinstance(args[1], exp.Literal) and args[1].is_int:
+        mode = args[1].to_py()
+        if mode == 1:
+            return exp.DayOfWeekIso(this=args[0], zero_based=True)
+        if mode == 2:
+            return exp.DayOfWeek(this=args[0], zero_based=True)
+        if mode == 3:
+            return exp.DayOfWeek(this=args[0], zero_based=False)
+    return exp.Anonymous(this="toDayOfWeek", expressions=args)
+
+
 def _build_split_by_char(args: list) -> exp.Split | exp.Anonymous:
     sep = seq_get(args, 0)
     if isinstance(sep, exp.Literal):
@@ -333,9 +347,7 @@ class ClickHouseParser(parser.Parser):
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMP_ADD": build_date_delta(exp.TimestampAdd, default_unit=None),
         "TIMESTAMPADD": build_date_delta(exp.TimestampAdd, default_unit=None),
-        **dict.fromkeys(
-            ("TODAYOFWEEK", "DAYOFWEEK"), _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek")
-        ),
+        **dict.fromkeys(("TODAYOFWEEK", "DAYOFWEEK"), _build_day_of_week),
         "TOISOWEEK": _build_without_extra_args(exp.WeekOfYear, "toISOWeek"),
         "TOISOYEAR": _build_without_extra_args(exp.YearOfWeekIso, "toISOYear"),
         "TOMONDAY": _build_timestamp_trunc("WEEK"),

@@ -95,6 +95,8 @@ def _build_to_char(args: list, dialect: Dialect) -> exp.TimeToStr:
 
 
 class PrestoParser(parser.Parser):
+    EXTRACT_FUNCTIONS = dict.fromkeys(("DAY_OF_WEEK", "DOW"), exp.DayOfWeekIso.from_arg_list)
+
     SUPPORTS_TABLE_QUERY = True
 
     VALUES_FOLLOWED_BY_PAREN = False
