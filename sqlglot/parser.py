@@ -9575,6 +9575,9 @@ class Parser:
         return exp.JoinHint(this=func_name.upper(), expressions=args)
 
     def _parse_substring(self) -> exp.Substring:
+        return self._parse_substring_with_kind()[0]
+
+    def _parse_substring_with_kind(self) -> tuple[exp.Substring, bool]:
         # Postgres supports the form: substring(string [from int] [for int])
         # (despite being undocumented, the reverse order also works)
         # https://www.postgresql.org/docs/9.1/functions-string.html @ Table 9-6
@@ -9582,11 +9585,17 @@ class Parser:
         args = t.cast(list[t.Optional[exp.Expr]], self._parse_csv(self._parse_bitwise))
 
         start, length = None, None
+        is_similar = False
 
         while self._curr:
             if self._match(TokenType.FROM):
                 start = self._parse_bitwise()
-            elif self._match(TokenType.FOR):
+            elif not self._match_text_seq("SIMILAR", "TO", advance=False) and self._match_text_seq(
+                "SIMILAR"
+            ):
+                is_similar = True
+                start = self._parse_bitwise()
+            elif self._match_set((TokenType.FOR, TokenType.ESCAPE)):
                 if not start:
                     start = exp.Literal.number(1)
                 length = self._parse_bitwise()
@@ -9598,7 +9607,7 @@ class Parser:
         if length:
             args.append(length)
 
-        return self.validate_expression(exp.Substring.from_arg_list(args), args)
+        return self.validate_expression(exp.Substring.from_arg_list(args), args), is_similar
 
     def _parse_trim(self) -> exp.Trim:
         # https://www.w3resource.com/sql/character-functions/trim.php

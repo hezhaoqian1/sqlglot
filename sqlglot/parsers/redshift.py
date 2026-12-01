@@ -94,6 +94,7 @@ class RedshiftParser(PostgresParser):
         ),
         "PGDATE_PART": lambda self: self._parse_date_part(self._parse_assignment()),
         "OBJECT_TRANSFORM": lambda self: self._parse_object_transform(),
+        "SUBSTRING": lambda self: self._parse_substring(),
     }
 
     SUPPORTS_IMPLICIT_UNNEST = True

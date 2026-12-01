@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     build_formatted_time,
     build_json_extract_path,
     build_timestamp_trunc,
+    regexp_capture_group_count,
 )
 from sqlglot.errors import ParseError, TokenError
 from sqlglot.helper import is_int, seq_get
@@ -72,6 +73,19 @@ def _build_to_timestamp(args: list, dialect: Dialect) -> exp.UnixToTime | exp.St
 
     # https://www.postgresql.org/docs/current/functions-formatting.html
     return build_formatted_time(exp.StrToTime)(args, dialect)
+
+
+def _build_regexp_substr(args: list, dialect: Dialect) -> exp.RegexpExtract:
+    return exp.RegexpExtract(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        position=seq_get(args, 2),
+        occurrence=seq_get(args, 3),
+        parameters=seq_get(args, 4),
+        group=seq_get(args, 5) or exp.Literal.number(0),
+        null_if_no_match=dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+        null_if_pos_overflow=dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+    )
 
 
 def _build_regexp_replace(args: list, dialect: DialectType = None) -> exp.RegexpReplace:
@@ -176,6 +190,7 @@ class PostgresParser(parser.Parser):
         "MAKE_TIMESTAMP": exp.TimestampFromParts.from_arg_list,
         "NOW": exp.CurrentTimestamp.from_arg_list,
         "REGEXP_REPLACE": _build_regexp_replace,
+        "REGEXP_SUBSTR": _build_regexp_substr,
         "TO_CHAR": build_formatted_time(exp.TimeToStr),
         "TO_DATE": build_formatted_time(exp.StrToDate),
         "TO_TIMESTAMP": _build_to_timestamp,
@@ -225,6 +240,7 @@ class PostgresParser(parser.Parser):
         "STRING_AGG": lambda self: self._parse_string_agg().set_kwargs(
             {"null_separator_is_empty": True}
         ),
+        "SUBSTRING": lambda self: self._parse_postgres_substring(),
     }
 
     BITWISE = {
@@ -429,6 +445,31 @@ class PostgresParser(parser.Parser):
             this.set("include", self._parse_index_params())
             this.set("options", this.args["options"] + self._parse_key_constraint_options())
         return this
+
+    def _parse_postgres_substring(self) -> exp.Substring | exp.RegexpExtract:
+        result, is_similar = self._parse_substring_with_kind()
+        start = result.args.get("start")
+        if not is_similar and result.this and start and result.args.get("length") is None:
+            unwrapped = start.unnest()
+            if unwrapped.is_string or isinstance(unwrapped, (exp.RawString, exp.ByteString)):
+                pattern = (
+                    exp.Literal.string(unwrapped.name)
+                    if isinstance(unwrapped, exp.ByteString)
+                    else unwrapped
+                )
+                groups = regexp_capture_group_count(pattern)
+                if groups is not None:
+                    return self.expression(
+                        exp.RegexpExtract(
+                            this=result.this,
+                            expression=start,
+                            group=exp.Literal.number(1 if groups >= 1 else 0),
+                            null_if_no_match=self.dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+                            null_if_pos_overflow=self.dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+                        ),
+                        comments=result.comments,
+                    )
+        return result
 
     def _parse_jsonb_exists(self) -> exp.JSONBExists:
         return self.expression(

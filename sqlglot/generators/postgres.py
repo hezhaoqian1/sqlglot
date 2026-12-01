@@ -33,6 +33,7 @@ from sqlglot.dialects.dialect import (
     no_pivot_sql,
     no_trycast_sql,
     object_agg_not_null_filter,
+    regexp_capture_group_count,
     regexp_replace_global_modifier,
     rename_func,
     sha256_sql,
@@ -927,6 +928,64 @@ class PostgresGenerator(generator.Generator):
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
         operand = self.sql(expression, "this")
         return f"~ {operand}" if operand.startswith("+") else f"~{operand}"
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        if params and params.is_string:
+            if "e" in params.name and group is None:
+                group = exp.Literal.number(1)
+            cleaned = "".join(ch for ch in params.name if ch not in ("e", "g"))
+            params = exp.Literal.string(cleaned) if cleaned else None
+
+        is_default_group = group is None or (group.is_int and group.to_py() == 0)
+
+        if this and pattern and not position and not occurrence and not params:
+            unwrapped_pattern = pattern.unnest()
+            count_target = (
+                exp.Literal.string(unwrapped_pattern.name)
+                if isinstance(unwrapped_pattern, exp.ByteString)
+                else unwrapped_pattern
+            )
+            capture_count = regexp_capture_group_count(count_target)
+            if (capture_count == 0 and is_default_group) or (
+                capture_count is not None
+                and capture_count >= 1
+                and group is not None
+                and group.is_int
+                and group.to_py() == 1
+            ):
+                return self.sql(exp.Substring(this=this.copy(), start=pattern.copy()))
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if not is_default_group:
+            args.extend(
+                [
+                    position or exp.Literal.number(1),
+                    occurrence or exp.Literal.number(1),
+                    params or exp.Literal.string(""),
+                    group,
+                ]
+            )
+        elif params:
+            args.extend(
+                [
+                    position or exp.Literal.number(1),
+                    occurrence or exp.Literal.number(1),
+                    params,
+                ]
+            )
+        elif occurrence:
+            args.extend([position or exp.Literal.number(1), occurrence])
+        elif position:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)
 
     def regexplike_sql(self, expression: exp.RegexpLike) -> str:
         flag = expression.args.get("flag")
