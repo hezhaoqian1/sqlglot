@@ -125,6 +125,10 @@ def _ts_or_ds_to_date_sql(self: MySQLGenerator, expression: exp.TsOrDsToDate) ->
 
 class MySQLGenerator(generator.Generator):
     DAYOFWEEK_NAME = "DAYOFWEEK"
+    DAYOFWEEK_ISO_NAME = "WEEKDAY"
+    DAYOFWEEK_ISO_ZERO_BASED = True
+    EXTRACT_DOW_IS_ZERO_BASED = False
+    EXTRACT_ISODOW_SUPPORTED = False
     BYTE_STRING_FUNCTION = "UNHEX"
     VARIANCE_NAME = "VAR_SAMP"
     SELECT_KINDS = ()
@@ -698,6 +702,14 @@ class MySQLGenerator(generator.Generator):
             return f"({sql})"
 
         return sql
+
+    def _native_dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        arg = expression.this
+        if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
+            "format"
+        ):
+            arg = arg.this
+        return self.func(self.DAYOFWEEK_ISO_NAME, arg)
 
     def extract_sql(self, expression: exp.Extract) -> str:
         unit = expression.name

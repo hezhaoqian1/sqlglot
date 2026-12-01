@@ -39,6 +39,49 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
             "SELECT EXTRACT(ISODOW FROM d)",
         )
 
+    def test_b2_mysql_doris_starrocks_singlestore_weekday_and_iso(self) -> None:
+        for src in ("mysql", "doris", "starrocks"):
+            for target in ("mysql", "doris", "starrocks"):
+                with self.subTest(src=src, target=target):
+                    self.assertEqual(
+                        sqlglot.transpile("SELECT WEEKDAY(d)", read=src, write=target)[0],
+                        "SELECT WEEKDAY(d)",
+                    )
+            self.assertEqual(
+                sqlglot.transpile("SELECT WEEKDAY(d)", read=src, write="singlestore")[0],
+                "SELECT ((DAYOFWEEK(d) + 5) % 7)",
+            )
+
+        self.assertEqual(
+            sqlglot.transpile("SELECT DAY_OF_WEEK_ISO(d)", read="starrocks", write="starrocks")[0],
+            "SELECT DAY_OF_WEEK_ISO(d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT DAY_OF_WEEK_ISO(d)", read="starrocks", write="mysql")[0],
+            "SELECT (WEEKDAY(d) + 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT DAY_OF_WEEK_ISO(d)", read="starrocks", write="singlestore")[
+                0
+            ],
+            "SELECT (((DAYOFWEEK(d) + 5) % 7) + 1)",
+        )
+        # Postgres EXTRACT(DOW/ISODOW) -> MySQL family
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="postgres", write="mysql")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="mysql")[0],
+            "SELECT (WEEKDAY(d) + 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="starrocks")[
+                0
+            ],
+            "SELECT DAY_OF_WEEK_ISO(d)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

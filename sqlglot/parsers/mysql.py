@@ -53,10 +53,10 @@ def _build_timestampadd(args: list) -> exp.TimestampAdd:
     return expression
 
 
-def _build_ts_or_ds_to_date(klass: type[exp.Expr]) -> t.Callable[[list], exp.Expr]:
+def _build_ts_or_ds_to_date(klass: type[exp.Expr], **kwargs: t.Any) -> t.Callable[[list], exp.Expr]:
     def _builder(args: list) -> exp.Expr:
         arg = seq_get(args, 0)
-        return klass(this=exp.TsOrDsToDate(this=arg) if arg else None)
+        return klass(this=exp.TsOrDsToDate(this=arg) if arg else None, **kwargs)
 
     return _builder
 
@@ -206,6 +206,7 @@ class MySQLParser(parser.Parser):
             this=exp.TsOrDsToDate(this=arg) if (arg := seq_get(args, 0)) else None,
             mode=seq_get(args, 1),
         ),
+        "WEEKDAY": _build_ts_or_ds_to_date(exp.DayOfWeekIso, zero_based=True),
         "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),
         "YEAR": _build_ts_or_ds_to_date(exp.Year),
     }

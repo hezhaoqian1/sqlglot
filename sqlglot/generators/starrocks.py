@@ -459,6 +459,14 @@ class StarRocksGenerator(MySQLGenerator):
         )
         return f"MAP{{{entries}}}"
 
+    def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
+        arg = expression.this
+        if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
+            "format"
+        ):
+            arg = arg.this
+        return self.func("WEEKDAY" if expression.args.get("zero_based") else "DAY_OF_WEEK_ISO", arg)
+
     def timeslice_sql(self, expression: exp.TimeSlice) -> str:
         interval = exp.Interval(this=expression.expression, unit=expression.unit)
         kind = expression.text("kind").upper()

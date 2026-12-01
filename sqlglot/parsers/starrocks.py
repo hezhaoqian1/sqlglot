@@ -8,7 +8,7 @@ from sqlglot.dialects.dialect import (
     build_timestamp_trunc,
 )
 from sqlglot.helper import is_int, seq_get
-from sqlglot.parsers.mysql import MySQLParser
+from sqlglot.parsers.mysql import MySQLParser, _build_ts_or_ds_to_date
 from sqlglot.tokens import TokenType
 
 # https://docs.starrocks.io/docs/sql-reference/sql-statements/table_bucket_part_index/CREATE_TABLE/
@@ -63,6 +63,7 @@ class StarRocksParser(MySQLParser):
         "DATE_SUB": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "SUBDATE": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "DATE_TRUNC": build_timestamp_trunc,
+        "DAY_OF_WEEK_ISO": _build_ts_or_ds_to_date(exp.DayOfWeekIso),
         "DATE_DIFF": lambda args: exp.DateDiff(
             this=seq_get(args, 1),
             expression=seq_get(args, 2),
