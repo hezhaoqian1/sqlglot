@@ -544,3 +544,66 @@ class RedshiftGenerator(PostgresGenerator):
             if cur is not None and cur.is_int and sign * int(cur.to_py()) < 0:
                 self.unsupported("Redshift SPLIT_PART does not support negative part_index.")
         return super().splitpart_sql(expression)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement") or exp.Literal.string("")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        params_out: exp.Expr | None
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_mod.name:
+                if ch == "g":
+                    has_g = True
+                elif ch in ("c", "i", "p"):
+                    if ch not in translated:
+                        translated.append(ch)
+                else:
+                    unsupported_flags.append(ch)
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Redshift REGEXP_REPLACE."
+                )
+            params_out = exp.Literal.string("".join(translated)) if translated else None
+        else:
+            params_out = modifiers
+
+        if occurrence is not None:
+            sign = 1
+            cur: exp.Expr | None = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val != 0:
+                self.unsupported(
+                    "Redshift REGEXP_REPLACE does not support the occurrence parameter."
+                )
+        elif expression.args.get("single_replace") and not has_g:
+            self.unsupported("Redshift REGEXP_REPLACE always replaces all occurrences.")
+
+        args: list[exp.Expr | None] = [this, pattern, replacement]
+        if params_out is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), params_out])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_REPLACE", *args)

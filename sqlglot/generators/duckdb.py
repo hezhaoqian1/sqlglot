@@ -3793,50 +3793,88 @@ class DuckDBGenerator(generator.Generator):
     def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
         subject = expression.this
         pattern = expression.expression
+        if subject is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
         replacement = expression.args.get("replacement") or exp.Literal.string("")
         position = expression.args.get("position")
         occurrence = expression.args.get("occurrence")
         modifiers = expression.args.get("modifiers")
 
-        validated_flags = self._validate_regexp_flags(modifiers, supported_flags="cimsg") or ""
-
-        # Handle occurrence (only literals supported)
-        if occurrence and not occurrence.is_int:
-            self.unsupported("REGEXP_REPLACE with non-literal occurrence")
-        else:
-            occurrence = occurrence.to_py() if occurrence and occurrence.is_int else 0
-            if occurrence > 1:
-                self.unsupported(f"REGEXP_REPLACE occurrence={occurrence} not supported")
-            # flag duckdb to do either all or none, single_replace check is for duckdb round trip
-            elif (
-                occurrence == 0
-                and "g" not in validated_flags
-                and not expression.args.get("single_replace")
-            ):
-                validated_flags += "g"
-
-        # Handle position (only literals supported)
-        prefix = None
-        if position and not position.is_int:
-            self.unsupported("REGEXP_REPLACE with non-literal position")
-        elif position and position.is_int and position.to_py() > 1:
-            pos = position.to_py()
-            prefix = exp.Substring(
-                this=subject, start=exp.Literal.number(1), length=exp.Literal.number(pos - 1)
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+        validated_flags = (
+            self._validate_regexp_flags(
+                unwrapped_mod if unwrapped_mod is not None else modifiers,
+                supported_flags="cimsg",
             )
-            subject = exp.Substring(this=subject, start=exp.Literal.number(pos))
+            or ""
+        )
+
+        # Handle occurrence (only literals 0 and 1 supported)
+        if occurrence is not None:
+            sign = 1
+            cur: exp.Expr | None = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val is None:
+                self.unsupported("REGEXP_REPLACE with non-literal occurrence")
+            elif occ_val not in (0, 1):
+                self.unsupported(f"REGEXP_REPLACE occurrence={occ_val} not supported")
+            elif occ_val == 0 and "g" not in validated_flags:
+                validated_flags += "g"
+            elif occ_val == 1 and "g" in validated_flags:
+                # PostgreSQL 15+ ignores 'g' when N is specified; strip it so DuckDB replaces only 1st match
+                validated_flags = validated_flags.replace("g", "")
+        elif "g" not in validated_flags and not expression.args.get("single_replace"):
+            validated_flags += "g"
+
+        # Handle position (only positive integer literals supported)
+        prefix: exp.Expr | None = None
+        subject_expr: exp.Expr = subject.copy()
+        if position is not None:
+            sign = 1
+            cur = position
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            pos_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if pos_val is None:
+                self.unsupported("REGEXP_REPLACE with non-literal position")
+            elif pos_val <= 0:
+                self.unsupported(f"REGEXP_REPLACE position={pos_val} not supported")
+            elif pos_val > 1:
+                prefix = exp.Substring(
+                    this=subject.copy(),
+                    start=exp.Literal.number(1),
+                    length=exp.Literal.number(pos_val - 1),
+                )
+                subject_expr = exp.Substring(this=subject.copy(), start=exp.Literal.number(pos_val))
 
         result: exp.Expr = exp.Anonymous(
             this="REGEXP_REPLACE",
             expressions=[
-                subject,
-                pattern,
-                replacement,
+                subject_expr,
+                pattern.copy(),
+                replacement.copy(),
                 exp.Literal.string(validated_flags) if validated_flags else None,
             ],
         )
 
-        if prefix:
+        if prefix is not None:
             result = exp.Concat(expressions=[prefix, result])
 
         return self.sql(result)
