@@ -196,13 +196,6 @@ class Spark2Generator(HiveGenerator):
             exp.Map: _map_sql,
             exp.Pivot: transforms.preprocess([transforms.unqualify_pivot_fields]),
             exp.Reduce: rename_func("AGGREGATE"),
-            exp.RegexpReplace: lambda self, e: self.func(
-                "REGEXP_REPLACE",
-                e.this,
-                e.expression,
-                e.args.get("replacement") or exp.Literal.string(""),
-                e.args.get("position"),
-            ),
             exp.Select: transforms.preprocess(
                 [
                     transforms.eliminate_qualify,
@@ -227,6 +220,7 @@ class Spark2Generator(HiveGenerator):
             exp.ILike: None,
             exp.Left: None,
             exp.MonthsBetween: None,
+            exp.RegexpReplace: None,
             exp.Right: None,
         }.items()
         if v is not None
@@ -335,3 +329,54 @@ class Spark2Generator(HiveGenerator):
         if expression.args.get("zero_based"):
             return self.func("WEEKDAY", expression.this)
         return super().dayofweekiso_sql(expression)
+
+    def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if this is None or pattern is None:
+            return self.function_fallback_sql(expression)
+
+        replacement = expression.args.get("replacement")
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        modifiers = expression.args.get("modifiers")
+
+        unwrapped_mod: exp.Expr | None = modifiers
+        while isinstance(unwrapped_mod, exp.Paren):
+            unwrapped_mod = unwrapped_mod.this
+
+        has_g = False
+        if unwrapped_mod is not None and unwrapped_mod.is_string:
+            has_g = "g" in unwrapped_mod.name
+            extra_flags = sorted({ch for ch in unwrapped_mod.name if ch != "g"})
+            if extra_flags:
+                self.unsupported(
+                    f"Regexp flags {extra_flags} are not supported in Spark REGEXP_REPLACE."
+                )
+        elif modifiers is not None:
+            self.unsupported("Spark REGEXP_REPLACE does not support the modifiers parameter.")
+
+        if occurrence is not None:
+            sign = 1
+            cur: exp.Expr | None = occurrence
+            while True:
+                if isinstance(cur, exp.Paren):
+                    cur = cur.this
+                elif isinstance(cur, exp.Neg):
+                    sign = -sign
+                    cur = cur.this
+                else:
+                    break
+            occ_val = sign * int(cur.to_py()) if cur is not None and cur.is_int else None
+            if occ_val != 0:
+                self.unsupported("Spark REGEXP_REPLACE does not support the occurrence parameter.")
+        elif expression.args.get("single_replace") and not has_g:
+            self.unsupported("Spark REGEXP_REPLACE always replaces all occurrences.")
+
+        return self.func(
+            "REGEXP_REPLACE",
+            this,
+            pattern,
+            replacement if replacement is not None else exp.Literal.string(""),
+            position,
+        )
