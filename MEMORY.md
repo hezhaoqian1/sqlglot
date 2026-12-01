@@ -1,7 +1,82 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `40ba08c` — **139 local commits**, local-only per user confirmation; full `unittest` **`2,263/2,263` OK**)
-**Last Updated**: 2026-12-01 03:35 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `993cbee` — **157 local commits**, local-only — NEVER `git push`; full `unittest` **`2,310/2,310` OK**)
+**Last Updated**: 2026-12-01 17:55 +08:00
+
+---
+
+## 会话交接（2026-12-01）
+
+### 1. 仓库现状与已完成工作（带提交号）
+- **分支与基线**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`（基于 `main` `ba06510`，本地累计 **157 个代码提交**至 `993cbee` + 本次交接文档提交；纯 Python 全量 `unittest` **`2,310/2,310` OK**；**仅本地提交，绝不 `git push` 或改动 `main`**）。
+- **本阶段已完成（`#140`–`#157`，全部经只读审查 `APPROVE` + `ruff`/`mypy`/33 方言 AST 门禁 + 全量 `unittest` 通过；更早的 `#1`–`#139` 见下文及 `HOURLY_BRIEF.md`）**：
+  - **跨方言日期/时间主线（`DT-7.1`–`DT-7.4`）**：
+    - `c7be9bb`（`DT-7.1`）：SQLite 支持 `TsOrDsAdd`/`TimestampAdd`/`TimestampSub`/`DatetimeAdd`/`DatetimeSub`/`AddMonths`。
+    - `d668295`（`DT-7.2`）：解析 MySQL 0/1 参 `UNIX_TIMESTAMP`、SQLite 0/1 参 `UNIXEPOCH`，补齐 MySQL/Doris/StarRocks/SQLite/DuckDB/PG/BQ/Snowflake 转写。
+    - `2a1dee3`（`DT-7.3`）：全方言日期加减解包 `exp.Interval`、补齐 `DateSub`/`Datetime*`/`TimestampSub`、解析 MySQL `ADDDATE`/`SUBDATE`、兜底残缺 0/1 参 AST。
+    - `29a6182`（`DT-7.4`）：DuckDB 18 个日期时间函数与 `EXTRACT`/`DATE_TRUNC`/`TIMESTAMP_TRUNC` 字符串字面量隐式转 `DATE`/`TIME`/`TIMETZ`/`TIMESTAMP`/`TIMESTAMP_NS`，修复 `EXTRACT(NANOSECOND)` 微秒截断与 `TIME` 崩溃（保留 `MONTH` 引脚 `test_duckdb.py:1881`）。
+  - **四类深水区审计修复**：
+    - `cd09b79`（优化器语义）：`eliminate_subqueries`/`pushdown_predicates`/`simplify`/`normalize` 保护 `exp.NONDETERMINISTIC_FUNCTIONS` 与 `exp.TableSample`。
+    - `19de988`（方言丢条件 #1）：新增 `SUPPORTS_PREWHERE`（仅 ClickHouse 为 `True`），非 ClickHouse 方言将 `PREWHERE` 合并进 `WHERE`（含 1 处真实库证明确错的上游断言修正 `tests/dialects/test_clickhouse.py:495`）。
+    - `cfa2f71`（方言丢条件 #2）：`eliminate_qualify`/`eliminate_distinct_on` 保留 `DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET` 并安全展开别名；保留/告警 `FETCH`/`LIMIT` 的 `PERCENT`/`WITH TIES` 与不支持的 `MERGE ... WHEN NOT MATCHED BY SOURCE`。
+    - `ee36819`（分词器吞注释/运算符）：修复 ClickHouse 非标识符 `$` heredoc 吞运算符、`EXPLAIN /* c */` 注释泄露、`$param` 与多词关键字粘连（`$group BY`）、T-SQL `!<`/`!>` 映射与 `\r` 字符串快路径。
+    - `895a8dd`（共享可变状态/缓存污染）：隔离 `MappingSchema` 缓存的 `quoted` 与方言维度、深拷贝 `exp.DataType` 与嵌套表结构（保护全局 `EXPRESSION_METADATA` 单例）、`Generator.no_identify` 加 `try...finally`、清理 `TypeAnnotator` 临时字典。
+  - **`DT-12` 33 方言 `WEEKDAY` / `DAYOFWEEK_ISO` / `EXTRACT(DOW|ISODOW)`（拆分为 8 个 ≤6 文件小提交，0 处改动原生测试）**：
+    - `f869e11`（核心 `DayOfWeekIso(zero_based)` 与 `Generator` 钩子）→ `771900a`（MySQL/Doris/StarRocks/SingleStore）→ `0159510`（Hive/Spark2/Spark/Databricks）→ `b546d38`（DuckDB）→ `1bc03b0`（Snowflake）→ `1b1d5fc`（Postgres + Redshift 算术模拟 `ISODOW`）→ `54c7da1`（Presto/Trino/ClickHouse）→ `993cbee`（BigQuery/SQLite/T-SQL/Exasol/Teradata + 33 方言实测 7 天回归套件 `tests/lab/test_regressions_dt_12_weekday_dow_33_dialects.py`）。
+  - 文档同步：`f20de48`。
+
+### 2. 手上未提交 / 进行中的工作（留在工作区，共 5 个文件 — `DT-13a`）
+- **修改（4 个）**：
+  - `sqlglot/generators/duckdb.py`
+  - `sqlglot/generators/postgres.py`
+  - `sqlglot/generators/tsql.py`
+  - `sqlglot/generators/exasol.py`
+- **新增未跟踪（1 个）**：
+  - `tests/lab/test_regressions_dt_13a_tz_precedence_lastday.py`
+- **已完成进度**：实现了 DuckDB `TIMESTAMPTZ` 括号/显式表达式检测与 `TEXT_TYPES` 移除、DuckDB/Postgres `WeekStart` 算术与二元 `zone` 括号保护、DuckDB/T-SQL `LAST_DAY(NULL, YEAR|QUARTER|WEEK*)` 修复、Exasol `_trunc_sql` 时间戳字符串分流；定向测试 **`479/479`** + `ruff` + `mypy` + 33 方言 AST 门禁（0 新增 diff）均通过，尚未跑全量 `unittest`、未提交。
+- **审查子代理结果（已于 17:52 跑完，无运行中子代理）**：原审查子代理 `8d939364` 返回 **`REQUEST_CHANGES`**，明确指出 **2 个实测 DuckDB 2.0.1 阻塞项 + 1 个小清理项**：
+  1. **[阻塞] `sqlglot/generators/duckdb.py:324-335` `_is_duckdb_timestamptz` 未调用 `_is_explicit_timestamptz`**：`date_sql` 走的是 `_is_duckdb_timestamptz`，导致 `DATE(COALESCE/IF/CASE/NULLIF(col, TIMESTAMP '2024-01-01 20:00:00+00:00'))` 在未标注类型的列分支下漏 `AT TIME ZONE 'UTC'`（上海时区实测返回 `2024-01-02` 错 1 天）。改法：在 `_is_duckdb_timestamptz` 内部短路 `if _is_explicit_timestamptz(cur): return True`（保留 `CurrentTimestamp` 返回 `False`，不破 `test_sqlite.py:1559`），并在 `test_3` 补列分支实测用例。
+  2. **[阻塞] `sqlglot/generators/duckdb.py:5466-5485` `lastday_sql` 漏处理 `CAST(NULL AS DATE|TIMESTAMP)`**：DuckDB 2.0.1 对 `EXTRACT(YEAR|QUARTER FROM CAST(NULL AS DATE|TIMESTAMP))` 同样常量折叠为 `DOUBLE` 致 `MAKE_DATE` Binder 崩溃。改法：区分 `is_bare_null`（包 `CAST(... AS DATE)`）与 `is_null_const`（裸 `Null` 或 `Cast` 包 `Null`，均把 `EXTRACT(YEAR|QUARTER ...)` 转为 `BIGINT`），并补实测用例。
+  3. **[清理] `tests/lab/test_regressions_dt_13a_tz_precedence_lastday.py:97,113`**：删除未使用变量 `q_at_tz` / `_ = q_at_tz`。
+- **子代理说明**：旧会话 4 个子代理目前全部 `idle`，无后台未完成代码任务；新会话按需重新拉起长期 `research` 审查子代理即可（遵循 `D:\oss-labs\SUBAGENT_POLICY.md`：每角色一个长期会话，不按时间轮换）。
+
+### 3. 踩过的坑（务必避开）
+- **PowerShell 5.1 与测试命令**：**不能用 `&&`**（用 `; if ($?) { ... }`），多行 commit message 用 `@'...'@ | git commit -F -`；跑测试必须用 `.venv\Scripts\python.exe -m unittest`，**绝不能用 `discover -s tests`**（会把 `tests/` 放入 `sys.path[0]`，导致 `tests/sqlglot/` 遮蔽真正的 `sqlglot` 包）。
+- **提交纪律与红线**：每次提交严格 **≤5–6 个文件**；禁止改动上游保守断言（仅真实库实测确错时单处修正并附证据）；严禁 `# type: ignore`、`typing.Protocol`、在 `tests/lab/` 中继承 `Parser`/`Tokenizer`/`Generator`/`Expr`（mypyc 约束）；`copy=False` 下生成器绝不可原地修改输入 AST。
+- **DuckDB 2.0.1 陷阱**：`EXTRACT(YEAR|QUARTER FROM CAST(NULL AS DATE|TIMESTAMP))` 会折叠成 `DOUBLE` 崩 `MAKE_DATE`；`EXTRACT(NANOSECOND FROM '...')` 先转 `TIMESTAMP` 会静默截断纳秒且 `TIME -> TIMESTAMP_NS` 崩溃；`TIMEZONE_PATTERN` 必须覆盖 `Z`/`UTC` 否则 `TIMESTAMP_TRUNC(..., zone)` 错一天。
+- **方言与引脚陷阱**：Redshift 无 `EXTRACT(ISODOW)` / `DATE_PART('isodow')`（需 `DOW` 算术模拟）；Snowflake `@s/a--b` 为上游刻意引脚（`test_snowflake.py:3859`），切勿截断；`exp.DataType` 无 `TIMESTAMP_TYPES` 常量（需显式枚举 `DType` 元组）。
+
+### 4. 下一步打算做什么
+1. **收尾 `DT-13a`**：按上述 2 个阻塞项 + 1 处清理改完 `duckdb.py` 与测试 → 审查 `APPROVE` → 全量 `unittest` → 单独提交（5 文件）。
+2. **实现并提交 `DT-13b`（≤6 文件）**：
+   - `sqlglot/parsers/spark.py`：Spark 3 参亚天级 `DATEDIFF` 保留原始操作数；
+   - `sqlglot/dialects/dialect.py:1198-1205`：`format_time('')` 空格式串回退 `or ""`；
+   - `sqlglot/generators/sqlite.py:948`：SQLite `>= (3, 46)` 精确日历月 `QUARTER` 差；
+   - `sqlglot/dialects/postgres.py:50-75`：补 `"am"`/`"pm"`/`"FMHH"`（避开 `"PM"`）；
+   - `sqlglot/generators/bigquery.py:979-993`：`timetostr_sql` 直接利用已有 `this.type` 而不强跑 `annotate_types`；
+   - 新增对应回归测试文件。
+3. **后续队列**：`sqlglot/transforms.py` 原子性检查、低优先 `DT-1`、`PAR-18`（Dremio 崩溃）、Pillar 3 Batch 3 性能补丁（scratch 中 `perf_batch3_expr_core.patch`）。
+
+### 5. 测试、门禁与基准命令（Windows PowerShell，根目录 `D:\oss-labs\sqlglot`）
+```powershell
+# 1. 定向回归测试（示例）
+.venv\Scripts\python.exe -m unittest tests.lab.test_regressions_dt_13a_tz_precedence_lastday
+
+# 2. 全量纯 Python 单元测试（耗时约 3 分钟，同时只跑 1 个重进程）
+$env:OPENBLAS_NUM_THREADS="1"; .venv\Scripts\python.exe -m unittest
+
+# 3. 静态检查与类型检查（必须全 0 错）
+.venv\Scripts\ruff.exe check . ; if ($?) { .venv\Scripts\ruff.exe format --check . } ; if ($?) { .venv\Scripts\mypy.exe sqlglot tests }
+
+# 4. 33 方言 AST 一致性门禁
+.venv\Scripts\python.exe "C:\Users\hezha\.gemini\antigravity-cli\brain\665e9f9b-bc3e-424d-a71b-befa3aa500a2\scratch\ast_identity_gate.py" --check "C:\Users\hezha\.gemini\antigravity-cli\brain\665e9f9b-bc3e-424d-a71b-befa3aa500a2\scratch\head_ast_gate_baseline.json"
+
+# 5. 性能基准（Lab 大 SQL SHA-256 基准 & 官方 parse/transpile/optimize 基准）
+.venv\Scripts\python.exe benchmarks/lab/bench_large_sql.py --runs 5
+.venv\Scripts\python.exe -m benchmarks.parse
+.venv\Scripts\python.exe -m benchmarks.parse --mode transpile
+.venv\Scripts\python.exe -m benchmarks.optimize
+```
 
 ---
 
