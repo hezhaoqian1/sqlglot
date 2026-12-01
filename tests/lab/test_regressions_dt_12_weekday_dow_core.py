@@ -171,6 +171,30 @@ class TestRegressionsDT12WeekdayDowBatches(unittest.TestCase):
         finally:
             con.close()
 
+    def test_b5_snowflake_extract_dow_and_dayofweekiso(self) -> None:
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW FROM d)", read="snowflake", write="spark")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT DATE_PART(DAYOFWEEK, d)", read="snowflake", write="mysql")[0],
+            "SELECT (DAYOFWEEK(d) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT WEEKDAY(d)", read="spark", write="snowflake")[0],
+            "SELECT (DAYOFWEEKISO(TO_DATE(d)) - 1)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(ISODOW FROM d)", read="postgres", write="snowflake")[
+                0
+            ],
+            "SELECT DATE_PART(DAYOFWEEKISO, d)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT EXTRACT(DOW_ISO FROM d)", read="spark", write="snowflake")[0],
+            "SELECT DATE_PART(DAYOFWEEKISO, d)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

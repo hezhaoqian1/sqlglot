@@ -1163,6 +1163,13 @@ class SnowflakeParser(parser.Parser):
         self._retreat(index)
         return self._parse_json_object(agg=False)
 
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        extract = super()._build_extract(part, value)
+        mapped = map_date_part(part, self.dialect) if part else None
+        if isinstance(mapped, (exp.Var, exp.Literal)) and mapped.name.upper() == "DAYOFWEEK":
+            extract.set("zero_based_dow", True)
+        return extract
+
     # https://docs.snowflake.com/en/sql-reference/functions/date_part.html
     # https://docs.snowflake.com/en/sql-reference/functions-date-time.html#label-supported-date-time-parts
     def _parse_date_part(self) -> exp.Expr | None:
@@ -1172,10 +1179,10 @@ class SnowflakeParser(parser.Parser):
             return None
 
         # Handle both syntaxes: DATE_PART(part, expr) and DATE_PART(part FROM expr)
-        expression = self._match_set((TokenType.FROM, TokenType.COMMA)) and self._parse_bitwise()
-        return self.expression(
-            exp.Extract(this=map_date_part(this, self.dialect), expression=expression)
+        expression = (
+            self._parse_bitwise() if self._match_set((TokenType.FROM, TokenType.COMMA)) else None
         )
+        return self._build_extract(map_date_part(this, self.dialect), expression)
 
     def _parse_bracket_key_value(self, is_map: bool = False) -> exp.Expr | None:
         if is_map:
