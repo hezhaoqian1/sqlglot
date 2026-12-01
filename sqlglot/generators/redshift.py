@@ -102,7 +102,6 @@ class RedshiftGenerator(PostgresGenerator):
         exp.JSONExtractScalar: json_extract_segments("JSON_EXTRACT_PATH_TEXT"),
         exp.GroupConcat: groupconcat_sql,
         exp.Hex: lambda self, e: self.func("UPPER", self.func("TO_HEX", self.sql(e, "this"))),
-        exp.RegexpExtract: rename_func("REGEXP_SUBSTR"),
         exp.Select: transforms.preprocess(
             [
                 transforms.eliminate_window_clause,
@@ -448,3 +447,79 @@ class RedshiftGenerator(PostgresGenerator):
         if expression.args.get("zero_based"):
             return self.sql(zero_based_expr)
         return self.sql(exp.paren(zero_based_expr + 1, copy=False))
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_SUBSTR", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        group_val = (
+            unwrapped_group.to_py()
+            if unwrapped_group is not None and unwrapped_group.is_int
+            else None
+        )
+        if unwrapped_group is not None and group_val not in (0, 1):
+            self.unsupported(
+                "Redshift REGEXP_SUBSTR only supports extracting capture group 0 or 1."
+            )
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if unwrapped_params and unwrapped_params.is_string:
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_params.name:
+                if ch == "g":
+                    continue
+                if ch == "e":
+                    if group_val == 0:
+                        continue
+                    if "e" not in translated:
+                        translated.append("e")
+                elif ch in "cip":
+                    translated.append(ch)
+                else:
+                    unsupported_flags.append(ch)
+
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Redshift."
+                )
+            if group_val == 1 and "e" not in translated:
+                translated.append("e")
+            params = exp.Literal.string("".join(translated)) if translated else None
+        elif params is None:
+            if group_val == 1:
+                params = exp.Literal.string("e")
+        elif group_val == 1:
+            self.unsupported(
+                "Redshift REGEXP_SUBSTR cannot combine capture group 1 with non-literal parameters."
+            )
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if params is not None:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occurrence if occurrence is not None else exp.Literal.number(1),
+                    params,
+                ]
+            )
+        elif occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)

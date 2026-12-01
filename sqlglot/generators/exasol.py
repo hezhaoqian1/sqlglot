@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     groupconcat_sql,
     mod_func_sql,
     no_last_day_sql,
+    regexp_capture_group_count,
     rename_func,
     strposition_sql,
     timestrtotime_sql,
@@ -398,8 +399,6 @@ class ExasolGenerator(generator.Generator):
         exp.Rank: unsupported_args("expressions")(lambda *_: "RANK()"),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/dense_rank.htm
         exp.DenseRank: unsupported_args("expressions")(lambda *_: "DENSE_RANK()"),
-        # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/regexp_substr.htm
-        exp.RegexpExtract: unsupported_args("parameters", "group")(rename_func("REGEXP_SUBSTR")),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/regexp_replace.htm
         exp.RegexpReplace: unsupported_args("modifiers")(rename_func("REGEXP_REPLACE")),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/var_pop.htm
@@ -993,3 +992,57 @@ class ExasolGenerator(generator.Generator):
                     ),
                 )
         return self.binary(expression, "REGEXP_LIKE")
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_SUBSTR", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if unwrapped_params and unwrapped_params.is_string:
+            if "e" in unwrapped_params.name and group is None:
+                unwrapped_pattern = pattern
+                while isinstance(unwrapped_pattern, exp.Paren):
+                    unwrapped_pattern = unwrapped_pattern.this
+                count_target = (
+                    exp.Literal.string(unwrapped_pattern.name)
+                    if isinstance(unwrapped_pattern, exp.ByteString)
+                    else unwrapped_pattern
+                )
+                group = exp.Literal.number(
+                    0 if regexp_capture_group_count(count_target) == 0 else 1
+                )
+
+            unsupported_flags = [ch for ch in unwrapped_params.name if ch not in ("c", "e", "g")]
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in Exasol REGEXP_SUBSTR."
+                )
+        elif params is not None:
+            self.unsupported("Exasol REGEXP_SUBSTR does not support a parameters argument.")
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        if unwrapped_group is not None and not (
+            unwrapped_group.is_int and unwrapped_group.to_py() == 0
+        ):
+            self.unsupported("Exasol REGEXP_SUBSTR does not support extracting capture groups.")
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)

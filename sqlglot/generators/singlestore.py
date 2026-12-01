@@ -13,6 +13,7 @@ from sqlglot.dialects.dialect import (
     timestamptrunc_sql,
     date_add_interval_sql,
     timestampdiff_sql,
+    regexp_capture_group_count,
     remove_ts_or_ds_to_date,
 )
 from sqlglot.expressions import DataType
@@ -213,16 +214,6 @@ class SingleStoreGenerator(MySQLGenerator):
                 "REGEXP_MATCH",
                 e.this,
                 e.expression,
-                e.args.get("parameters"),
-            )
-        ),
-        exp.RegexpExtract: unsupported_args("group")(
-            lambda self, e: self.func(
-                "REGEXP_SUBSTR",
-                e.this,
-                e.expression,
-                e.args.get("position"),
-                e.args.get("occurrence"),
                 e.args.get("parameters"),
             )
         ),
@@ -1628,3 +1619,75 @@ class SingleStoreGenerator(MySQLGenerator):
         if expression.args.get("zero_based"):
             return self.sql(zero_based_expr)
         return self.sql(exp.paren(zero_based_expr + 1, copy=False))
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_SUBSTR", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if unwrapped_params and unwrapped_params.is_string:
+            if "e" in unwrapped_params.name and group is None:
+                unwrapped_pattern = pattern
+                while isinstance(unwrapped_pattern, exp.Paren):
+                    unwrapped_pattern = unwrapped_pattern.this
+                count_target = (
+                    exp.Literal.string(unwrapped_pattern.name)
+                    if isinstance(unwrapped_pattern, exp.ByteString)
+                    else unwrapped_pattern
+                )
+                group = exp.Literal.number(
+                    0 if regexp_capture_group_count(count_target) == 0 else 1
+                )
+
+            translated: list[str] = []
+            unsupported_flags: list[str] = []
+            for ch in unwrapped_params.name:
+                if ch in ("e", "g"):
+                    continue
+                if ch in "ci":
+                    translated.append(ch)
+                else:
+                    unsupported_flags.append(ch)
+
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in SingleStore."
+                )
+            params = exp.Literal.string("".join(translated)) if translated else None
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        if unwrapped_group is not None and not (
+            unwrapped_group.is_int and unwrapped_group.to_py() == 0
+        ):
+            self.unsupported(
+                "SingleStore REGEXP_SUBSTR does not support extracting capture groups."
+            )
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if params is not None:
+            args.extend(
+                [
+                    position if position is not None else exp.Literal.number(1),
+                    occurrence if occurrence is not None else exp.Literal.number(1),
+                    params,
+                ]
+            )
+        elif occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_SUBSTR", *args)

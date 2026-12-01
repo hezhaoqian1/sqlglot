@@ -21,6 +21,7 @@ from sqlglot.dialects.dialect import (
     min_or_least,
     no_filter_sql,
     no_ilike_sql,
+    regexp_capture_group_count,
     regexp_replace_sql,
     rename_func,
     sha256_sql,
@@ -572,13 +573,6 @@ class BigQueryGenerator(generator.Generator):
         ),
         exp.PartitionedByProperty: lambda self, e: f"PARTITION BY {self.sql(e, 'this')}",
         exp.Quarter: _extract_part("QUARTER"),
-        exp.RegexpExtract: lambda self, e: self.func(
-            "REGEXP_EXTRACT",
-            e.this,
-            e.expression,
-            e.args.get("position"),
-            e.args.get("occurrence"),
-        ),
         exp.RegexpExtractAll: lambda self, e: self.func("REGEXP_EXTRACT_ALL", e.this, e.expression),
         exp.RegexpReplace: regexp_replace_sql,
         exp.RegexpLike: rename_func("REGEXP_CONTAINS"),
@@ -1304,3 +1298,73 @@ class BigQueryGenerator(generator.Generator):
         if not fmt:
             return self.func("UNIX_SECONDS", exp.cast(this, exp.DType.TIMESTAMPTZ, copy=True))
         return self.func("UNIX_SECONDS", self.func("PARSE_TIMESTAMP", fmt, this))
+
+    def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
+        this = expression.this
+        pattern = expression.expression
+        if not this or not pattern:
+            return self.func("REGEXP_EXTRACT", this, pattern)
+
+        position = expression.args.get("position")
+        occurrence = expression.args.get("occurrence")
+        params = expression.args.get("parameters")
+        group = expression.args.get("group")
+
+        unwrapped_pattern = pattern
+        while isinstance(unwrapped_pattern, exp.Paren):
+            unwrapped_pattern = unwrapped_pattern.this
+        count_target = (
+            exp.Literal.string(unwrapped_pattern.name)
+            if isinstance(unwrapped_pattern, exp.ByteString)
+            else unwrapped_pattern
+        )
+        capture_count = regexp_capture_group_count(count_target)
+
+        unwrapped_params = params
+        while isinstance(unwrapped_params, exp.Paren):
+            unwrapped_params = unwrapped_params.this
+
+        if unwrapped_params and unwrapped_params.is_string:
+            if "e" in unwrapped_params.name and group is None:
+                group = exp.Literal.number(0 if capture_count == 0 else 1)
+
+            unsupported_flags = [ch for ch in unwrapped_params.name if ch not in ("c", "e", "g")]
+            if unsupported_flags:
+                self.unsupported(
+                    f"Regexp flags {sorted(set(unsupported_flags))} are not supported in BigQuery REGEXP_EXTRACT."
+                )
+        elif params is not None:
+            self.unsupported("BigQuery REGEXP_EXTRACT does not support a parameters argument.")
+
+        unwrapped_group = group
+        while isinstance(unwrapped_group, exp.Paren):
+            unwrapped_group = unwrapped_group.this
+
+        if unwrapped_group is not None and not unwrapped_group.is_int:
+            self.unsupported(
+                "BigQuery REGEXP_EXTRACT does not support a dynamic capture group argument."
+            )
+        else:
+            group_val = unwrapped_group.to_py() if unwrapped_group is not None else 0
+            if group_val not in (0, 1):
+                self.unsupported("BigQuery REGEXP_EXTRACT only supports capture group 0 or 1.")
+            elif capture_count is not None and capture_count > 1:
+                self.unsupported(
+                    "BigQuery REGEXP_EXTRACT does not support patterns with more than 1 capturing group."
+                )
+            elif group_val == 0 and capture_count == 1:
+                self.unsupported(
+                    "BigQuery REGEXP_EXTRACT extracts the capturing group rather than group 0 when the pattern contains a capturing group."
+                )
+            elif group_val == 1 and capture_count == 0:
+                self.unsupported(
+                    "BigQuery REGEXP_EXTRACT requires a capturing group in the pattern to extract group 1."
+                )
+
+        args: list[exp.Expr | None] = [this, pattern]
+        if occurrence is not None:
+            args.extend([position if position is not None else exp.Literal.number(1), occurrence])
+        elif position is not None:
+            args.append(position)
+
+        return self.func("REGEXP_EXTRACT", *args)

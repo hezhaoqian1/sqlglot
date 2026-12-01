@@ -129,13 +129,22 @@ def _build_parse_datetime(args: list, dialect: Dialect) -> exp.ParseDatetime:
 
 def _build_regexp_extract(expr_type: type[E], default_group: exp.Expr | None = None) -> t.Callable:
     def _builder(args: list, dialect: Dialect) -> E:
+        pattern = seq_get(args, 1)
+        unwrapped_pattern = pattern
+        while isinstance(unwrapped_pattern, exp.Paren):
+            unwrapped_pattern = unwrapped_pattern.this
+        count_target = (
+            exp.Literal.string(unwrapped_pattern.name)
+            if isinstance(unwrapped_pattern, exp.ByteString)
+            else unwrapped_pattern
+        )
         return expr_type(
             this=seq_get(args, 0),
-            expression=seq_get(args, 1),
+            expression=pattern,
             position=seq_get(args, 2),
             occurrence=seq_get(args, 3),
             group=exp.Literal.number(1)
-            if regexp_capture_group_count(seq_get(args, 1)) == 1
+            if regexp_capture_group_count(count_target) == 1
             else default_group,
             **(
                 {
