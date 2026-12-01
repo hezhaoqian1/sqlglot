@@ -308,8 +308,8 @@ def _left_right_sql(self: PostgresGenerator, expression: exp.Left | exp.Right) -
 
     # Postgres drops characters from the other end for a negative length,
     # so clamp it to 0 to return an empty string instead
-    if expression.args.get("negative_length_returns_empty"):
-        length = exp.If(this=length < 0, true=exp.Literal.number(0), false=length)
+    if length is not None and expression.args.get("negative_length_returns_empty"):
+        length = exp.If(this=length.copy() < 0, true=exp.Literal.number(0), false=length.copy())
 
     return self.func(expression.sql_name(), expression.this, length)
 

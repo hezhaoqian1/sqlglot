@@ -7047,7 +7047,12 @@ class Generator:
         )
 
     def space_sql(self: Generator, expression: exp.Space) -> str:
-        return self.sql(exp.Repeat(this=exp.Literal.string(" "), times=expression.this))
+        return self.sql(
+            exp.Repeat(
+                this=exp.Literal.string(" "),
+                times=expression.this.copy() if expression.this is not None else None,
+            )
+        )
 
     def buildproperty_sql(self, expression: exp.BuildProperty) -> str:
         return f"BUILD {self.sql(expression, 'this')}"

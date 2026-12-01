@@ -112,6 +112,34 @@ def _generated_to_auto_increment(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def _extract_int_literal(expr: exp.Expr) -> int | None:
+    sign = 1
+    cur: exp.Expr | None = expr
+    while True:
+        if isinstance(cur, exp.Paren):
+            cur = cur.this
+        elif isinstance(cur, exp.Neg):
+            sign = -sign
+            cur = cur.this
+        else:
+            break
+    if cur is not None and cur.is_int:
+        return sign * int(cur.to_py())
+    return None
+
+
+def _parenthesize_for_dpipe(expr: exp.Expr) -> exp.Expr:
+    if isinstance(expr, (exp.Binary, exp.Unary)) and not isinstance(expr, (exp.DPipe, exp.Paren)):
+        return exp.paren(expr, copy=False)
+    return expr
+
+
+def _negate_expr(expr: exp.Expr) -> exp.Expr:
+    if isinstance(expr, (exp.Binary, exp.Unary)) and not isinstance(expr, exp.Paren):
+        return exp.Neg(this=exp.paren(expr, copy=False))
+    return exp.Neg(this=expr)
+
+
 def _is_sqlite_aggregate(func: exp.AggFunc) -> bool:
     # SQLite's MIN and MAX are scalar when called with multiple arguments.
     return not isinstance(func, (exp.Min, exp.Max)) or (
@@ -1302,3 +1330,229 @@ class SQLiteGenerator(generator.Generator):
             return self.func("SUBSTRING", expression.this, start, length)
 
         return self.function_fallback_sql(expression)
+
+    def left_sql(self, expression: exp.Left) -> str:
+        this = expression.this
+        length = expression.expression
+        if this is None or length is None:
+            return self.function_fallback_sql(expression)
+
+        # SQLite SUBSTRING(s, 1, n) returns '' for n <= 0 (no chars before index 1),
+        # propagates NULL, and returns s when n > LENGTH(s).
+        if expression.args.get("negative_length_returns_empty"):
+            return self.func("SUBSTRING", this, exp.Literal.number(1), length)
+
+        length_val = _extract_int_literal(length)
+        if length_val is not None:
+            if length_val >= 0:
+                return self.func(
+                    "SUBSTRING", this, exp.Literal.number(1), exp.Literal.number(length_val)
+                )
+            pos_len = exp.Max(
+                this=exp.Literal.number(0),
+                expressions=[exp.Length(this=this.copy()) - exp.Literal.number(-length_val)],
+            )
+            return self.func("SUBSTRING", this, exp.Literal.number(1), pos_len)
+
+        neg_len = exp.Max(
+            this=exp.Literal.number(0),
+            expressions=[exp.Length(this=this.copy()) + length.copy()],
+        )
+        clamped = exp.If(this=length.copy() < 0, true=neg_len, false=length.copy())
+        return self.func("SUBSTRING", this, exp.Literal.number(1), clamped)
+
+    def right_sql(self, expression: exp.Right) -> str:
+        this = expression.this
+        length = expression.expression
+        if this is None or length is None:
+            return self.function_fallback_sql(expression)
+
+        neg_empty = bool(expression.args.get("negative_length_returns_empty"))
+        length_val = _extract_int_literal(length)
+
+        if length_val is not None:
+            if length_val > 0:
+                return self.func("SUBSTRING", this, exp.Literal.number(-length_val))
+            if length_val == 0 or neg_empty:
+                return self.sql(
+                    exp.case()
+                    .when(this.copy().is_(exp.null()), exp.null())
+                    .else_(exp.Literal.string(""))
+                )
+            return self.func("SUBSTRING", this, exp.Literal.number(1 - length_val))
+
+        null_cond = exp.or_(this.copy().is_(exp.null()), length.copy().is_(exp.null()))
+        pos_branch = exp.Substring(this=this.copy(), start=_negate_expr(length.copy()))
+
+        if neg_empty:
+            return self.sql(
+                exp.case()
+                .when(null_cond, exp.null())
+                .when(length.copy() <= 0, exp.Literal.string(""))
+                .else_(pos_branch)
+            )
+
+        neg_branch = exp.Substring(
+            this=this.copy(),
+            start=exp.Literal.number(1) - length.copy(),
+        )
+        return self.sql(
+            exp.case()
+            .when(null_cond, exp.null())
+            .when(length.copy() > 0, pos_branch)
+            .when(length.copy().eq(0), exp.Literal.string(""))
+            .else_(neg_branch)
+        )
+
+    def repeat_sql(self, expression: exp.Repeat) -> str:
+        this = expression.this
+        times = expression.args.get("times")
+        if this is None or times is None:
+            return self.function_fallback_sql(expression)
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+        this_is_str = unwrapped_this is not None and unwrapped_this.is_string
+
+        times_val = _extract_int_literal(times)
+        if times_val is not None:
+            if times_val <= 0:
+                if this_is_str:
+                    return self.sql(exp.Literal.string(""))
+                return self.sql(
+                    exp.case()
+                    .when(this.copy().is_(exp.null()), exp.null())
+                    .else_(exp.Literal.string(""))
+                )
+            return self.func(
+                "REPLACE",
+                exp.Hex(
+                    this=exp.Anonymous(this="ZEROBLOB", expressions=[exp.Literal.number(times_val)])
+                ),
+                exp.Literal.string("00"),
+                this,
+            )
+
+        null_cond: exp.Expr = times.copy().is_(exp.null())
+        if not this_is_str:
+            null_cond = exp.or_(this.copy().is_(exp.null()), null_cond)
+
+        repeat_expr = exp.func(
+            "REPLACE",
+            exp.Hex(this=exp.Anonymous(this="ZEROBLOB", expressions=[times.copy()])),
+            exp.Literal.string("00"),
+            this.copy(),
+        )
+        return self.sql(
+            exp.case()
+            .when(null_cond, exp.null())
+            .when(times.copy() <= 0, exp.Literal.string(""))
+            .else_(repeat_expr)
+        )
+
+    def space_sql(self, expression: exp.Space) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+        return self.repeat_sql(
+            exp.Repeat(this=exp.Literal.string(" "), times=expression.this.copy())
+        )
+
+    def pad_sql(self, expression: exp.Pad) -> str:
+        this = expression.this
+        length = expression.expression
+        if this is None or length is None:
+            return self.function_fallback_sql(expression)
+
+        is_left = bool(expression.args.get("is_left"))
+        fill: exp.Expr = expression.args.get("fill_pattern") or exp.Literal.string(" ")
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+        this_is_str = unwrapped_this is not None and unwrapped_this.is_string
+
+        unwrapped_fill: exp.Expr | None = fill
+        while isinstance(unwrapped_fill, exp.Paren):
+            unwrapped_fill = unwrapped_fill.this
+        fill_str = (
+            unwrapped_fill.name if unwrapped_fill is not None and unwrapped_fill.is_string else None
+        )
+
+        length_val = _extract_int_literal(length)
+
+        null_checks: list[exp.Expr] = []
+        if not this_is_str:
+            null_checks.append(this.copy().is_(exp.null()))
+        if length_val is None:
+            null_checks.append(length.copy().is_(exp.null()))
+        if fill_str is None:
+            null_checks.append(fill.copy().is_(exp.null()))
+
+        if length_val is not None and length_val <= 0:
+            if not null_checks:
+                return self.sql(exp.Literal.string(""))
+            return self.sql(
+                exp.case().when(exp.or_(*null_checks), exp.null()).else_(exp.Literal.string(""))
+            )
+
+        case_expr = exp.case()
+        if null_checks:
+            case_expr = case_expr.when(exp.or_(*null_checks), exp.null())
+        if length_val is None:
+            case_expr = case_expr.when(length.copy() <= 0, exp.Literal.string(""))
+
+        target_len_expr = (
+            exp.Literal.number(length_val) if length_val is not None else length.copy()
+        )
+        case_expr = case_expr.when(
+            exp.Length(this=this.copy()) >= target_len_expr.copy(),
+            exp.Substring(
+                this=this.copy(), start=exp.Literal.number(1), length=target_len_expr.copy()
+            ),
+        )
+
+        if fill_str == "":
+            return self.sql(case_expr.else_(this.copy()))
+
+        if fill_str is None:
+            case_expr = case_expr.when(fill.copy().eq(exp.Literal.string("")), this.copy())
+
+        pad_needed = target_len_expr.copy() - exp.Length(this=this.copy())
+        if fill_str is not None and len(fill_str) == 1:
+            pad_expr: exp.Expr = exp.func(
+                "REPLACE",
+                exp.Hex(this=exp.Anonymous(this="ZEROBLOB", expressions=[pad_needed])),
+                exp.Literal.string("00"),
+                exp.Literal.string(fill_str),
+            )
+        else:
+            fill_len: exp.Expr = (
+                exp.Literal.number(len(fill_str))
+                if fill_str is not None
+                else exp.Length(this=fill.copy())
+            )
+            rep_count = exp.Div(
+                this=exp.paren(pad_needed.copy(), copy=False),
+                expression=fill_len,
+                typed=True,
+            ) + exp.Literal.number(1)
+            repeated_fill = exp.func(
+                "REPLACE",
+                exp.Hex(this=exp.Anonymous(this="ZEROBLOB", expressions=[rep_count])),
+                exp.Literal.string("00"),
+                exp.Literal.string(fill_str) if fill_str is not None else fill.copy(),
+            )
+            pad_expr = exp.Substring(
+                this=repeated_fill,
+                start=exp.Literal.number(1),
+                length=pad_needed,
+            )
+
+        this_dpipe = _parenthesize_for_dpipe(this.copy())
+        combined = (
+            exp.DPipe(this=pad_expr, expression=this_dpipe)
+            if is_left
+            else exp.DPipe(this=this_dpipe, expression=pad_expr)
+        )
+        return self.sql(case_expr.else_(combined))

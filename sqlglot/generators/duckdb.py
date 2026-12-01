@@ -4118,25 +4118,27 @@ class DuckDBGenerator(generator.Generator):
     def _left_right_sql(self, expression: exp.Left | exp.Right, func_name: str) -> str:
         arg = expression.this
         length = expression.expression
+        if arg is None or length is None:
+            return self.function_fallback_sql(expression)
+
         is_binary = _is_binary(arg)
 
         if expression.args.get("negative_length_returns_empty"):
             # A negative length returns an empty string. Clamping it to 0 instead of
             # returning '' directly keeps the result NULL when the input is NULL.
-            length = exp.If(this=length < 0, true=exp.Literal.number(0), false=length)
+            length = exp.If(this=length.copy() < 0, true=exp.Literal.number(0), false=length.copy())
 
         if is_binary:
             # LEFT/RIGHT(blob, n) becomes UNHEX(LEFT/RIGHT(HEX(blob), n * 2))
             # Each byte becomes 2 hex chars, so multiply length by 2
-            hex_arg = exp.Hex(this=arg)
-            hex_length = exp.Mul(this=length, expression=exp.Literal.number(2))
+            hex_arg = exp.Hex(this=arg.copy())
+            hex_length = exp.Mul(this=length.copy(), expression=exp.Literal.number(2))
             result: exp.Expression = exp.Unhex(
                 this=exp.Anonymous(this=func_name, expressions=[hex_arg, hex_length])
             )
-        else:
-            result = exp.Anonymous(this=func_name, expressions=[arg, length])
+            return self.sql(result)
 
-        return self.sql(result)
+        return self.func(func_name, arg, length)
 
     def left_sql(self, expression: exp.Left) -> str:
         return self._left_right_sql(expression, "LEFT")
