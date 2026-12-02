@@ -254,3 +254,37 @@ class TeradataGenerator(generator.Generator):
             return f"({multiplier} * {super().interval_sql(exp.Interval(this=expression.this, unit=exp.var('DAY')))})"
 
         return super().interval_sql(expression)
+
+    def log_sql(self, expression: exp.Log) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        if expr is None:
+            return self.func("LOG", this)
+
+        unwrapped: exp.Expr | None = this
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+        if unwrapped is not None and unwrapped.is_number:
+            try:
+                base_val = unwrapped.to_py()
+            except (ValueError, ArithmeticError):
+                base_val = None
+            if (isinstance(base_val, int) and base_val == 10) or (
+                isinstance(base_val, Decimal) and base_val.is_finite() and base_val == 10
+            ):
+                return self.func("LOG", expr)
+
+        result: exp.Expr = exp.Div(
+            this=exp.Ln(this=expr.copy()),
+            expression=exp.Ln(this=this.copy()),
+            typed=True,
+        )
+        if isinstance(
+            expression.parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.Unary),
+        ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
