@@ -419,6 +419,7 @@ class SnowflakeGenerator(generator.Generator):
     SUPPORTS_MATCH_CONDITION = True
     SUPPORTS_UESCAPE = False
     TRY_SUPPORTED = False
+    LEFT_RIGHT_NEGATIVE_MODE = "empty"
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,

@@ -225,6 +225,55 @@ class TestStr2LeftRightNegativeLength(unittest.TestCase):
                     self.assertEqual(repr(ast), before_repr)
                     self.assertEqual([(id(n), id(n.parent)) for n in ast.walk()], before_parents)
 
+    def test_snowflake_spark_and_redshift_negative_length_lowering(self):
+        # Postgres/DuckDB drop-from-opposite-end -> Snowflake, Spark2, Spark, Databricks, Redshift
+        for src in ("postgres", "duckdb"):
+            for tgt in ("snowflake", "spark2", "spark", "databricks", "redshift"):
+                for fn in ("LEFT", "RIGHT"):
+                    with self.subTest(src=src, tgt=tgt, fn=fn):
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, -2)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, CASE WHEN LENGTH(x) <= 2 THEN 0 ELSE LENGTH(x) - 2 END)",
+                        )
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, 2)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, 2)",
+                        )
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, n)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, CASE WHEN n < 0 THEN CASE WHEN LENGTH(x) <= -n THEN 0 ELSE LENGTH(x) - (-n) END ELSE n END)",
+                        )
+
+        # Redshift clamps negative-empty sources (MySQL/Snowflake/Spark) to 0 without crashing
+        for src in ("mysql", "snowflake", "spark", "databricks"):
+            for fn in ("LEFT", "RIGHT"):
+                with self.subTest(redshift_clamp_src=src, fn=fn):
+                    self.assertEqual(
+                        sqlglot.transpile(f"SELECT {fn}(x, -2)", read=src, write="redshift")[0],
+                        f"SELECT {fn}(x, 0)",
+                    )
+                    self.assertEqual(
+                        sqlglot.transpile(f"SELECT {fn}(x, 2)", read=src, write="redshift")[0],
+                        f"SELECT {fn}(x, 2)",
+                    )
+                    self.assertEqual(
+                        sqlglot.transpile(f"SELECT {fn}(x, n)", read=src, write="redshift")[0],
+                        f"SELECT {fn}(x, CASE WHEN n < 0 THEN 0 ELSE n END)",
+                    )
+
+        # Same-semantics empty-returning cross-dialect pairs stay clean with zero bloat
+        for src, tgt in (
+            ("mysql", "snowflake"),
+            ("snowflake", "spark"),
+            ("spark", "databricks"),
+            ("databricks", "mysql"),
+        ):
+            with self.subTest(same_empty_src=src, same_empty_tgt=tgt):
+                self.assertEqual(
+                    sqlglot.transpile("SELECT LEFT(x, -2), RIGHT(x, n)", read=src, write=tgt)[0],
+                    "SELECT LEFT(x, -2), RIGHT(x, n)",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

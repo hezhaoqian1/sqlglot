@@ -48,6 +48,7 @@ class RedshiftGenerator(PostgresGenerator):
 
     # Redshift doesn't have `WITH` as part of their with_properties so we remove it
     WITH_PROPERTIES_PREFIX = " "
+    LEFT_RIGHT_NEGATIVE_MODE = "error"
 
     PROPERTIES_LOCATION = {
         **PostgresGenerator.PROPERTIES_LOCATION,
@@ -80,7 +81,9 @@ class RedshiftGenerator(PostgresGenerator):
                 exp.SHA2,
                 exp.Getbit,
                 exp.IntDiv,
+                exp.Left,
                 exp.Mod,
+                exp.Right,
                 exp.Round,
                 exp.TryCast,
             }
