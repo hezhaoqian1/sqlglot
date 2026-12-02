@@ -155,6 +155,68 @@ def _build_coerces_to() -> dict[exp.DType, set[exp.DType]]:
     return result
 
 
+_PARAM_CHANGING_FUNCS = (
+    exp.Concat,
+    exp.ConcatWs,
+    exp.DPipe,
+    exp.Pad,
+    exp.Stuff,
+    exp.Substring,
+    exp.Left,
+    exp.Right,
+    exp.Repeat,
+    exp.RegexpReplace,
+    exp.Replace,
+    exp.Trim,
+    exp.Round,
+    exp.Trunc,
+    exp.Floor,
+    exp.Ceil,
+)
+_SQLITE_TEXT_TYPES = exp.DataType.TEXT_TYPES | exp.DataType.TEMPORAL_TYPES
+_SQLITE_BITWISE_BINARY_OPS = (
+    exp.BitwiseAnd,
+    exp.BitwiseOr,
+    exp.BitwiseXor,
+    exp.BitwiseLeftShift,
+    exp.BitwiseRightShift,
+)
+
+
+def _same_sqlite_storage_class(type1: exp.DType, type2: exp.DType) -> bool:
+    if type1 == type2:
+        return True
+    return (
+        (type1 in _SQLITE_TEXT_TYPES and type2 in _SQLITE_TEXT_TYPES)
+        or (type1 in exp.DataType.INTEGER_TYPES and type2 in exp.DataType.INTEGER_TYPES)
+        or (type1 in exp.DataType.FLOAT_TYPES and type2 in exp.DataType.FLOAT_TYPES)
+        or (type1 in exp.DataType.BINARY_TYPES and type2 in exp.DataType.BINARY_TYPES)
+    )
+
+
+def _is_scale_zero_decimal(dtype: exp.DataType) -> bool:
+    if dtype.this not in exp.DataType.REAL_TYPES or not dtype.expressions:
+        return False
+    if len(dtype.expressions) == 1:
+        return True
+    if len(dtype.expressions) == 2:
+        scale_param = dtype.expressions[1]
+        scale_expr = scale_param.this if isinstance(scale_param, exp.DataTypeParam) else scale_param
+        return isinstance(scale_expr, exp.Literal) and scale_expr.is_int and scale_expr.to_py() == 0
+    return False
+
+
+def _strip_scalar_params(dtype: exp.DataType | exp.DType) -> exp.DataType | exp.DType:
+    if (
+        isinstance(dtype, exp.DataType)
+        and dtype.expressions
+        and not dtype.args.get("nested")
+        and isinstance(dtype.this, exp.DType)
+    ):
+        return dtype.this
+    return dtype
+
+
 _COERCES_TO = _build_coerces_to()
 
 
@@ -179,7 +241,7 @@ class TypeAnnotator:
             {
                 # text + numeric will yield the numeric type to match most dialects' semantics
                 (text, numeric): lambda l, r: (
-                    l.type if l.type in exp.DataType.NUMERIC_TYPES else r.type
+                    l.type if l.is_type(*exp.DataType.NUMERIC_TYPES) else r.type
                 )
                 for text in exp.DataType.TEXT_TYPES
                 for numeric in exp.DataType.NUMERIC_TYPES
@@ -598,6 +660,20 @@ class TypeAnnotator:
 
             if spec and (annotator := spec.get("annotator")):
                 annotator(self, expr)
+                if (
+                    isinstance(expr, _PARAM_CHANGING_FUNCS)
+                    and expr.type
+                    and expr.type.expressions
+                    and not (
+                        isinstance(expr, (exp.Floor, exp.Ceil))
+                        and not expr.args.get("decimals")
+                        and not expr.args.get("to")
+                        and _is_scale_zero_decimal(expr.type)
+                    )
+                ):
+                    stripped = _strip_scalar_params(expr.type)
+                    if stripped is not expr.type:
+                        self._set_type(expr, stripped)
             elif spec and (returns := spec.get("returns")):
                 self._set_type(expr, returns)
             else:
@@ -716,35 +792,66 @@ class TypeAnnotator:
         self,
         type1: exp.DataType | exp.DType,
         type2: exp.DataType | exp.DType,
+        *,
+        coerce_numeric: bool = False,
     ) -> exp.DataType | exp.DType:
         """
         Returns type2 if type1 can be coerced into it, otherwise type1.
 
-        If either type is parameterized (e.g. DECIMAL(18, 2) contains two parameters),
-        we assume type1 does not coerce into type2, so we also return it in this case.
+        Preserves parameterized scalar types (e.g. DECIMAL(18, 2), VARCHAR(10)) only when
+        both operands share the exact same type or one side is NULL; otherwise drops stale
+        precision/scale/length parameters during coercion.
         """
         if isinstance(type1, exp.DataType):
-            if type1.expressions or not isinstance(type1.this, exp.DType):
+            if type1.args.get("nested") or not isinstance(type1.this, exp.DType):
                 return type1
             type1_value = type1.this
+            type1_parameterized = bool(type1.expressions)
         else:
             type1_value = type1
+            type1_parameterized = False
 
         if isinstance(type2, exp.DataType):
-            if type2.expressions or not isinstance(type2.this, exp.DType):
+            if type2.args.get("nested") or not isinstance(type2.this, exp.DType):
                 return type2
             type2_value = type2.this
+            type2_parameterized = bool(type2.expressions)
         else:
             type2_value = type2
+            type2_parameterized = False
 
         # We propagate the UNKNOWN type upwards if found
         if exp.DType.UNKNOWN in (type1_value, type2_value):
             return exp.DType.UNKNOWN
 
         if type1_value == exp.DType.NULL:
-            return type2_value
+            return type2
         if type2_value == exp.DType.NULL:
-            return type1_value
+            return type1
+
+        if type1_parameterized and type2_parameterized and type1 == type2:
+            return type1
+
+        if not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY:
+            if type1_value != type2_value and (
+                type1_value in _SQLITE_TEXT_TYPES and type2_value in _SQLITE_TEXT_TYPES
+            ):
+                if (
+                    type1_value in exp.DataType.TEMPORAL_TYPES
+                    or type2_value in exp.DataType.TEMPORAL_TYPES
+                ):
+                    if type2_value in exp.DataType.TEXT_TYPES:
+                        return type2_value
+                    if type1_value in exp.DataType.TEXT_TYPES:
+                        return type1_value
+                    return exp.DType.TEXT
+            elif not _same_sqlite_storage_class(type1_value, type2_value):
+                if not (
+                    coerce_numeric
+                    and type1_value in exp.DataType.NUMERIC_TYPES
+                    and type2_value in exp.DataType.NUMERIC_TYPES
+                ):
+                    return exp.DType.UNKNOWN
 
         return type2_value if type2_value in self.coerces_to.get(type1_value, {}) else type1_value
 
@@ -898,10 +1005,28 @@ class TypeAnnotator:
         # the types are sibling @trait classes, rejecting instances of the second type.
         if issubclass(type(expression), (exp.Connector, exp.Predicate)):
             self._set_type(expression, exp.DType.BOOLEAN)
+        elif not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY and isinstance(
+            expression, _SQLITE_BITWISE_BINARY_OPS
+        ):
+            # In SQLite, bitwise binary operators always coerce operands to 64-bit INTEGER.
+            self._set_type(expression, exp.DType.BIGINT)
+        elif not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY and isinstance(expression, exp.Mod):
+            # In SQLite, `%` / `MOD()` yields INTEGER or REAL depending on operator and operand types.
+            self._set_type(expression, exp.DType.UNKNOWN)
+        elif not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY and (
+            (left_type in exp.DataType.TEXT_TYPES and right_type in exp.DataType.NUMERIC_TYPES)
+            or (right_type in exp.DataType.TEXT_TYPES and left_type in exp.DataType.NUMERIC_TYPES)
+        ):
+            # In SQLite, arithmetic between TEXT and NUMERIC dynamically yields INTEGER or REAL
+            # depending on the string contents (e.g. '1.5' + 1 = 2.5 REAL, '0' + 1 = 1 INTEGER).
+            self._set_type(expression, exp.DType.UNKNOWN)
         elif (left_type, right_type) in self.binary_coercions:
-            self._set_type(expression, self.binary_coercions[(left_type, right_type)](left, right))
+            coerced = self.binary_coercions[(left_type, right_type)](left, right)
+            self._set_type(
+                expression, _strip_scalar_params(coerced) if coerced is not None else None
+            )
         else:
-            self._annotate_by_args(expression, left, right)
+            self._annotate_by_args(expression, left, right, coerce_numeric=True)
             if (
                 expression.type
                 and expression.type.this in exp.DataType.TEXT_TYPES
@@ -930,6 +1055,10 @@ class TypeAnnotator:
                 )
             ):
                 self._set_type(expression, exp.DType.UNKNOWN)
+            elif expression.type and expression.type.expressions:
+                stripped = _strip_scalar_params(expression.type)
+                if stripped is not expression.type:
+                    self._set_type(expression, stripped)
 
         if isinstance(expression, exp.Is) or (
             left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
@@ -941,6 +1070,10 @@ class TypeAnnotator:
     def _annotate_unary(self, expression: E) -> E:
         if isinstance(expression, exp.Not):
             self._set_type(expression, exp.DType.BOOLEAN)
+        elif not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY and isinstance(
+            expression, exp.BitwiseNot
+        ):
+            self._set_type(expression, exp.DType.BIGINT)
         elif (
             isinstance(expression, (exp.Neg, exp.BitwiseNot))
             and expression.this.type
@@ -976,10 +1109,12 @@ class TypeAnnotator:
         *args: str | exp.Expr,
         promote: bool = False,
         array: bool = False,
+        coerce_numeric: bool = False,
     ) -> E:
         literal_type = None
         non_literal_type = None
         nested_type = None
+        all_literals_zero = True
 
         for arg in args:
             if isinstance(arg, str):
@@ -1010,9 +1145,15 @@ class TypeAnnotator:
                 if expr_type.args.get("nested"):
                     nested_type = expr_type
                 elif isinstance(expr, exp.Literal):
-                    literal_type = self._maybe_coerce(literal_type or expr_type, expr_type)
+                    if all_literals_zero and not (expr.is_int and expr.to_py() == 0):
+                        all_literals_zero = False
+                    literal_type = self._maybe_coerce(
+                        literal_type or expr_type, expr_type, coerce_numeric=coerce_numeric
+                    )
                 else:
-                    non_literal_type = self._maybe_coerce(non_literal_type or expr_type, expr_type)
+                    non_literal_type = self._maybe_coerce(
+                        non_literal_type or expr_type, expr_type, coerce_numeric=coerce_numeric
+                    )
 
         result_type = None
 
@@ -1035,10 +1176,26 @@ class TypeAnnotator:
                     literal_this_type in exp.DataType.REAL_TYPES
                     and non_literal_this_type in exp.DataType.REAL_TYPES
                 ):
-                    result_type = non_literal_type
+                    result_type = _strip_scalar_params(non_literal_type)
+
+            if (
+                result_type is None
+                and all_literals_zero
+                and not coerce_numeric
+                and self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+                and isinstance(non_literal_type, exp.DataType)
+                and non_literal_type.expressions
+                and not non_literal_type.args.get("nested")
+                and non_literal_type.this in exp.DataType.REAL_TYPES
+            ):
+                # Integer literal 0 fits in any DECIMAL(p, s) without changing precision or scale
+                # (e.g. Snowflake ZEROIFNULL(x::DECIMAL(10, 2)) -> IF(x IS NULL, 0, x)).
+                result_type = non_literal_type
 
             if result_type is None:
-                result_type = self._maybe_coerce(non_literal_type, literal_type)
+                result_type = self._maybe_coerce(
+                    non_literal_type, literal_type, coerce_numeric=coerce_numeric
+                )
         else:
             result_type = (
                 literal_type or non_literal_type or (exp.DType.NULL if array else exp.DType.UNKNOWN)
@@ -1052,6 +1209,10 @@ class TypeAnnotator:
                 self._set_type(expression, exp.DType.BIGINT)
             elif this_type in exp.DataType.FLOAT_TYPES:
                 self._set_type(expression, exp.DType.DOUBLE)
+            elif this_type in exp.DataType.REAL_TYPES:
+                stripped = _strip_scalar_params(result_type)
+                if stripped is not result_type:
+                    self._set_type(expression, stripped)
 
         if array and not expression.is_type(exp.DType.UNKNOWN):
             self._set_type(
@@ -1137,14 +1298,19 @@ class TypeAnnotator:
         ):
             self._set_type(
                 expression,
-                self._maybe_coerce(left_type, right_type)
+                self._maybe_coerce(left_type, right_type, coerce_numeric=True)
                 if coerce_integer_operands
                 else exp.DType.BIGINT,
             )
         else:
-            self._set_type(expression, self._maybe_coerce(left_type, right_type))
+            self._set_type(
+                expression, self._maybe_coerce(left_type, right_type, coerce_numeric=True)
+            )
             if expression.type and expression.type.this not in exp.DataType.REAL_TYPES:
-                self._set_type(expression, self._maybe_coerce(expression.type, exp.DType.DOUBLE))
+                self._set_type(
+                    expression,
+                    self._maybe_coerce(expression.type, exp.DType.DOUBLE, coerce_numeric=True),
+                )
             if expression.type and expression.type.this in exp.DataType.TEXT_TYPES:
                 self._set_type(expression, exp.DType.UNKNOWN)
 
