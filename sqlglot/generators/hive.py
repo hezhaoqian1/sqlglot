@@ -256,6 +256,7 @@ class HiveGenerator(generator.Generator):
     PARSE_JSON_NAME: str | None = "PARSE_JSON"
     PAD_FILL_PATTERN_IS_REQUIRED = True
     SUPPORTS_MEDIAN = False
+    SUPPORTS_PMOD = True
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
     ALTER_SET_TYPE = ""
@@ -443,9 +444,6 @@ class HiveGenerator(generator.Generator):
 
     def datesub_sql(self, expression: exp.DateSub) -> str:
         return self.dateadd_sql(expression)
-
-    def pmod_sql(self, expression: exp.Pmod) -> str:
-        return self.func("PMOD", expression.this, expression.expression)
 
     def format_time(
         self,

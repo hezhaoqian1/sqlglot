@@ -157,6 +157,14 @@ def build_mod(args: BuilderArgs, dialect: Dialect) -> exp.Mod:
     return exp.Mod(this=this, expression=expression, safe=dialect.SAFE_DIVISION)
 
 
+def build_pmod(args: BuilderArgs, dialect: Dialect) -> exp.Pmod:
+    return exp.Pmod(
+        this=seq_get(args, 0),
+        expression=seq_get(args, 1),
+        safe=dialect.SAFE_DIVISION,
+    )
+
+
 def build_pad(args: BuilderArgs, is_left: bool = True):
     return exp.Pad(
         this=seq_get(args, 0),
@@ -483,6 +491,7 @@ class Parser:
         "LEFTPAD": lambda args: build_pad(args),
         "LTRIM": lambda args: build_trim(args),
         "MOD": build_mod,
+        "PMOD": build_pmod,
         "RIGHTPAD": lambda args: build_pad(args, is_left=False),
         "RPAD": lambda args: build_pad(args, is_left=False),
         "RTRIM": lambda args: build_trim(args, is_left=False),

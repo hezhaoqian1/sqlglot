@@ -635,6 +635,9 @@ class Generator:
     # Whether UNIX_SECONDS(timestamp) is supported
     SUPPORTS_UNIX_SECONDS = False
 
+    # Whether PMOD(dividend, divisor) with floored sign-of-divisor semantics is supported natively
+    SUPPORTS_PMOD = False
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5549,6 +5552,9 @@ class Generator:
         divisor = expression.expression
         if this is None or divisor is None:
             return self.function_fallback_sql(expression)
+
+        if self.SUPPORTS_PMOD:
+            return self.func("PMOD", this, divisor)
 
         wrap = (exp.Binary, exp.Not, exp.Predicate)
         safe = expression.args.get("safe")
