@@ -2700,6 +2700,250 @@ def is_json_expr(expression: exp.Expr | None, include_variant: bool = False) -> 
     )
 
 
+_DATE_ARITH_OTHER = 0
+_DATE_ARITH_DATE = 1
+_DATE_ARITH_INT = 2
+
+_DATE_ONLY_EXPRS: tuple[type[exp.Expr], ...] = (
+    exp.CurrentDate,
+    exp.Date,
+    exp.DateFromParts,
+    exp.DateStrToDate,
+    exp.LastDay,
+    exp.TsOrDsToDate,
+)
+
+
+def _classify_date_arith(
+    expression: exp.Expr | None,
+    *,
+    allow_date_diff: bool = True,
+    cache: dict[int, int] | None = None,
+) -> int:
+    if expression is None:
+        return _DATE_ARITH_OTHER
+    if cache is None:
+        cache = {}
+
+    root_id = id(expression)
+    if root_id in cache:
+        return cache[root_id]
+
+    stack: list[tuple[exp.Expr, bool]] = [(expression, False)]
+    while stack:
+        node, expanded = stack.pop()
+        node_id = id(node)
+        if node_id in cache:
+            continue
+
+        expr: exp.Expr | None = node
+        while isinstance(expr, exp.Paren):
+            expr = expr.this
+        if expr is None:
+            cache[node_id] = _DATE_ARITH_OTHER
+            continue
+
+        expr_id = id(expr)
+        if expr_id in cache:
+            cache[node_id] = cache[expr_id]
+            continue
+
+        if isinstance(expr, (exp.Add, exp.Sub)):
+            lhs = expr.this
+            rhs = expr.expression
+            if lhs is None or rhs is None or expr.args.get("operator") is not None:
+                result = _DATE_ARITH_OTHER
+            elif not expanded:
+                stack.append((node, True))
+                if id(rhs) not in cache:
+                    stack.append((rhs, False))
+                if id(lhs) not in cache:
+                    stack.append((lhs, False))
+                continue
+            else:
+                left = cache.get(id(lhs), _DATE_ARITH_OTHER)
+                right = cache.get(id(rhs), _DATE_ARITH_OTHER)
+                if isinstance(expr, exp.Add):
+                    if (left == _DATE_ARITH_DATE and right == _DATE_ARITH_INT) or (
+                        left == _DATE_ARITH_INT and right == _DATE_ARITH_DATE
+                    ):
+                        result = _DATE_ARITH_DATE
+                    elif left == _DATE_ARITH_INT and right == _DATE_ARITH_INT:
+                        result = _DATE_ARITH_INT
+                    else:
+                        result = _DATE_ARITH_OTHER
+                else:
+                    if left == _DATE_ARITH_DATE and right == _DATE_ARITH_INT:
+                        result = _DATE_ARITH_DATE
+                    elif (
+                        allow_date_diff and left == _DATE_ARITH_DATE and right == _DATE_ARITH_DATE
+                    ) or (left == _DATE_ARITH_INT and right == _DATE_ARITH_INT):
+                        result = _DATE_ARITH_INT
+                    else:
+                        result = _DATE_ARITH_OTHER
+            cache[expr_id] = result
+            cache[node_id] = result
+            continue
+
+        if expr.type and not expr.is_type(exp.DType.UNKNOWN):
+            if expr.is_type(exp.DType.DATE, exp.DType.DATE32):
+                result = _DATE_ARITH_DATE
+            elif expr.is_type(*exp.DataType.INTEGER_TYPES):
+                result = _DATE_ARITH_INT
+            else:
+                result = _DATE_ARITH_OTHER
+        elif isinstance(expr, _DATE_ONLY_EXPRS):
+            result = _DATE_ARITH_DATE
+        elif isinstance(expr, exp.Literal):
+            result = _DATE_ARITH_INT if expr.is_int else _DATE_ARITH_OTHER
+        elif isinstance(expr, exp.DateDiff):
+            result = _DATE_ARITH_INT
+        elif isinstance(expr, exp.Neg):
+            inner = expr.this
+            if inner is None:
+                result = _DATE_ARITH_OTHER
+            elif not expanded:
+                stack.append((node, True))
+                if id(inner) not in cache:
+                    stack.append((inner, False))
+                continue
+            else:
+                result = (
+                    _DATE_ARITH_INT
+                    if cache.get(id(inner), _DATE_ARITH_OTHER) == _DATE_ARITH_INT
+                    else _DATE_ARITH_OTHER
+                )
+        elif isinstance(expr, (exp.Mul, exp.IntDiv, exp.Mod)):
+            lhs = expr.this
+            rhs = expr.expression
+            if lhs is None or rhs is None:
+                result = _DATE_ARITH_OTHER
+            elif not expanded:
+                stack.append((node, True))
+                if id(rhs) not in cache:
+                    stack.append((rhs, False))
+                if id(lhs) not in cache:
+                    stack.append((lhs, False))
+                continue
+            else:
+                result = (
+                    _DATE_ARITH_INT
+                    if cache.get(id(lhs), _DATE_ARITH_OTHER) == _DATE_ARITH_INT
+                    and cache.get(id(rhs), _DATE_ARITH_OTHER) == _DATE_ARITH_INT
+                    else _DATE_ARITH_OTHER
+                )
+        else:
+            result = _DATE_ARITH_OTHER
+
+        cache[expr_id] = result
+        cache[node_id] = result
+
+    return cache.get(root_id, _DATE_ARITH_OTHER)
+
+
+def is_date_only_expr(expression: exp.Expr | None) -> bool:
+    return _classify_date_arith(expression) == _DATE_ARITH_DATE
+
+
+def date_add_sub_to_delta(
+    expression: exp.Add | exp.Sub,
+    *,
+    allow_date_diff: bool = True,
+    include_date_diff_unit: bool = True,
+    cache: dict[int, int] | None = None,
+) -> exp.DateAdd | exp.DateSub | exp.DateDiff | None:
+    this, other = expression.this, expression.expression
+    if this is None or other is None or expression.args.get("operator") is not None:
+        return None
+
+    left = _classify_date_arith(this, allow_date_diff=allow_date_diff, cache=cache)
+    if left == _DATE_ARITH_OTHER:
+        return None
+    right = _classify_date_arith(other, allow_date_diff=allow_date_diff, cache=cache)
+
+    if isinstance(expression, exp.Add):
+        if left == _DATE_ARITH_DATE and right == _DATE_ARITH_INT:
+            return exp.DateAdd(this=this.copy(), expression=other.copy(), unit=exp.var("DAY"))
+        if left == _DATE_ARITH_INT and right == _DATE_ARITH_DATE:
+            return exp.DateAdd(this=other.copy(), expression=this.copy(), unit=exp.var("DAY"))
+        return None
+
+    if left != _DATE_ARITH_DATE:
+        return None
+    if right == _DATE_ARITH_INT:
+        return exp.DateSub(this=this.copy(), expression=other.copy(), unit=exp.var("DAY"))
+    if allow_date_diff and right == _DATE_ARITH_DATE:
+        return exp.DateDiff(
+            this=this.copy(),
+            expression=other.copy(),
+            unit=exp.var("DAY") if include_date_diff_unit else None,
+        )
+    return None
+
+
+def date_arith_binary_sql(
+    self: Generator,
+    expression: exp.Add | exp.Sub,
+    op: str,
+    *,
+    allow_date_diff: bool = True,
+    include_date_diff_unit: bool = True,
+    interval_handler: t.Callable[[exp.Add | exp.Sub], str | None] | None = None,
+) -> str:
+    binary_type = type(expression)
+    lhs = expression.this
+    rhs = expression.expression
+
+    if type(lhs) is not binary_type and type(rhs) is not binary_type:
+        if interval_handler is not None:
+            handled = interval_handler(expression)
+            if handled is not None:
+                return handled
+        delta = date_add_sub_to_delta(
+            expression,
+            allow_date_diff=allow_date_diff,
+            include_date_diff_unit=include_date_diff_unit,
+        )
+        if delta is not None:
+            return self.sql(delta)
+        return self.binary(expression, op)
+
+    cache: dict[int, int] = {}
+    _classify_date_arith(expression, allow_date_diff=allow_date_diff, cache=cache)
+
+    sqls: list[str] = []
+    stack: list[None | str | exp.Expr] = [expression]
+
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            sqls.append(node)
+        elif isinstance(node, (exp.Add, exp.Sub)) and type(node) is binary_type:
+            if interval_handler is not None:
+                handled = interval_handler(node)
+                if handled is not None:
+                    sqls.append(handled)
+                    continue
+            delta = date_add_sub_to_delta(
+                node,
+                allow_date_diff=allow_date_diff,
+                include_date_diff_unit=include_date_diff_unit,
+                cache=cache,
+            )
+            if delta is not None:
+                sqls.append(self.sql(delta))
+                continue
+            op_func = node.args.get("operator")
+            node_op = f"OPERATOR({self.sql(op_func)})" if op_func else op
+            stack.append(node.args.get("expression"))
+            stack.append(f" {self.maybe_comment(node_op, comments=node.comments)} ")
+            stack.append(node.args.get("this"))
+        else:
+            sqls.append(self.sql(node))
+
+    return "".join(sqls)
+
+
 def object_agg_not_null_filter(
     key: exp.Expr, value: exp.Expr, extra: exp.Expr | None = None
 ) -> exp.Expr:

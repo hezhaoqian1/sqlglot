@@ -9,6 +9,7 @@ from sqlglot.dialects.dialect import (
     array_slice_to_slice_sql,
     bool_xor_sql,
     bracket_to_element_at_sql,
+    date_arith_binary_sql,
     datestrtodate_sql,
     encode_decode_sql,
     if_sql,
@@ -1322,3 +1323,9 @@ class PrestoGenerator(generator.Generator):
             pattern,
             replacement if replacement is not None else exp.Literal.string(""),
         )
+
+    def add_sql(self, expression: exp.Add) -> str:
+        return date_arith_binary_sql(self, expression, "+")
+
+    def sub_sql(self, expression: exp.Sub) -> str:
+        return date_arith_binary_sql(self, expression, "-")
