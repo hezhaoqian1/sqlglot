@@ -177,7 +177,7 @@ class Pi(Expression, Func):
 
 
 class Pmod(Expression, Func):
-    arg_types = {"this": True, "expression": True, "safe": False}
+    arg_types = {"this": True, "expression": True, "safe": False, "non_negative": False}
 
 
 class Rint(Expression, Func):

@@ -967,3 +967,18 @@ class ClickHouseGenerator(generator.Generator):
         repl_out = replacement if replacement is not None else exp.Literal.string("")
         func_name = "replaceRegexpOne" if is_single else "replaceRegexpAll"
         return self.func(func_name, this, pat_out, repl_out)
+
+    def pmod_sql(self, expression: exp.Pmod) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return super().pmod_sql(expression)
+
+        if expression.args.get("non_negative"):
+            func_name = "positiveModuloOrNull" if expression.args.get("safe") else "positiveModulo"
+            return self.func(func_name, this, divisor)
+
+        if self._is_positive_number_literal(divisor):
+            return self.func("positiveModulo", this, divisor)
+
+        return super().pmod_sql(expression)

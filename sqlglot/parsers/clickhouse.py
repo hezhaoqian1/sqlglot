@@ -359,6 +359,24 @@ class ClickHouseParser(parser.Parser):
         "MATCH": exp.RegexpLike.from_arg_list,
         "NOTLIKE": build_like(exp.Like, not_like=True),
         "PARSEDATETIME": _build_datetime_format(exp.ParseDatetime),
+        **dict.fromkeys(
+            ("PMOD", "POSITIVEMODULO", "POSITIVE_MODULO"),
+            lambda args: exp.Pmod(
+                this=seq_get(args, 0),
+                expression=seq_get(args, 1),
+                safe=False,
+                non_negative=True,
+            ),
+        ),
+        **dict.fromkeys(
+            ("PMODORNULL", "POSITIVEMODULOORNULL", "POSITIVE_MODULO_OR_NULL"),
+            lambda args: exp.Pmod(
+                this=seq_get(args, 0),
+                expression=seq_get(args, 1),
+                safe=True,
+                non_negative=True,
+            ),
+        ),
         "RANDCANONICAL": exp.Rand.from_arg_list,
         "REGEXP_REPLACE": _build_regexp_replace("REGEXP_REPLACE"),
         "REPLACEREGEXPALL": _build_regexp_replace("replaceRegexpAll"),

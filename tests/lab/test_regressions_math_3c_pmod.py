@@ -138,8 +138,22 @@ class TestMath3cPmodLowering(unittest.TestCase):
             exp.Pmod(this=exp.column("a")),
             exp.Pmod(expression=exp.column("b")),
             exp.Pmod(this=exp.Paren(), expression=exp.Paren(), safe=True),
+            exp.Pmod(
+                this=exp.column("a"),
+                expression=exp.Literal(this="not_a_number", is_string=False),
+                non_negative=True,
+            ),
         ):
-            for tgt in ("duckdb", "postgres", "sqlite", "bigquery", "spark", "doris", "starrocks"):
+            for tgt in (
+                "duckdb",
+                "postgres",
+                "sqlite",
+                "bigquery",
+                "spark",
+                "doris",
+                "starrocks",
+                "clickhouse",
+            ):
                 with self.subTest(tgt=tgt):
                     self.assertIsInstance(malformed.sql(tgt), str)
 
@@ -224,6 +238,189 @@ class TestMath3cPmodLowering(unittest.TestCase):
             with self.subTest(src=src, check="copy_false"):
                 for tgt in ("doris", "starrocks", "spark", "duckdb", "postgres"):
                     ast = sqlglot.parse_one("SELECT PMOD(a + 1, b - 2)", read=src)
+                    before_repr = repr(ast)
+                    before_parents = [(id(n), id(n.parent)) for n in ast.walk()]
+                    out1 = ast.sql(tgt, copy=False)
+                    out2 = ast.sql(tgt, copy=False)
+                    self.assertEqual(out1, out2)
+                    self.assertEqual(repr(ast), before_repr)
+                    self.assertEqual([(id(n), id(n.parent)) for n in ast.walk()], before_parents)
+
+    def test_clickhouse_positive_modulo_and_or_null(self):
+        ddb = duckdb.connect()
+        sq = sqlite3.connect(":memory:")
+
+        # ClickHouse Euclidean aliases parse to exp.Pmod(non_negative=True)
+        for fn in ("positiveModulo", "positive_modulo", "pmod"):
+            with self.subTest(unsafe_fn=fn):
+                ast = sqlglot.parse_one(f"SELECT {fn}(a, b)", read="clickhouse")
+                node = ast.find(exp.Pmod)
+                self.assertIsInstance(node, exp.Pmod)
+                assert node is not None
+                self.assertIs(node.args.get("non_negative"), True)
+                self.assertIs(node.args.get("safe"), False)
+                self.assertEqual(ast.sql("clickhouse"), "SELECT positiveModulo(a, b)")
+
+        for fn in ("positiveModuloOrNull", "positive_modulo_or_null", "pmodOrNull"):
+            with self.subTest(safe_fn=fn):
+                ast = sqlglot.parse_one(f"SELECT {fn}(a, b)", read="clickhouse")
+                node = ast.find(exp.Pmod)
+                self.assertIsInstance(node, exp.Pmod)
+                assert node is not None
+                self.assertIs(node.args.get("non_negative"), True)
+                self.assertIs(node.args.get("safe"), True)
+                self.assertEqual(ast.sql("clickhouse"), "SELECT positiveModuloOrNull(a, b)")
+
+        # Live DuckDB & SQLite parity against ClickHouse PositiveModuloImpl (always in [0, |b|))
+        euclidean_cases = [
+            ("10", "3", 1),
+            ("-10", "3", 2),
+            ("-1", "10", 9),
+            ("-6", "3", 0),
+            ("0", "3", 0),
+            ("10", "-3", 1),
+            ("-10", "-3", 2),
+            ("5", "-2", 1),
+            ("-5", "-2", 1),
+            ("-6", "-3", 0),
+            ("7.5", "-3", 1.5),
+            ("-7.5", "-3", 1.5),
+            ("-7.5", "2.5", 0.0),
+            ("NULL", "-3", None),
+            ("7", "NULL", None),
+        ]
+        for fn in ("positiveModulo", "positiveModuloOrNull"):
+            for a, b, expected in euclidean_cases:
+                q = f"SELECT {fn}({a}, {b})"
+                with self.subTest(q=q):
+                    duck_sql = sqlglot.transpile(q, read="clickhouse", write="duckdb")[0]
+                    sqlite_sql = sqlglot.transpile(q, read="clickhouse", write="sqlite")[0]
+                    self.assertNotIn("positiveModulo", duck_sql)
+                    self.assertNotIn("positiveModulo", sqlite_sql)
+                    dv = ddb.execute(duck_sql).fetchone()[0]
+                    sv = sq.execute(sqlite_sql).fetchone()[0]
+                    if expected is None:
+                        self.assertIsNone(dv, duck_sql)
+                        self.assertIsNone(sv, sqlite_sql)
+                    elif isinstance(expected, float):
+                        self.assertAlmostEqual(float(dv), expected, msg=duck_sql)
+                        self.assertAlmostEqual(float(sv), expected, msg=sqlite_sql)
+                    else:
+                        self.assertEqual(dv, expected, duck_sql)
+                        self.assertEqual(sv, expected, sqlite_sql)
+
+        # Zero divisor: positiveModulo throws in DuckDB; positiveModuloOrNull returns NULL
+        unsafe_zero_sql = sqlglot.transpile(
+            "SELECT positiveModulo(7, 0)", read="clickhouse", write="duckdb"
+        )[0]
+        with self.assertRaises(duckdb.Error):
+            ddb.execute(unsafe_zero_sql).fetchone()
+
+        safe_zero_duck = sqlglot.transpile(
+            "SELECT positiveModuloOrNull(7, 0)", read="clickhouse", write="duckdb"
+        )[0]
+        safe_zero_sqlite = sqlglot.transpile(
+            "SELECT positiveModuloOrNull(7, 0)", read="clickhouse", write="sqlite"
+        )[0]
+        self.assertIsNone(ddb.execute(safe_zero_duck).fetchone()[0], safe_zero_duck)
+        self.assertIsNone(sq.execute(safe_zero_sqlite).fetchone()[0], safe_zero_sqlite)
+
+        # Cross-dialect lowering from ClickHouse
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(-1, 10)", read="clickhouse", write="spark")[0],
+            "SELECT PMOD(-1, 10)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(10, -3)", read="clickhouse", write="spark")[0],
+            "SELECT PMOD(10, ABS(-3))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(a, b)", read="clickhouse", write="spark")[0],
+            "SELECT PMOD(a, ABS(b))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(a, b)", read="clickhouse", write="doris")[0],
+            "SELECT PMOD(a, ABS(b))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(a, b)", read="clickhouse", write="starrocks")[
+                0
+            ],
+            "SELECT PMOD(a, ABS(b))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT positiveModulo(a, b)", read="clickhouse", write="postgres")[
+                0
+            ],
+            "SELECT (((a % ABS(b)) + ABS(b)) % ABS(b))",
+        )
+        self.assertEqual(
+            sqlglot.transpile(
+                "SELECT positiveModuloOrNull(a, b)", read="clickhouse", write="postgres"
+            )[0],
+            "SELECT (((a % NULLIF(ABS(b), 0)) + ABS(b)) % NULLIF(ABS(b), 0))",
+        )
+        self.assertEqual(
+            sqlglot.transpile(
+                "SELECT positiveModuloOrNull(a, b)", read="clickhouse", write="bigquery"
+            )[0],
+            "SELECT (MOD((MOD(a, NULLIF(ABS(b), 0))) + ABS(b), NULLIF(ABS(b), 0)))",
+        )
+
+        # Spark/Hive/Doris/StarRocks PMOD -> ClickHouse
+        # Positive numeric literal divisor uses native positiveModulo; dynamic/negative/zero lowers safely
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(-10, 3)", read="spark", write="clickhouse")[0],
+            "SELECT positiveModulo(-10, 3)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(-7.5, 2.5)", read="spark", write="clickhouse")[0],
+            "SELECT positiveModulo(-7.5, 2.5)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(a, b)", read="spark", write="clickhouse")[0],
+            "SELECT (((a % nullIf(b, 0)) + b) % nullIf(b, 0))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(10, -3)", read="spark", write="clickhouse")[0],
+            "SELECT (((10 % nullIf(-3, 0)) + -3) % nullIf(-3, 0))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(7, 0)", read="spark", write="clickhouse")[0],
+            "SELECT (((7 % nullIf(0, 0)) + 0) % nullIf(0, 0))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(7, 1e-500)", read="spark", write="clickhouse")[0],
+            "SELECT (((7 % nullIf(1e-500, 0)) + 1e-500) % nullIf(1e-500, 0))",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT PMOD(a, 1e9999999999)", read="spark", write="clickhouse")[0],
+            "SELECT (((a % nullIf(1e9999999999, 0)) + 1e9999999999) % nullIf(1e9999999999, 0))",
+        )
+
+        # Annotated mixed Int32/Float64 ClickHouse positiveModulo lowers cleanly to Postgres & SQLite
+        annotated = annotate_types(
+            sqlglot.parse_one("SELECT positiveModulo(t.i, t.d) FROM t", read="clickhouse"),
+            schema={"t": {"i": "Int32", "d": "Float64"}},
+            dialect="clickhouse",
+        )
+        pmod_node = annotated.find(exp.Pmod)
+        self.assertIsNotNone(pmod_node)
+        assert pmod_node is not None
+        self.assertTrue(pmod_node.is_type(exp.DType.DOUBLE))
+        self.assertIn("CAST(ABS(t.d) AS DECIMAL)", annotated.sql("postgres"))
+        self.assertIn("MOD(t.i, ABS(t.d))", annotated.sql("sqlite"))
+
+        # copy=False non-mutation & idempotence across ClickHouse <-> other targets
+        for src, q in (
+            ("clickhouse", "SELECT positiveModulo(a + 1, b - 2)"),
+            ("clickhouse", "SELECT positiveModuloOrNull(a + 1, b - 2)"),
+            ("spark", "SELECT PMOD(a + 1, 3)"),
+            ("spark", "SELECT PMOD(a + 1, b - 2)"),
+        ):
+            for tgt in ("clickhouse", "spark", "doris", "duckdb", "postgres", "sqlite", "bigquery"):
+                with self.subTest(src=src, q=q, tgt=tgt):
+                    ast = sqlglot.parse_one(q, read=src)
                     before_repr = repr(ast)
                     before_parents = [(id(n), id(n.parent)) for n in ast.walk()]
                     out1 = ast.sql(tgt, copy=False)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import typing as t
 from collections import defaultdict
@@ -5547,19 +5548,52 @@ class Generator:
 
         return sql
 
+    def _is_positive_number_literal(self, expression: exp.Expr | None) -> bool:
+        sign = 1
+        cur = expression
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if isinstance(cur, exp.Literal) and cur.is_number:
+            try:
+                val = cur.to_py()
+            except (ValueError, ArithmeticError):
+                return False
+            if isinstance(val, int):
+                return sign * val > 0
+            if isinstance(val, Decimal) and val.is_finite():
+                as_float = float(val)
+                return math.isfinite(as_float) and sign * as_float > 0
+        return False
+
     def pmod_sql(self, expression: exp.Pmod) -> str:
         this = expression.this
         divisor = expression.expression
         if this is None or divisor is None:
             return self.function_fallback_sql(expression)
 
+        eff_divisor = divisor
+        if expression.args.get("non_negative") and not self._is_positive_number_literal(divisor):
+            eff_divisor = exp.Abs(this=divisor.copy())
+            if divisor.type:
+                eff_divisor.type = divisor.type.copy()
+
         if self.SUPPORTS_PMOD:
-            return self.func("PMOD", this, divisor)
+            return self.func("PMOD", this, eff_divisor)
 
         wrap = (exp.Binary, exp.Not, exp.Predicate)
         safe = expression.args.get("safe")
         lhs = exp.paren(this.copy(), copy=False) if isinstance(this, wrap) else this.copy()
-        rhs = exp.paren(divisor.copy(), copy=False) if isinstance(divisor, wrap) else divisor.copy()
+        rhs = (
+            exp.paren(eff_divisor.copy(), copy=False)
+            if isinstance(eff_divisor, wrap)
+            else eff_divisor.copy()
+        )
         inner_mod = exp.Mod(this=lhs, expression=rhs, safe=safe)
         shifted = exp.paren(
             exp.Add(this=exp.paren(inner_mod, copy=False), expression=rhs.copy()), copy=False
