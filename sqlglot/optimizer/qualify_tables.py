@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import typing as t
 
 from sqlglot import exp
@@ -74,6 +75,38 @@ def qualify_tables(
             if isinstance(node, exp.Table) and node.name not in cte_names:
                 _qualify(node)
 
+    # Expanding join constructs exposes new sources, including nested join constructs that only
+    # become derived tables afterwards, so the scopes are rebuilt until nothing else is expanded
+    # (a list is used so that every construct in a pass expands before the rebuild)
+    scopes = traverse_scope(expression)
+    while any([_expand_join_construct(d) for scope in scopes for d in scope.derived_tables]):
+        scopes = traverse_scope(expression)
+
+    taken_aliases: set[str] = set()
+    if not canonicalize_table_aliases:
+        if not isinstance(expression, exp.Query):
+            for node in expression.walk(prune=lambda n: isinstance(n, exp.Query)):
+                if isinstance(node, exp.Table) and (alias_name := node.alias_or_name):
+                    taken_aliases.add(alias_name.lower())
+        for scope in scopes:
+            for node in itertools.chain(
+                scope.tables, scope.derived_tables, scope.udtfs, scope.pivots, scope.ctes
+            ):
+                if alias_name := node.alias_or_name:
+                    taken_aliases.add(alias_name.lower())
+                if isinstance(node, exp.UDTF) and (alias_arg := node.args.get("alias")):
+                    for col in alias_arg.columns:
+                        if col.name:
+                            taken_aliases.add(col.name.lower())
+
+    def _next_unique_alias() -> str:
+        candidate = next_alias_name()
+        if not canonicalize_table_aliases:
+            while candidate.lower() in taken_aliases:
+                candidate = next_alias_name()
+            taken_aliases.add(candidate.lower())
+        return candidate
+
     def _set_alias(
         expression: exp.Expr,
         canonical_aliases: dict[str, str],
@@ -88,7 +121,7 @@ def qualify_tables(
             new_alias_name = next_alias_name()
             canonical_aliases[alias.name or target_alias or ""] = new_alias_name
         elif not alias.name:
-            new_alias_name = target_alias or next_alias_name()
+            new_alias_name = target_alias or _next_unique_alias()
             if normalize and target_alias:
                 new_alias_name = normalize_identifiers(new_alias_name, dialect=dialect).name
         else:
@@ -106,13 +139,6 @@ def qualify_tables(
 
         if scope:
             scope.rename_source(None, new_alias_name)
-
-    # Expanding join constructs exposes new sources, including nested join constructs that only
-    # become derived tables afterwards, so the scopes are rebuilt until nothing else is expanded
-    # (a list is used so that every construct in a pass expands before the rebuild)
-    scopes = traverse_scope(expression)
-    while any([_expand_join_construct(d) for scope in scopes for d in scope.derived_tables]):
-        scopes = traverse_scope(expression)
 
     for scope in scopes:
         parent = scope.parent
@@ -150,7 +176,33 @@ def qualify_tables(
             if pivot := seq_get(derived_table.args.get("pivots") or [], -1):
                 _set_alias(pivot, canonical_aliases)
 
+        def _alias_udtf(udtf: exp.Expr) -> None:
+            _set_alias(udtf, canonical_aliases)
+
+            table_alias = udtf.args["alias"]
+
+            if isinstance(udtf, exp.Values) and not table_alias.columns:
+                column_aliases = [
+                    normalize_identifiers(i, dialect=dialect)
+                    for i in dialect.generate_values_aliases(udtf)
+                ]
+                table_alias.set("columns", column_aliases)
+            elif (
+                isinstance(udtf, exp.TableFromRows)
+                or (isinstance(udtf, exp.Lateral) and isinstance(udtf.this, exp.UDTF))
+            ) and not table_alias.columns:
+                default_columns = dialect.DEFAULT_FUNCTIONS_COLUMN_NAMES.get(type(udtf.this))
+                if default_columns:
+                    table_alias.set(
+                        "columns",
+                        [
+                            normalize_identifiers(exp.to_identifier(c), dialect=dialect)
+                            for c in ensure_list(default_columns)
+                        ],
+                    )
+
         table_aliases = {}
+        aliased_udtfs: set[int] = set()
 
         for name, source in scope.sources.items():
             # A source can appear in many scopes, e.g. as a lateral source of a UDTF scope or as a CTE
@@ -174,6 +226,8 @@ def qualify_tables(
                         function_columns = ensure_list(
                             dialect.DEFAULT_FUNCTIONS_COLUMN_NAMES.get(type(table_this))
                         )
+                        if not source.alias_or_name:
+                            name = ""
                     elif columns := table_alias.columns:
                         function_columns = columns
                     elif type(table_this) in dialect.DEFAULT_FUNCTIONS_COLUMN_NAMES:
@@ -208,29 +262,21 @@ def qualify_tables(
                     if on_qualify:
                         on_qualify(source)
             elif isinstance(source, Scope) and source.is_udtf:
-                _set_alias(udtf := source.expression, canonical_aliases)
+                if source.parent is not scope:
+                    continue
+                if not name:
+                    for udtf_scope in scope.udtf_scopes:
+                        if id(udtf_scope) not in aliased_udtfs and not udtf_scope.expression.alias:
+                            _alias_udtf(udtf_scope.expression)
+                            aliased_udtfs.add(id(udtf_scope))
+                elif id(source) not in aliased_udtfs:
+                    _alias_udtf(source.expression)
+                    aliased_udtfs.add(id(source))
 
-                table_alias = udtf.args["alias"]
-
-                if isinstance(udtf, exp.Values) and not table_alias.columns:
-                    column_aliases = [
-                        normalize_identifiers(i, dialect=dialect)
-                        for i in dialect.generate_values_aliases(udtf)
-                    ]
-                    table_alias.set("columns", column_aliases)
-                elif (
-                    isinstance(udtf, exp.TableFromRows)
-                    or (isinstance(udtf, exp.Lateral) and isinstance(udtf.this, exp.UDTF))
-                ) and not table_alias.columns:
-                    default_columns = dialect.DEFAULT_FUNCTIONS_COLUMN_NAMES.get(type(udtf.this))
-                    if default_columns:
-                        table_alias.set(
-                            "columns",
-                            [
-                                normalize_identifiers(exp.to_identifier(c), dialect=dialect)
-                                for c in ensure_list(default_columns)
-                            ],
-                        )
+        for udtf_scope in scope.udtf_scopes:
+            if id(udtf_scope) not in aliased_udtfs:
+                _alias_udtf(udtf_scope.expression)
+                aliased_udtfs.add(id(udtf_scope))
 
         for table in scope.tables:
             if not table.alias and isinstance(table.parent, (exp.From, exp.Join)):

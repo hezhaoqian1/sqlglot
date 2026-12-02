@@ -749,6 +749,22 @@ class Scope:
                 if bypass_external_columns:
                     self._external_columns.extend(bypass_external_columns)
 
+            if (
+                isinstance(self.expression, exp.Query)
+                and self._external_columns
+                and any(not c.text("table") for c in self._external_columns)
+                and (orders := query_orders(self.expression))
+            ):
+                named_selects = set(self.expression.named_selects)
+                if named_selects:
+                    self._external_columns = [
+                        c
+                        for c in self._external_columns
+                        if c.text("table")
+                        or c.name not in named_selects
+                        or not _is_in_orders(c, self.expression, orders)
+                    ]
+
         return self._external_columns
 
     @property
@@ -1180,6 +1196,40 @@ def _is_derived_table(expression: exp.Expr) -> bool:
         or expression.args.get("pivots")
         or isinstance(expression.this, exp.UNWRAPPED_QUERIES)
     )
+
+
+def query_orders(query: exp.Query) -> list[exp.Order]:
+    """Return `query`'s own ORDER BY and any ORDER BY clauses on directly wrapping Subqueries."""
+    orders: list[exp.Order] = []
+    if isinstance(order := query.args.get("order"), exp.Order):
+        orders.append(order)
+    prev: exp.Expr = query
+    parent = query.parent
+    while isinstance(parent, exp.Subquery) and parent.this is prev:
+        if isinstance(parent_order := parent.args.get("order"), exp.Order):
+            orders.append(parent_order)
+        prev = parent
+        parent = parent.parent
+    return orders
+
+
+def _is_in_orders(column: exp.Column, query: exp.Query, orders: list[exp.Order]) -> bool:
+    cur: exp.Expr | None = column.parent
+    while cur is not None:
+        if isinstance(cur, exp.Order) and any(cur is o for o in orders):
+            return True
+        if cur is query:
+            return False
+        cur = cur.parent
+    return False
+
+
+def is_in_query_order(column: exp.Column, query: exp.Query) -> bool:
+    """Return True if `column` is inside `query`'s own ORDER BY (or wrapping Subquery ORDER BY)."""
+    orders = query_orders(query)
+    if not orders:
+        return False
+    return _is_in_orders(column, query, orders)
 
 
 def _is_from_or_join(expression: exp.Expr) -> bool:
