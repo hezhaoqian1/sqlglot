@@ -187,6 +187,7 @@ class MySQLGenerator(generator.Generator):
     SUPPORTS_TWO_ARG_ATAN = True
     SUPPORTS_CBRT = False
     SUPPORTS_HYPERBOLIC_TRIG = False
+    SUPPORTS_INVERSE_HYPERBOLIC_TRIG = False
     UPDATE_STATEMENT_SUPPORTS_FROM = False
 
     ALTER_PARTITION_OPTIONS: t.ClassVar[tuple[type[exp.Expr], ...]] = (

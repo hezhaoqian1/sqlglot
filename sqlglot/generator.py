@@ -672,6 +672,9 @@ class Generator:
     # Optional override when SINH(x) support differs from COSH/TANH (e.g. PrestoDB lacks sinh)
     SUPPORTS_SINH: bool | None = None
 
+    # Whether ASINH(x), ACOSH(x), and ATANH(x) are supported natively
+    SUPPORTS_INVERSE_HYPERBOLIC_TRIG = True
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -5995,6 +5998,14 @@ class Generator:
     def coth_sql(self, expression: exp.Coth) -> str:
         return self._reciprocal_trig_sql(expression, exp.Tanh, self.SUPPORTS_COTH)
 
+    def _wrap_hyperbolic_operand(self, expression: exp.Expr) -> exp.Expr:
+        copy = expression.copy()
+        if isinstance(copy, (exp.Binary, exp.Not, exp.Predicate, exp.Unary)) and not isinstance(
+            copy, exp.Paren
+        ):
+            return exp.paren(copy, copy=False)
+        return copy
+
     def _hyperbolic_sin_cos_sql(
         self,
         expression: exp.Sinh | exp.Cosh,
@@ -6005,11 +6016,7 @@ class Generator:
         if this is None or supported or self._is_base_dialect():
             return self.function_fallback_sql(expression)
 
-        neg_arg: exp.Expr = this.copy()
-        if isinstance(neg_arg, (exp.Binary, exp.Not, exp.Predicate, exp.Unary)) and not isinstance(
-            neg_arg, exp.Paren
-        ):
-            neg_arg = exp.paren(neg_arg, copy=False)
+        neg_arg = self._wrap_hyperbolic_operand(this)
 
         result: exp.Expr = exp.Div(
             this=exp.paren(
@@ -6063,6 +6070,86 @@ class Generator:
                 copy=False,
             ),
             typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def asinh_sql(self, expression: exp.Asinh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        sq = exp.Mul(
+            this=exp.Mul(this=exp.Literal.number("1E0"), expression=arg),
+            expression=arg.copy(),
+        )
+        result: exp.Expr = exp.Mul(
+            this=exp.Sign(this=this.copy()),
+            expression=exp.Ln(
+                this=exp.Add(
+                    this=exp.Abs(this=this.copy()),
+                    expression=exp.Sqrt(
+                        this=exp.Add(this=sq, expression=exp.Literal.number("1.0"))
+                    ),
+                )
+            ),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def acosh_sql(self, expression: exp.Acosh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        sq = exp.Mul(
+            this=exp.Mul(this=exp.Literal.number("1E0"), expression=arg),
+            expression=arg.copy(),
+        )
+        return self.sql(
+            exp.Ln(
+                this=exp.Add(
+                    this=arg.copy(),
+                    expression=exp.Sqrt(
+                        this=exp.Sub(this=sq, expression=exp.Literal.number("1.0"))
+                    ),
+                )
+            )
+        )
+
+    def atanh_sql(self, expression: exp.Atanh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        result: exp.Expr = exp.Mul(
+            this=exp.Literal.number("0.5"),
+            expression=exp.Ln(
+                this=exp.Div(
+                    this=exp.paren(
+                        exp.Add(this=exp.Literal.number("1E0"), expression=arg),
+                        copy=False,
+                    ),
+                    expression=exp.paren(
+                        exp.Sub(this=exp.Literal.number("1E0"), expression=arg.copy()),
+                        copy=False,
+                    ),
+                    typed=True,
+                )
+            ),
         )
         parent = expression.parent
         if isinstance(
