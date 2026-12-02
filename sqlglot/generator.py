@@ -639,6 +639,12 @@ class Generator:
     # Whether PMOD(dividend, divisor) with floored sign-of-divisor semantics is supported natively
     SUPPORTS_PMOD = False
 
+    # Native function name for half-to-even (banker's) rounding, e.g. BROUND or roundBankers
+    HALF_EVEN_ROUND_NAME: str | None = None
+
+    # Whether ROUND() natively accepts a 3rd rounding/truncation mode argument
+    SUPPORTS_ROUND_TRUNCATE_ARG = False
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5692,11 +5698,42 @@ class Generator:
                     false=decimals.copy(),
                 )
 
+        truncate = expression.args.get("truncate")
+        func_name = self.function_name(expression)
+        if truncate is not None and not self.SUPPORTS_ROUND_TRUNCATE_ARG and self.dialect != "":
+            unwrapped: exp.Expr | None = truncate
+            has_neg = False
+            while True:
+                if isinstance(unwrapped, exp.Paren):
+                    unwrapped = unwrapped.this
+                elif isinstance(unwrapped, exp.Neg):
+                    has_neg = True
+                    unwrapped = unwrapped.this
+                else:
+                    break
+            mode = (
+                unwrapped.name.upper()
+                if unwrapped is not None and not has_neg and unwrapped.is_string
+                else None
+            )
+            if mode in ("ROUND_HALF_EVEN", "HALF_TO_EVEN") and self.HALF_EVEN_ROUND_NAME:
+                func_name = self.HALF_EVEN_ROUND_NAME
+            else:
+                is_default_mode = mode in (
+                    "ROUND_HALF_AWAY_FROM_ZERO",
+                    "HALF_AWAY_FROM_ZERO",
+                ) or (unwrapped is not None and unwrapped.is_int and int(unwrapped.to_py()) == 0)
+                if not is_default_mode:
+                    self.unsupported(
+                        f"{self.dialect.__class__.__name__} ROUND does not support custom rounding or truncation modes."
+                    )
+            truncate = None
+
         return self.func(
-            self.function_name(expression),
+            func_name,
             expression.this,
             decimals,
-            expression.args.get("truncate"),
+            truncate,
         )
 
     def use_sql(self, expression: exp.Use) -> str:
