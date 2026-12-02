@@ -380,6 +380,23 @@ class OracleParser(parser.Parser):
     def _parse_connect_with_prior(self):
         return self._parse_assignment()
 
+    def _parse_is(self, this: exp.Expr | None) -> exp.Expr | None:
+        index = self._index
+        negate = self._match(TokenType.NOT)
+
+        if self._match_text_seq("NAN"):
+            result: exp.Expr = self.expression(exp.IsNan(this=this))
+            result = self.expression(exp.Not(this=result)) if negate else result
+            return self._parse_column_ops(result)
+
+        if self._match_text_seq("INFINITE"):
+            result = self.expression(exp.IsInf(this=this))
+            result = self.expression(exp.Not(this=result)) if negate else result
+            return self._parse_column_ops(result)
+
+        self._retreat(index)
+        return super()._parse_is(this)
+
     def _parse_column_ops(self, this: exp.Expr | None) -> exp.Expr | None:
         this = super()._parse_column_ops(this)
 

@@ -188,6 +188,7 @@ class TSQLGenerator(generator.Generator):
     SUPPORTS_CBRT = False
     SUPPORTS_HYPERBOLIC_TRIG = False
     SUPPORTS_INVERSE_HYPERBOLIC_TRIG = False
+    SUPPORTS_NANVL = False
     FLAT_BITWISE_PRECEDENCE = True
     BITWISE_EQUAL_ADDITIVE_PRECEDENCE = True
     LEFT_RIGHT_NEGATIVE_MODE = "error"
@@ -1133,3 +1134,67 @@ class TSQLGenerator(generator.Generator):
         ):
             return self.ceil_floor(expression)
         return self.func("CEILING", expression.this)
+
+    def _is_boolean_predicate_context(self, expression: exp.Expr) -> bool:
+        node: exp.Expr = expression
+        parent = node.parent
+        while isinstance(parent, exp.Paren):
+            node = parent
+            parent = node.parent
+
+        return (
+            isinstance(
+                parent,
+                (
+                    exp.Where,
+                    exp.Having,
+                    exp.Qualify,
+                    exp.Connector,
+                    exp.Not,
+                    exp.Check,
+                    exp.CheckColumnConstraint,
+                ),
+            )
+            or (
+                isinstance(parent, exp.If)
+                and node is parent.this
+                and not (isinstance(parent.parent, exp.Case) and parent.parent.this is not None)
+            )
+            or (isinstance(parent, (exp.Join, exp.Merge)) and node is parent.args.get("on"))
+            or (isinstance(parent, exp.When) and node is parent.args.get("condition"))
+        )
+
+    def _non_special_float_predicate_sql(self, expression: exp.IsNan | exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Connector, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+
+        result: exp.Expr = (
+            exp.case()
+            .when(arg.is_(exp.null()), exp.null())
+            .else_(exp.cast(exp.Literal.number(0), exp.DType.BOOLEAN))
+        )
+        if self._is_boolean_predicate_context(expression):
+            result = self._wrap_predicate(
+                expression,
+                exp.EQ(this=result, expression=exp.Literal.number(1)),
+            )
+        return self.sql(result)
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        return self._non_special_float_predicate_sql(expression)
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        return self._non_special_float_predicate_sql(expression)
+
+    def nanvl_sql(self, expression: exp.Nanvl) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        return self.sql(exp.case().when(exp.false(), expr.copy()).else_(this.copy()))
