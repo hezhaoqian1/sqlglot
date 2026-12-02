@@ -444,6 +444,9 @@ class HiveGenerator(generator.Generator):
     def datesub_sql(self, expression: exp.DateSub) -> str:
         return self.dateadd_sql(expression)
 
+    def pmod_sql(self, expression: exp.Pmod) -> str:
+        return self.func("PMOD", expression.this, expression.expression)
+
     def format_time(
         self,
         expression: exp.Expr,

@@ -5544,6 +5544,23 @@ class Generator:
 
         return sql
 
+    def pmod_sql(self, expression: exp.Pmod) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.function_fallback_sql(expression)
+
+        wrap = (exp.Binary, exp.Not, exp.Predicate)
+        safe = expression.args.get("safe")
+        lhs = exp.paren(this.copy(), copy=False) if isinstance(this, wrap) else this.copy()
+        rhs = exp.paren(divisor.copy(), copy=False) if isinstance(divisor, wrap) else divisor.copy()
+        inner_mod = exp.Mod(this=lhs, expression=rhs, safe=safe)
+        shifted = exp.paren(
+            exp.Add(this=exp.paren(inner_mod, copy=False), expression=rhs.copy()), copy=False
+        )
+        outer_mod = exp.Mod(this=shifted, expression=rhs.copy(), safe=safe)
+        return self.sql(exp.paren(outer_mod, copy=False))
+
     def mul_sql(self, expression: exp.Mul) -> str:
         return self.binary(expression, "*")
 

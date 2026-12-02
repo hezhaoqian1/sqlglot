@@ -390,6 +390,9 @@ EXPRESSION_METADATA: ExprMetadataType = {
         }
     },
     exp.Abs: {"annotator": lambda self, e: annotate_numeric_by_args(self, e, "this")},
+    exp.Pmod: {
+        "annotator": lambda self, e: annotate_numeric_by_args(self, e, "this", "expression")
+    },
     **{
         expr_type: {"annotator": lambda self, e: self._annotate_by_args(e, "this", "expressions")}
         for expr_type in {
