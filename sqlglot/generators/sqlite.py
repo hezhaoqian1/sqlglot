@@ -8,8 +8,10 @@ from sqlglot.dialects.dialect import (
     any_value_to_max_sql,
     arrow_json_extract_sql,
     count_if_to_sum,
+    date_arith_binary_sql,
     generate_series_sql,
     groupconcat_sql,
+    is_date_only_expr,
     is_json_expr,
     no_ilike_sql,
     no_pivot_sql,
@@ -713,7 +715,7 @@ class SQLiteGenerator(generator.Generator):
         else:
             if (
                 unit_name in ("DAY", "MONTH", "YEAR")
-                and not isinstance(base, (exp.DateStrToDate, exp.TsOrDsToDate))
+                and not is_date_only_expr(base)
                 and (not base.type or base.is_type(exp.DType.UNKNOWN, *exp.DataType.TEXT_TYPES))
             ):
                 self.unsupported(
@@ -827,19 +829,28 @@ class SQLiteGenerator(generator.Generator):
 
     # SQLite has no INTERVAL type, so `x +/- INTERVAL n unit` uses date modifiers.
     # Intervals without a unit (e.g. Postgres INTERVAL '1 day 2 hours') are left as is.
+    def _interval_delta_sql(self, expression: exp.Add | exp.Sub) -> str | None:
+        if isinstance(expression, exp.Add):
+            this, other = expression.this, expression.expression
+            if isinstance(this, exp.Interval) and not isinstance(other, exp.Interval):
+                this, other = other, this
+            if isinstance(other, exp.Interval) and other.unit:
+                return self._date_delta_sql(expression, this, other)
+        else:
+            interval = expression.expression
+            if isinstance(interval, exp.Interval) and interval.unit:
+                return self._date_delta_sql(expression, expression.this, interval)
+        return None
+
     def add_sql(self, expression: exp.Add) -> str:
-        this, other = expression.this, expression.expression
-        if isinstance(this, exp.Interval) and not isinstance(other, exp.Interval):
-            this, other = other, this
-        if isinstance(other, exp.Interval) and other.unit:
-            return self._date_delta_sql(expression, this, other)
-        return super().add_sql(expression)
+        return date_arith_binary_sql(
+            self, expression, "+", interval_handler=self._interval_delta_sql
+        )
 
     def sub_sql(self, expression: exp.Sub) -> str:
-        interval = expression.expression
-        if isinstance(interval, exp.Interval) and interval.unit:
-            return self._date_delta_sql(expression, expression.this, interval)
-        return super().sub_sql(expression)
+        return date_arith_binary_sql(
+            self, expression, "-", interval_handler=self._interval_delta_sql
+        )
 
     def datesub_sql(self, expression: exp.DateSub) -> str:
         return self._date_delta_sql(expression, expression.this, expression.expression)

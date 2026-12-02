@@ -8,6 +8,7 @@ from sqlglot.dialects.dialect import (
     build_date_delta,
     build_date_delta_with_interval,
     date_add_interval_sql,
+    date_arith_binary_sql,
     datestrtodate_sql,
     length_or_char_length_sql,
     max_or_greatest,
@@ -1379,3 +1380,9 @@ class MySQLGenerator(generator.Generator):
             args.append(position)
 
         return self.func("REGEXP_REPLACE", *args)
+
+    def add_sql(self, expression: exp.Add) -> str:
+        return date_arith_binary_sql(self, expression, "+")
+
+    def sub_sql(self, expression: exp.Sub) -> str:
+        return date_arith_binary_sql(self, expression, "-", include_date_diff_unit=False)

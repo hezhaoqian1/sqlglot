@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     DATE_ADD_OR_SUB,
     approx_count_distinct_sql,
     arg_max_or_min_no_count,
+    date_arith_binary_sql,
     date_delta_to_binary_sql,
     datestrtodate_sql,
     if_sql,
@@ -674,3 +675,9 @@ class HiveGenerator(generator.Generator):
             return f"({sql})"
 
         return sql
+
+    def add_sql(self, expression: exp.Add) -> str:
+        return date_arith_binary_sql(self, expression, "+", allow_date_diff=False)
+
+    def sub_sql(self, expression: exp.Sub) -> str:
+        return date_arith_binary_sql(self, expression, "-", allow_date_diff=False)
