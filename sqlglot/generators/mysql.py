@@ -184,6 +184,8 @@ class MySQLGenerator(generator.Generator):
     WRAP_DERIVED_VALUES = False
     VARCHAR_REQUIRES_SIZE = True
     SUPPORTS_MEDIAN = False
+    SUPPORTS_TWO_ARG_ATAN = True
+    SUPPORTS_CBRT = False
     UPDATE_STATEMENT_SUPPORTS_FROM = False
 
     ALTER_PARTITION_OPTIONS: t.ClassVar[tuple[type[exp.Expr], ...]] = (

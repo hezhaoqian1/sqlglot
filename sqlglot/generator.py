@@ -648,6 +648,12 @@ class Generator:
     # Whether FLOOR(x, scale) / CEIL(x, scale) natively accepts a 2nd scale argument
     SUPPORTS_CEIL_FLOOR_SCALE = False
 
+    # Whether ATAN(y, x) natively accepts 2 arguments (MySQL-style alias for ATAN2)
+    SUPPORTS_TWO_ARG_ATAN = False
+
+    # Whether CBRT(x) (cube root) is supported natively
+    SUPPORTS_CBRT = True
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5876,6 +5882,48 @@ class Generator:
             expression.parent,
             (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.Unary),
         ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def atan_sql(self, expression: exp.Atan) -> str:
+        if (
+            expression.this is not None
+            and expression.expression is not None
+            and not self.SUPPORTS_TWO_ARG_ATAN
+            and not self._is_base_dialect()
+        ):
+            return self.sql(
+                exp.Atan2(this=expression.this.copy(), expression=expression.expression.copy())
+            )
+        return self.function_fallback_sql(expression)
+
+    def _cbrt_power_base(self, expression: exp.Expr) -> exp.Expr:
+        return exp.Abs(this=expression)
+
+    def _cbrt_exponent(self) -> exp.Expr:
+        return exp.Div(
+            this=exp.Literal.number("1E0"),
+            expression=exp.Literal.number("3"),
+            typed=True,
+        )
+
+    def cbrt_sql(self, expression: exp.Cbrt) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_CBRT or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.Mul(
+            this=exp.Sign(this=this.copy()),
+            expression=exp.Pow(
+                this=self._cbrt_power_base(this.copy()),
+                expression=self._cbrt_exponent(),
+            ),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
             result = exp.paren(result, copy=False)
         return self.sql(result)
 
