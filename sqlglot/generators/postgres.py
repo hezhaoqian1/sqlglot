@@ -27,10 +27,12 @@ from sqlglot.dialects.dialect import (
     max_or_greatest,
     merge_without_target_sql,
     min_or_least,
+    no_datetime_sql,
     no_last_day_sql,
     no_map_from_entries_sql,
     no_paren_current_date_sql,
     no_pivot_sql,
+    no_timestamp_sql,
     no_trycast_sql,
     object_agg_not_null_filter,
     regexp_capture_group_count,
@@ -583,6 +585,7 @@ class PostgresGenerator(generator.Generator):
         exp.DateFromParts: rename_func("MAKE_DATE"),
         exp.DateStrToDate: datestrtodate_sql,
         exp.DateSub: _date_add_sql("-"),
+        exp.Datetime: no_datetime_sql,
         exp.DatetimeAdd: _date_add_sql("+"),
         exp.DatetimeSub: _date_add_sql("-"),
         exp.Day: _day_month_year_sql,
@@ -642,6 +645,7 @@ class PostgresGenerator(generator.Generator):
         exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
         exp.StructExtract: struct_extract_sql,
         exp.TimeFromParts: rename_func("MAKE_TIME"),
+        exp.Timestamp: no_timestamp_sql,
         exp.TimestampFromParts: rename_func("MAKE_TIMESTAMP"),
         exp.TimestampAdd: _date_add_sql("+"),
         exp.TimestampSub: _date_add_sql("-"),
@@ -1572,9 +1576,14 @@ class PostgresGenerator(generator.Generator):
         if this is None or zone is None:
             return super().attimezone_sql(expression)
 
-        inner = this.unnest() or this
-        if expression.args.get("session_zone") and inner.is_type(
-            exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME
+        inner: exp.Expr | None = this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if (
+            expression.args.get("session_zone")
+            and inner is not None
+            and not isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+            and inner.is_type(exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME)
         ):
             lhs = exp._wrap(this.copy(), exp.Binary)
             zone_expr = exp._wrap(zone.copy(), exp.Binary)

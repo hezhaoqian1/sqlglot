@@ -5867,9 +5867,14 @@ class DuckDBGenerator(generator.Generator):
         if this is None or zone is None:
             return super().attimezone_sql(expression)
 
-        inner = this.unnest() or this
-        if expression.args.get("session_zone") and inner.is_type(
-            exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME
+        inner: exp.Expr | None = this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if (
+            expression.args.get("session_zone")
+            and inner is not None
+            and not isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+            and inner.is_type(exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.DATETIME)
         ):
             lhs = exp._wrap(this.copy(), exp.Binary)
             zone_expr = exp._wrap(zone.copy(), exp.Binary)
