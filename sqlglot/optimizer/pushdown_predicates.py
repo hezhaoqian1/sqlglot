@@ -645,7 +645,7 @@ def _is_scalar_aggregate(select: exp.Select) -> bool:
     )
 
 
-OPERATOR_EXPRESSIONS = (exp.Binary, exp.Unary, exp.Predicate)
+OPERATOR_EXPRESSIONS = (exp.Binary, exp.Unary, exp.Predicate, exp.AtTimeZone, exp.FromTimeZone)
 
 
 def replace_aliases(source: exp.Select, predicate: exp.Expr, table: str | None = None) -> exp.Expr:
@@ -663,8 +663,10 @@ def replace_aliases(source: exp.Select, predicate: exp.Expr, table: str | None =
     for column in list(find_all_in_scope(predicate, exp.Column)):
         if (table is None or column.table == table) and column.name in aliases:
             replaced = aliases[column.name].copy()
-            if isinstance(replaced, OPERATOR_EXPRESSIONS) and isinstance(
-                column.parent, OPERATOR_EXPRESSIONS
+            parent = column.parent
+            if isinstance(replaced, OPERATOR_EXPRESSIONS) and (
+                isinstance(parent, OPERATOR_EXPRESSIONS)
+                or (isinstance(parent, exp.Bracket) and column.arg_key == "this")
             ):
                 replaced = exp.paren(replaced, copy=False)
             if column is predicate:
