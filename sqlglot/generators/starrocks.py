@@ -88,6 +88,7 @@ class StarRocksGenerator(MySQLGenerator):
     INSERT_OVERWRITE = " OVERWRITE"
     CAST_TO_INT_ROUNDS = False
     SUPPORTS_PMOD = True
+    SUPPORTS_CEIL_FLOOR_SCALE = True
 
     # StarRocks doesn't support "IS TRUE/FALSE" syntax.
     IS_BOOL_ALLOWED = False

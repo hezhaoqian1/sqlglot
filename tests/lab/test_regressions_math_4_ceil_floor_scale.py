@@ -186,6 +186,7 @@ class TestMath4CeilFloorScale(unittest.TestCase):
             exp.Floor(),
             exp.Ceil(),
             exp.Floor(decimals=exp.Literal.number(2)),
+            exp.Ceil(decimals=exp.Literal.number(2)),
             exp.Floor(
                 this=exp.column("x"), decimals=exp.Literal(this="not_a_num", is_string=False)
             ),
@@ -193,9 +194,93 @@ class TestMath4CeilFloorScale(unittest.TestCase):
                 this=exp.column("x"), decimals=exp.Literal(this="1e9999999999", is_string=False)
             ),
         ):
-            for tgt in ("postgres", "sqlite", "bigquery", "teradata", "snowflake", "spark"):
+            for tgt in (
+                "postgres",
+                "sqlite",
+                "bigquery",
+                "teradata",
+                "snowflake",
+                "spark",
+                "duckdb",
+                "tsql",
+                "fabric",
+                "doris",
+                "starrocks",
+            ):
                 with self.subTest(malformed=repr(malformed), tgt=tgt):
                     self.assertIsInstance(malformed.sql(tgt), str)
+
+    def test_doris_starrocks_tsql_and_duckdb_copy_false(self):
+        # Doris & StarRocks natively support 2-arg FLOOR(x, d) and CEIL(x, d)
+        for src in ("snowflake", "doris", "starrocks"):
+            for tgt in ("doris", "starrocks"):
+                with self.subTest(src=src, tgt=tgt):
+                    self.assertEqual(
+                        sqlglot.transpile("SELECT FLOOR(1.753, 2)", read=src, write=tgt)[0],
+                        "SELECT FLOOR(1.753, 2)",
+                    )
+                    self.assertEqual(
+                        sqlglot.transpile("SELECT CEIL(1.753, 2)", read=src, write=tgt)[0],
+                        "SELECT CEIL(1.753, 2)",
+                    )
+                    self.assertEqual(
+                        sqlglot.transpile("SELECT FLOOR(123.45, -2)", read=src, write=tgt)[0],
+                        "SELECT FLOOR(123.45, -2)",
+                    )
+
+        # T-SQL & Fabric lower CEIL to CEILING and use POWER(CAST(10 AS FLOAT), n) for dynamic scale
+        for tgt in ("tsql", "fabric"):
+            with self.subTest(tsql_tgt=tgt):
+                self.assertEqual(
+                    sqlglot.transpile("SELECT CEIL(x)", read="snowflake", write=tgt)[0],
+                    "SELECT CEILING(x)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT CEIL(1.753, 2)", read="snowflake", write=tgt)[0],
+                    "SELECT CEILING(1.753 * 100.0) / 100.0",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT CEIL(123.45, -1)", read="snowflake", write=tgt)[0],
+                    "SELECT CEILING(123.45 / 10.0) * 10.0",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT CEIL(1.753, 0)", read="snowflake", write=tgt)[0],
+                    "SELECT CEILING(1.753)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT 2 * CEIL(x, 2)", read="snowflake", write=tgt)[0],
+                    "SELECT 2 * (CEILING(x * 100.0) / 100.0)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT CEIL(x, n)", read="snowflake", write=tgt)[0],
+                    "SELECT CEILING(x * POWER(CAST(10 AS FLOAT), n)) / POWER(CAST(10 AS FLOAT), n)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT FLOOR(x, n)", read="snowflake", write=tgt)[0],
+                    "SELECT FLOOR(x * POWER(CAST(10 AS FLOAT), n)) / POWER(CAST(10 AS FLOAT), n)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT FLOOR(123.45, -1)", read="snowflake", write=tgt)[0],
+                    "SELECT FLOOR(123.45 / 10.0) * 10.0",
+                )
+
+        # DuckDB _scale_rounding_sql must not mutate AST parents under copy=False
+        for q in (
+            "SELECT FLOOR(a + b, 2)",
+            "SELECT CEIL(a + b, 1.5)",
+            "SELECT FLOOR(123.45, -1)",
+            "SELECT CEIL(x, n)",
+        ):
+            for tgt in ("duckdb", "tsql", "doris", "starrocks"):
+                with self.subTest(copy_false_q=q, tgt=tgt):
+                    ast = sqlglot.parse_one(q, read="snowflake")
+                    before_repr = repr(ast)
+                    before_parents = [(id(n), id(n.parent)) for n in ast.walk()]
+                    out1 = ast.sql(tgt, copy=False)
+                    out2 = ast.sql(tgt, copy=False)
+                    self.assertEqual(out1, out2)
+                    self.assertEqual(repr(ast), before_repr)
+                    self.assertEqual([(id(n), id(n.parent)) for n in ast.walk()], before_parents)
 
 
 if __name__ == "__main__":

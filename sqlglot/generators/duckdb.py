@@ -1461,24 +1461,25 @@ def _scale_rounding_sql(
         The transformed SQL string if decimals parameter exists, None otherwise
     """
     decimals = expression.args.get("decimals")
+    this = expression.this
 
-    if decimals is None or expression.args.get("to") is not None:
+    if decimals is None or this is None or expression.args.get("to") is not None:
         return None
 
-    this = expression.this
-    if isinstance(this, exp.Binary):
-        this = exp.Paren(this=this)
+    this_expr: exp.Expr = this.copy()
+    if isinstance(this_expr, exp.Binary):
+        this_expr = exp.Paren(this=this_expr)
 
-    n_int = decimals
+    n_int: exp.Expr = decimals.copy()
     if not (decimals.is_int or decimals.is_type(*_ROUND_SCALE_INTEGER_TYPES)):
-        n_int = exp.cast(decimals, exp.DType.INT)
+        n_int = exp.cast(n_int, exp.DType.INT)
 
     pow_ = exp.Pow(this=exp.Literal.number("10"), expression=n_int)
-    rounded = rounding_func(this=exp.Mul(this=this, expression=pow_))
+    rounded = rounding_func(this=exp.Mul(this=this_expr, expression=pow_))
     result = exp.Div(this=rounded, expression=pow_.copy())
 
     return self.round_sql(
-        exp.Round(this=result, decimals=decimals, casts_non_integer_decimals=True)
+        exp.Round(this=result, decimals=decimals.copy(), casts_non_integer_decimals=True)
     )
 
 
