@@ -660,6 +660,12 @@ class Generator:
     # Whether SEC(x) (secant) and CSC(x) (cosecant) are supported natively
     SUPPORTS_SEC_CSC = False
 
+    # Whether SECH(x) (hyperbolic secant) and CSCH(x) (hyperbolic cosecant) are supported natively
+    SUPPORTS_SECH_CSCH = False
+
+    # Whether COTH(x) (hyperbolic cotangent) is supported natively
+    SUPPORTS_COTH = False
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -5973,6 +5979,15 @@ class Generator:
 
     def csc_sql(self, expression: exp.Csc) -> str:
         return self._reciprocal_trig_sql(expression, exp.Sin, self.SUPPORTS_SEC_CSC)
+
+    def sech_sql(self, expression: exp.Sech) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Cosh, self.SUPPORTS_SECH_CSCH)
+
+    def csch_sql(self, expression: exp.Csch) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Sinh, self.SUPPORTS_SECH_CSCH)
+
+    def coth_sql(self, expression: exp.Coth) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Tanh, self.SUPPORTS_COTH)
 
     def nanvl_sql(self, expression: exp.Nanvl) -> str:
         this = expression.this

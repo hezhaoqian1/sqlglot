@@ -460,6 +460,8 @@ class BigQueryGenerator(generator.Generator):
     SUPPORTS_PI = False
     SUPPORTS_DEGREES_RADIANS = False
     SUPPORTS_SEC_CSC = True
+    SUPPORTS_SECH_CSCH = True
+    SUPPORTS_COTH = True
     DECLARE_DEFAULT_ASSIGNMENT = "DEFAULT"
 
     SAFE_JSON_PATH_KEY_RE = re.compile(r"^[\-\w]*$")
