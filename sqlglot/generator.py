@@ -657,6 +657,9 @@ class Generator:
     # Whether COT(x) (cotangent) is supported natively
     SUPPORTS_COT = True
 
+    # Whether SEC(x) (secant) and CSC(x) (cosecant) are supported natively
+    SUPPORTS_SEC_CSC = False
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -5939,14 +5942,19 @@ class Generator:
             result = exp.paren(result, copy=False)
         return self.sql(result)
 
-    def cot_sql(self, expression: exp.Cot) -> str:
+    def _reciprocal_trig_sql(
+        self,
+        expression: exp.Func,
+        denom_cls: type[exp.Func],
+        supported: bool,
+    ) -> str:
         this = expression.this
-        if this is None or self.SUPPORTS_COT or self._is_base_dialect():
+        if this is None or supported or self._is_base_dialect():
             return self.function_fallback_sql(expression)
 
         result: exp.Expr = exp.Div(
             this=exp.Literal.number("1.0"),
-            expression=exp.Tan(this=this.copy()),
+            expression=denom_cls(this=this.copy()),
             typed=True,
         )
         parent = expression.parent
@@ -5956,6 +5964,15 @@ class Generator:
         ) and not isinstance(parent, exp.Paren):
             result = exp.paren(result, copy=False)
         return self.sql(result)
+
+    def cot_sql(self, expression: exp.Cot) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Tan, self.SUPPORTS_COT)
+
+    def sec_sql(self, expression: exp.Sec) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Cos, self.SUPPORTS_SEC_CSC)
+
+    def csc_sql(self, expression: exp.Csc) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Sin, self.SUPPORTS_SEC_CSC)
 
     def nanvl_sql(self, expression: exp.Nanvl) -> str:
         this = expression.this
