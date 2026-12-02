@@ -49,6 +49,12 @@ def _build_array_prepend(args: list) -> exp.Expr:
     return exp.ArrayPrepend(this=seq_get(args, 1), expression=seq_get(args, 0))
 
 
+def _build_timezone(args: list) -> exp.Expr:
+    if len(args) != 2 or any(isinstance(arg, (exp.Kwarg, exp.PropertyEQ)) for arg in args):
+        return exp.Anonymous(this="TIMEZONE", expressions=args)
+    return exp.AtTimeZone(this=args[1], zone=args[0])
+
+
 def _build_date_trunc(args: list) -> exp.DateTrunc | exp.TimestampTrunc:
     trunc = date_trunc_to_time(args)
     unit = trunc.args.get("unit")
@@ -284,6 +290,7 @@ class DuckDBParser(parser.Parser):
         "STR_SPLIT": exp.Split.from_arg_list,
         "STR_SPLIT_REGEX": exp.RegexpSplit.from_arg_list,
         "TODAY": exp.CurrentDate.from_arg_list,
+        "TIMEZONE": _build_timezone,
         "TIME_BUCKET": exp.DateBin.from_arg_list,
         "TO_TIMESTAMP": exp.UnixToTime.from_arg_list,
         "UNNEST": exp.Explode.from_arg_list,

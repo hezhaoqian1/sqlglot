@@ -2260,18 +2260,46 @@ def timestamptrunc_sql(
     return _timestamptrunc_sql
 
 
+def is_timestamp_timezone_expr(expression: exp.Timestamp) -> bool:
+    zone = expression.args.get("zone")
+    if zone is None:
+        return False
+    return (zone.is_string and zone.name.lower() in TIMEZONES) or bool(
+        expression.args.get("with_tz")
+    )
+
+
+def is_datetime_timezone_expr(expression: exp.Datetime) -> bool:
+    expr = expression.expression
+    if expr is None or expr.is_type(exp.DType.TIME, exp.DType.TIMETZ):
+        return False
+    if expr.is_string and expr.name.lower() in TIMEZONES:
+        return True
+    this: exp.Expr | None = expression.this
+    while isinstance(this, exp.Paren):
+        this = this.this
+    return this is not None and (
+        this.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
+        or isinstance(this, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+    )
+
+
 def no_timestamp_sql(self: Generator, expression: exp.Timestamp) -> str:
+    if expression.this is None:
+        return self.function_fallback_sql(expression)
     zone = expression.args.get("zone")
     if not zone:
         from sqlglot.optimizer.annotate_types import annotate_types
 
-        target_type = annotate_types(expression, dialect=self.dialect).type or exp.DType.TIMESTAMP
-        return self.sql(exp.cast(expression.this, target_type))
-    if zone.name.lower() in TIMEZONES:
+        target_type = (
+            annotate_types(expression.copy(), dialect=self.dialect).type or exp.DType.TIMESTAMP
+        )
+        return self.sql(exp.cast(expression.this.copy(), target_type))
+    if is_timestamp_timezone_expr(expression):
         return self.sql(
             exp.AtTimeZone(
-                this=exp.cast(expression.this, exp.DType.TIMESTAMP),
-                zone=zone,
+                this=exp.cast(expression.this.copy(), exp.DType.TIMESTAMP),
+                zone=zone.copy(),
             )
         )
     return self.func("TIMESTAMP", expression.this, zone)
@@ -2287,17 +2315,21 @@ def no_time_sql(self: Generator, expression: exp.Time) -> str:
 def no_datetime_sql(self: Generator, expression: exp.Datetime) -> str:
     this = expression.this
     expr = expression.expression
+    if this is None:
+        return self.function_fallback_sql(expression)
+    if expr is None:
+        return self.sql(exp.cast(this.copy(), exp.DType.TIMESTAMP))
 
-    if expr.name.lower() in TIMEZONES:
+    if is_datetime_timezone_expr(expression):
         # Transpile BQ's DATETIME(timestamp, zone) to CAST(TIMESTAMPTZ <timestamp> AT TIME ZONE <zone> AS TIMESTAMP)
-        this = exp.cast(this, exp.DType.TIMESTAMPTZ)
-        this = exp.cast(exp.AtTimeZone(this=this, zone=expr), exp.DType.TIMESTAMP)
-        return self.sql(this)
+        ts_expr = exp.cast(this.copy(), exp.DType.TIMESTAMPTZ)
+        return self.sql(
+            exp.cast(exp.AtTimeZone(this=ts_expr, zone=expr.copy()), exp.DType.TIMESTAMP)
+        )
 
-    this = exp.cast(this, exp.DType.DATE)
-    expr = exp.cast(expr, exp.DType.TIME)
-
-    return self.sql(exp.cast(exp.Add(this=this, expression=expr), exp.DType.TIMESTAMP))
+    date_expr = exp.cast(this.copy(), exp.DType.DATE)
+    time_expr = exp.cast(expr.copy(), exp.DType.TIME)
+    return self.sql(exp.cast(exp.Add(this=date_expr, expression=time_expr), exp.DType.TIMESTAMP))
 
 
 def left_to_substring_sql(self: Generator, expression: exp.Left) -> str:

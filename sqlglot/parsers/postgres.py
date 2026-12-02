@@ -46,6 +46,12 @@ def _build_make_interval(args: list) -> exp.MakeInterval:
     )
 
 
+def _build_timezone(args: list) -> exp.Expr:
+    if len(args) != 2 or any(isinstance(arg, (exp.Kwarg, exp.PropertyEQ)) for arg in args):
+        return exp.Anonymous(this="TIMEZONE", expressions=args)
+    return exp.AtTimeZone(this=args[1], zone=args[0])
+
+
 def _build_generate_series(args: list) -> exp.ExplodingGenerateSeries:
     # Normalize simple interval strings for transpilation, preserving other step expressions.
     step = seq_get(args, 2)
@@ -191,6 +197,7 @@ class PostgresParser(parser.Parser):
         "NOW": exp.CurrentTimestamp.from_arg_list,
         "REGEXP_REPLACE": _build_regexp_replace,
         "REGEXP_SUBSTR": _build_regexp_substr,
+        "TIMEZONE": _build_timezone,
         "TO_CHAR": build_formatted_time(exp.TimeToStr),
         "TO_DATE": build_formatted_time(exp.StrToDate),
         "TO_TIMESTAMP": _build_to_timestamp,

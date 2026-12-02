@@ -8,7 +8,9 @@ from sqlglot.dialects.dialect import (
     array_sort_order,
     array_slice_to_slice_sql,
     bracket_to_element_at_sql,
+    is_datetime_timezone_expr,
     is_parse_json,
+    no_timestamp_sql,
     rename_func,
     timestamptrunc_sql,
     weekstart_unit_to_str,
@@ -169,9 +171,6 @@ class Spark2Generator(HiveGenerator):
             ),
             exp.ArrayToString: rename_func("ARRAY_JOIN"),
             exp.ArraySlice: array_slice_to_slice_sql,
-            exp.AtTimeZone: lambda self, e: self.func(
-                "FROM_UTC_TIMESTAMP", e.this, e.args.get("zone")
-            ),
             exp.BitwiseLeftShift: rename_func("SHIFTLEFT"),
             exp.BitwiseRightShift: rename_func("SHIFTRIGHT"),
             exp.Create: preprocess(
@@ -213,6 +212,7 @@ class Spark2Generator(HiveGenerator):
             ),
             exp.StrToDate: _str_to_date,
             exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
+            exp.Timestamp: no_timestamp_sql,
             exp.TimestampTrunc: timestamptrunc_sql(),
             exp.UnixToTime: _unix_to_time_sql,
             exp.VariancePop: rename_func("VAR_POP"),
@@ -380,3 +380,56 @@ class Spark2Generator(HiveGenerator):
             replacement if replacement is not None else exp.Literal.string(""),
             position,
         )
+
+    def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
+        this = expression.this
+        zone = expression.args.get("zone")
+        inner: exp.Expr | None = this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+
+        if (
+            not expression.args.get("session_zone")
+            and inner is not None
+            and not isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+            and (
+                inner.is_type(
+                    exp.DType.TIMESTAMP,
+                    exp.DType.TIMESTAMPNTZ,
+                    exp.DType.DATETIME,
+                    exp.DType.DATE,
+                )
+                or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime, exp.Localtimestamp))
+            )
+        ):
+            return self.func("TO_UTC_TIMESTAMP", this, zone)
+
+        return self.func("FROM_UTC_TIMESTAMP", this, zone)
+
+    def datetime_sql(self, expression: exp.Datetime) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+        expr = expression.expression
+        if expr is None:
+            return self.sql(exp.cast(this.copy(), exp.DType.TIMESTAMP))
+        if is_datetime_timezone_expr(expression):
+            inner: exp.Expr | None = this
+            while isinstance(inner, exp.Paren):
+                inner = inner.this
+            ts_arg = (
+                this
+                if inner is not None
+                and (
+                    inner.is_type(
+                        exp.DType.TIMESTAMP,
+                        exp.DType.TIMESTAMPNTZ,
+                        exp.DType.TIMESTAMPTZ,
+                        exp.DType.TIMESTAMPLTZ,
+                    )
+                    or isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+                )
+                else exp.cast(this.copy(), exp.DType.TIMESTAMP)
+            )
+            return self.func("FROM_UTC_TIMESTAMP", ts_arg, expr)
+        return self.function_fallback_sql(expression)

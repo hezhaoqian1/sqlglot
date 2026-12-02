@@ -19,6 +19,8 @@ from sqlglot.dialects.dialect import (
     no_tablesample_sql,
     no_trycast_sql,
     if_sql,
+    is_datetime_timezone_expr,
+    is_timestamp_timezone_expr,
     regexp_capture_group_count,
     remove_ts_or_ds_to_date,
     rename_func,
@@ -884,6 +886,35 @@ class MySQLGenerator(generator.Generator):
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         self.unsupported("AT TIME ZONE is not supported by MySQL")
         return self.sql(expression.this)
+
+    def timestamp_sql(self, expression: exp.Timestamp) -> str:
+        if expression.this is not None and is_timestamp_timezone_expr(expression):
+            return self.func(
+                "CONVERT_TZ",
+                expression.this,
+                expression.args.get("zone"),
+                exp.Literal.string("UTC"),
+            )
+        return self.function_fallback_sql(expression)
+
+    def datetime_sql(self, expression: exp.Datetime) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+        expr = expression.expression
+        if expr is None:
+            return self.sql(exp.cast(this.copy(), exp.DType.DATETIME))
+        if is_datetime_timezone_expr(expression):
+            inner: exp.Expr | None = this
+            while isinstance(inner, exp.Paren):
+                inner = inner.this
+            from_tz: exp.Expr = (
+                exp.var("@@session.time_zone")
+                if isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+                else exp.Literal.string("UTC")
+            )
+            return self.func("CONVERT_TZ", this, from_tz, expr)
+        return self.func("TIMESTAMP", this, expr)
 
     def isascii_sql(self, expression: exp.IsAscii) -> str:
         return f"REGEXP_LIKE({self.sql(expression.this)}, '^[[:ascii:]]*$')"
