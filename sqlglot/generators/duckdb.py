@@ -2783,17 +2783,32 @@ class DuckDBGenerator(generator.Generator):
         - If ignore_nulls=False (BigQuery-style): return NULL if any argument is NULL
         - If ignore_nulls=True (DuckDB/PostgreSQL-style): ignore NULLs, return greatest/least non-NULL value
         """
-        # Get all arguments
-        all_args = [expression.this, *expression.expressions]
-        fallback_sql = self.function_fallback_sql(expression)
+        if (
+            expression.args.get("ignore_nulls")
+            or expression.this is None
+            or not expression.expressions
+        ):
+            return self.function_fallback_sql(expression)
 
-        if expression.args.get("ignore_nulls"):
-            # DuckDB/PostgreSQL behavior: use native GREATEST/LEAST (ignores NULLs)
-            return self.sql(fallback_sql)
+        all_args = [expression.this, *expression.expressions]
+        if any(arg is None for arg in all_args):
+            return self.function_fallback_sql(expression)
+
+        fallback_sql = self.function_fallback_sql(expression)
 
         # return NULL if any argument is NULL
         case_expr = exp.case().when(
-            exp.or_(*[arg.is_(exp.null()) for arg in all_args], copy=False),
+            exp.or_(
+                *(
+                    (
+                        exp.paren(arg.copy(), copy=False)
+                        if isinstance(arg, exp.Predicate)
+                        else arg.copy()
+                    ).is_(exp.null())
+                    for arg in all_args
+                ),
+                copy=False,
+            ),
             exp.null(),
             copy=False,
         )

@@ -30,6 +30,7 @@ class SQLite(Dialect):
     USING_COLUMN_ORDER = UsingColumnOrder.IN_PLACE
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
+    LEAST_GREATEST_IGNORES_NULLS = False
     # DATE() and DATETIME() return text in different formats.
     FOLD_MIXED_TEMPORAL_COMPARISONS = False
     INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT = False

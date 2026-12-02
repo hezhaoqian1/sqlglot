@@ -228,6 +228,7 @@ class Spark2Generator(HiveGenerator):
 
     WRAP_DERIVED_VALUES = False
     CREATE_FUNCTION_RETURN_AS = False
+    LEFT_RIGHT_NEGATIVE_MODE = "empty"
 
     def withingroup_sql(self, expression: exp.WithinGroup) -> str:
         min_version = self.ORDERED_PERCENTILE_MIN_VERSIONS.get(type(expression.this))

@@ -245,6 +245,12 @@ class DuckDBParser(parser.Parser):
         "JSON_ARRAY": lambda args: exp.JSONArray(expressions=args),
         "JSON_EXTRACT_PATH": parser.build_extract_json_with_path(exp.JSONExtract),
         "JSON_EXTRACT_STRING": parser.build_extract_json_with_path(exp.JSONExtractScalar),
+        "LEFT": lambda args: exp.Left(
+            this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=False
+        ),
+        "RIGHT": lambda args: exp.Right(
+            this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=False
+        ),
         "LIST": exp.ArrayAgg.from_arg_list,
         "LIST_APPEND": exp.ArrayAppend.from_arg_list,
         "LIST_CONCAT": parser.build_array_concat,

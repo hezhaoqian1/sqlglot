@@ -184,6 +184,7 @@ class TSQLGenerator(generator.Generator):
     ALTER_SET_WRAPPED = True
     ALTER_SET_TYPE = ""
     SUPPORTS_ALTER_COLUMN_NULLABILITY = True
+    LEFT_RIGHT_NEGATIVE_MODE = "error"
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
         exp.Create,
@@ -796,18 +797,18 @@ class TSQLGenerator(generator.Generator):
         return self._uncast_text(expression, "LEN")
 
     def right_sql(self, expression: exp.Right) -> str:
-        return self._uncast_text(expression, "RIGHT")
+        return self._uncast_text(expression, "RIGHT", self._left_right_length(expression))
 
     def left_sql(self, expression: exp.Left) -> str:
-        return self._uncast_text(expression, "LEFT")
+        return self._uncast_text(expression, "LEFT", self._left_right_length(expression))
 
-    def _uncast_text(self, expression: exp.Expr, name: str) -> str:
+    def _uncast_text(self, expression: exp.Expr, name: str, arg: exp.Expr | None = None) -> str:
         this = expression.this
         if isinstance(this, exp.Cast) and this.is_type(exp.DType.TEXT):
             this_sql = self.sql(this, "this")
         else:
             this_sql = self.sql(this)
-        expression_sql = self.sql(expression, "expression")
+        expression_sql = self.sql(arg) if arg is not None else self.sql(expression, "expression")
         return self.func(name, this_sql, expression_sql if expression_sql else None)
 
     def partition_sql(self, expression: exp.Partition) -> str:

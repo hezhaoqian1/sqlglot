@@ -443,6 +443,7 @@ class BigQueryGenerator(generator.Generator):
     SUPPORTS_NAMED_CTE_COLUMNS = False
     UNPIVOT_ALIASES_ARE_IDENTIFIERS = False
     JSON_KEY_VALUE_PAIR_SEP = ","
+    LEFT_RIGHT_NEGATIVE_MODE = "error"
     NULL_ORDERING_SUPPORTED: bool | None = False
     IGNORE_NULLS_IN_FUNC = True
     JSON_PATH_SINGLE_QUOTE_ESCAPE = True

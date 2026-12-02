@@ -1363,7 +1363,11 @@ class SQLiteGenerator(generator.Generator):
 
         name = "MAX" if isinstance(expression, exp.Greatest) else "MIN"
 
-        if not expression.args.get("ignore_nulls"):
+        if (
+            not expression.args.get("ignore_nulls")
+            or expression.this is None
+            or any(arg is None for arg in expression.expressions)
+        ):
             return rename_func(name)(self, expression)
 
         # SQLite's multi-argument MAX/MIN return NULL if any argument is NULL.
@@ -1372,7 +1376,7 @@ class SQLiteGenerator(generator.Generator):
 
         coalesces = []
         for i in range(len(args)):
-            rotated = args[i:] + args[:i]
+            rotated = [arg.copy() for arg in args[i:] + args[:i]]
             coalesces.append(exp.Coalesce(this=rotated[0], expressions=rotated[1:]))
 
         return self.func(name, *coalesces)

@@ -189,6 +189,9 @@ class PostgresParser(parser.Parser):
         ),
         "JSON_EXTRACT_PATH": build_json_extract_path(exp.JSONExtract),
         "JSON_EXTRACT_PATH_TEXT": build_json_extract_path(exp.JSONExtractScalar),
+        "LEFT": lambda args: exp.Left(
+            this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=False
+        ),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), encoding=seq_get(args, 1)),
         "MAKE_DATE": exp.DateFromParts.from_arg_list,
         "MAKE_INTERVAL": _build_make_interval,
@@ -197,6 +200,9 @@ class PostgresParser(parser.Parser):
         "NOW": exp.CurrentTimestamp.from_arg_list,
         "REGEXP_REPLACE": _build_regexp_replace,
         "REGEXP_SUBSTR": _build_regexp_substr,
+        "RIGHT": lambda args: exp.Right(
+            this=seq_get(args, 0), expression=seq_get(args, 1), negative_length_returns_empty=False
+        ),
         "TIMEZONE": _build_timezone,
         "TO_CHAR": build_formatted_time(exp.TimeToStr),
         "TO_DATE": build_formatted_time(exp.StrToDate),

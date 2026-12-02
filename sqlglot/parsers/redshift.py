@@ -52,6 +52,8 @@ class RedshiftParser(PostgresParser):
         **{
             k: v for k, v in PostgresParser.FUNCTIONS.items() if k not in ("CARDINALITY", "GET_BIT")
         },
+        "LEFT": exp.Left.from_arg_list,
+        "RIGHT": exp.Right.from_arg_list,
         "ADD_MONTHS": lambda args: exp.TsOrDsAdd(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),

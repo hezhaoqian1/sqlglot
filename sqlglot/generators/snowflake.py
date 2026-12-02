@@ -419,6 +419,7 @@ class SnowflakeGenerator(generator.Generator):
     SUPPORTS_MATCH_CONDITION = True
     SUPPORTS_UESCAPE = False
     TRY_SUPPORTED = False
+    LEFT_RIGHT_NEGATIVE_MODE = "empty"
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
@@ -503,7 +504,7 @@ class SnowflakeGenerator(generator.Generator):
             "CONVERT_TIMEZONE", e.args.get("zone"), "'UTC'", e.this
         ),
         exp.GetExtract: rename_func("GET"),
-        exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, sep=""),
+        exp.GroupConcat: groupconcat_sql,
         exp.If: if_sql(name="IFF", false_value="NULL"),
         exp.InteractiveProperty: lambda *_: "INTERACTIVE",
         exp.JSONArray: lambda self, e: self.func(

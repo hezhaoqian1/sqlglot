@@ -26,6 +26,7 @@ class Hive(Dialect):
         exp.Qualify: AliasPrecedence.SOURCE,
     }
     CONCAT_WS_COALESCE = True
+    LEAST_GREATEST_IGNORES_NULLS = False
     ARRAY_AGG_INCLUDES_NULLS = None
     ARRAY_REMOVE_PROPAGATES_NULLS = True
     REGEXP_EXTRACT_DEFAULT_GROUP = 1
