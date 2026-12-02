@@ -188,6 +188,7 @@ class MySQLGenerator(generator.Generator):
     SUPPORTS_CBRT = False
     SUPPORTS_HYPERBOLIC_TRIG = False
     SUPPORTS_INVERSE_HYPERBOLIC_TRIG = False
+    SUPPORTS_SPECIAL_FLOATS = False
     UPDATE_STATEMENT_SUPPORTS_FROM = False
 
     ALTER_PARTITION_OPTIONS: t.ClassVar[tuple[type[exp.Expr], ...]] = (
@@ -1542,3 +1543,26 @@ class MySQLGenerator(generator.Generator):
 
     def sub_sql(self, expression: exp.Sub) -> str:
         return date_arith_binary_sql(self, expression, "-", include_date_diff_unit=False)
+
+    def _non_special_float_sql(self, expression: exp.IsNan | exp.IsInf) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_SPECIAL_FLOATS:
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Connector, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+        return self.sql(exp.case().when(arg.is_(exp.null()), exp.null()).else_(exp.false()))
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        return self._non_special_float_sql(expression)
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        return self._non_special_float_sql(expression)
+
+    def nanvl_sql(self, expression: exp.Nanvl) -> str:
+        this = expression.this
+        expr = expression.expression
+        if not self.SUPPORTS_SPECIAL_FLOATS and this is not None and expr is not None:
+            return self.sql(exp.case().when(exp.false(), expr.copy()).else_(this.copy()))
+        return super().nanvl_sql(expression)

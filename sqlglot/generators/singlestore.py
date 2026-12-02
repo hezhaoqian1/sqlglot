@@ -29,6 +29,7 @@ def _unicode_substitute(m: re.Match[str]) -> str:
 class SingleStoreGenerator(MySQLGenerator):
     SUPPORTS_UESCAPE = False
     SUPPORTS_ALTER_COLUMN_NULLABILITY = False
+    SUPPORTS_SPECIAL_FLOATS = True
     NULL_ORDERING_SUPPORTED: bool | None = True
     MATCH_AGAINST_TABLE_PREFIX: str | None = "TABLE "
     STRUCT_DELIMITER = ("(", ")")
