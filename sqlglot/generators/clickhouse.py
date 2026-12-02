@@ -212,6 +212,7 @@ class ClickHouseGenerator(generator.Generator):
     HALF_EVEN_ROUND_NAME: str | None = "roundBankers"
     SUPPORTS_CEIL_FLOOR_SCALE = True
     SUPPORTS_COT = False
+    SUPPORTS_NANVL = False
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True

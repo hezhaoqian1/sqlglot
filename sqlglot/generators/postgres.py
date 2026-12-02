@@ -513,6 +513,7 @@ class PostgresGenerator(generator.Generator):
     COPY_HAS_INTO_KEYWORD = False
     ARRAY_CONCAT_IS_VAR_LEN = False
     SUPPORTS_MEDIAN = False
+    SUPPORTS_NANVL = False
     ARRAY_SIZE_DIM_REQUIRED: bool | None = True
     SUPPORTS_BETWEEN_FLAGS = True
     SUPPORTS_JSONB = True
@@ -1621,3 +1622,36 @@ class PostgresGenerator(generator.Generator):
 
     def timestampdiff_sql(self, expression: exp.TimestampDiff) -> str:
         return _date_diff_sql(self, expression, truncate=True)
+
+    def _wrap_predicate(self, expression: exp.Expr, result: exp.Expr) -> exp.Expr:
+        parent = expression.parent
+        if isinstance(parent, (exp.Unary, exp.Binary, exp.Predicate)) and not isinstance(
+            parent, (exp.Paren, exp.And, exp.Or)
+        ):
+            return exp.paren(result, copy=False)
+        return result
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.EQ(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expression=exp.cast(exp.Literal.string("NaN"), exp.DType.DOUBLE, copy=False),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.In(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expressions=[
+                exp.cast(exp.Literal.string("Infinity"), exp.DType.DOUBLE, copy=False),
+                exp.cast(exp.Literal.string("-Infinity"), exp.DType.DOUBLE, copy=False),
+            ],
+        )
+        return self.sql(self._wrap_predicate(expression, result))

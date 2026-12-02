@@ -37,6 +37,7 @@ class DorisGenerator(MySQLGenerator):
     SUPPORTS_PMOD = True
     SUPPORTS_CEIL_FLOOR_SCALE = True
     SUPPORTS_CBRT = True
+    SUPPORTS_NANVL = False
     VARCHAR_REQUIRES_SIZE = False
     WITH_PROPERTIES_PREFIX = "PROPERTIES"
     RENAME_TABLE_WITH_DB = False
@@ -81,6 +82,8 @@ class DorisGenerator(MySQLGenerator):
             "DATE_TRUNC", e.this, weekstart_unit_to_str(self, e)
         ),
         exp.EuclideanDistance: rename_func("L2_DISTANCE"),
+        exp.IsInf: rename_func("ISINF"),
+        exp.IsNan: rename_func("ISNAN"),
         exp.JSONExtractScalar: lambda self, e: self.func("JSON_EXTRACT", e.this, e.expression),
         exp.Lag: _lag_lead_sql,
         exp.Lead: _lag_lead_sql,
