@@ -387,3 +387,25 @@ class OracleGenerator(generator.Generator):
             args.append(replacement)
 
         return self.func("REGEXP_REPLACE", *args)
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Connector, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+        result: exp.Expr = exp.Is(this=arg, expression=exp.var("NAN"))
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Connector, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+        result: exp.Expr = exp.Is(this=arg, expression=exp.var("INFINITE"))
+        return self.sql(self._wrap_predicate(expression, result))

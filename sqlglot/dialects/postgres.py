@@ -125,6 +125,14 @@ class Postgres(Dialect):
 
     UNESCAPED_SEQUENCES = {"\\a": "a"}
 
+    def generate_values_aliases(self, expression: exp.Values) -> list[exp.Identifier]:
+        if not expression.expressions:
+            return []
+        return [
+            exp.to_identifier(f"column{i + 1}")
+            for i, _ in enumerate(expression.expressions[0].expressions)
+        ]
+
     class Tokenizer(tokens.Tokenizer):
         NUMERIC_ESCAPES = {
             "x": (16, 1, 2, 0xFF),

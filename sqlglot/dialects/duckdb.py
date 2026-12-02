@@ -119,6 +119,14 @@ class DuckDB(Dialect):
 
         return super().to_json_path(path)
 
+    def generate_values_aliases(self, expression: exp.Values) -> list[exp.Identifier]:
+        if not expression.expressions:
+            return []
+        return [
+            exp.to_identifier(f"col{i}")
+            for i, _ in enumerate(expression.expressions[0].expressions)
+        ]
+
     UNESCAPED_SEQUENCES = {"\\a": "a", "\\v": "v"}
 
     class Tokenizer(tokens.Tokenizer):

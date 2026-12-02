@@ -1634,14 +1634,6 @@ class PostgresGenerator(generator.Generator):
     def timestampdiff_sql(self, expression: exp.TimestampDiff) -> str:
         return _date_diff_sql(self, expression, truncate=True)
 
-    def _wrap_predicate(self, expression: exp.Expr, result: exp.Expr) -> exp.Expr:
-        parent = expression.parent
-        if isinstance(parent, (exp.Unary, exp.Binary, exp.Predicate)) and not isinstance(
-            parent, (exp.Paren, exp.And, exp.Or)
-        ):
-            return exp.paren(result, copy=False)
-        return result
-
     def isnan_sql(self, expression: exp.IsNan) -> str:
         this = expression.this
         if this is None:
