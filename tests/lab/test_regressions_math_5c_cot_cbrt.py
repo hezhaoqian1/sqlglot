@@ -57,13 +57,20 @@ class TestMath5cCotAndCbrt(unittest.TestCase):
         self.assertTrue(sq.execute(dpipe_sql).fetchone()[0].endswith("!"))
 
     def test_cot_and_cbrt_cross_dialect_matrix(self):
-        # COT(x) cross-dialect matrix (SQLite, Oracle, Teradata lower; native dialects preserved)
+        # COT(x) cross-dialect matrix (dialects without native COT lower to 1.0 / TAN(x))
         cot_ast = sqlglot.parse_one("SELECT COT(x)", read="duckdb")
         for dialect, expected in (
             ("", "SELECT COT(x)"),
             ("sqlite", "SELECT 1.0 / TAN(x)"),
             ("oracle", "SELECT 1.0 / TAN(x)"),
             ("teradata", "SELECT 1.0 / TAN(x)"),
+            ("clickhouse", "SELECT 1.0 / TAN(x)"),
+            ("presto", "SELECT 1.0 / TAN(x)"),
+            ("trino", "SELECT 1.0 / TAN(x)"),
+            ("athena", "SELECT 1.0 / TAN(x)"),
+            ("dune", "SELECT 1.0 / TAN(x)"),
+            ("hive", "SELECT 1.0 / TAN(x)"),
+            ("spark2", "SELECT 1.0 / TAN(x)"),
             ("duckdb", "SELECT COT(x)"),
             ("postgres", "SELECT COT(x)"),
             ("mysql", "SELECT COT(x)"),
@@ -94,6 +101,16 @@ class TestMath5cCotAndCbrt(unittest.TestCase):
             sqlglot.transpile("SELECT 2 ** COT(x)", read="teradata", write="teradata")[0],
             "SELECT 2 ** (1.0 / TAN(x))",
         )
+        for dialect in ("clickhouse", "presto", "trino", "hive", "spark2"):
+            with self.subTest(cot_prec_tgt=dialect):
+                self.assertEqual(
+                    sqlglot.transpile("SELECT 2 * COT(x)", read="duckdb", write=dialect)[0],
+                    "SELECT 2 * (1.0 / TAN(x))",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT (COT(x))", read="duckdb", write=dialect)[0],
+                    "SELECT (1.0 / TAN(x))",
+                )
 
         # CBRT(x) on T-SQL, Fabric, Oracle, Teradata
         cbrt_ast = sqlglot.parse_one("SELECT CBRT(x)", read="duckdb")
@@ -127,7 +144,21 @@ class TestMath5cCotAndCbrt(unittest.TestCase):
             ("duckdb", "SELECT CBRT(x)"),
             ("duckdb", "SELECT 10 / CBRT(x + 1)"),
         ):
-            for tgt in ("sqlite", "oracle", "teradata", "tsql", "fabric", "duckdb", ""):
+            for tgt in (
+                "sqlite",
+                "oracle",
+                "teradata",
+                "tsql",
+                "fabric",
+                "clickhouse",
+                "presto",
+                "trino",
+                "hive",
+                "spark2",
+                "spark",
+                "duckdb",
+                "",
+            ):
                 with self.subTest(src=src, q=q, tgt=tgt):
                     ast = sqlglot.parse_one(q, read=src)
                     before_repr = repr(ast)
@@ -140,7 +171,21 @@ class TestMath5cCotAndCbrt(unittest.TestCase):
 
         # Malformed ASTs must not crash
         for malformed in (exp.Cot(), exp.Cbrt()):
-            for tgt in ("sqlite", "oracle", "teradata", "tsql", "fabric", "duckdb", ""):
+            for tgt in (
+                "sqlite",
+                "oracle",
+                "teradata",
+                "tsql",
+                "fabric",
+                "clickhouse",
+                "presto",
+                "trino",
+                "hive",
+                "spark2",
+                "spark",
+                "duckdb",
+                "",
+            ):
                 with self.subTest(malformed=repr(malformed), tgt=tgt):
                     self.assertIsInstance(malformed.sql(tgt), str)
 

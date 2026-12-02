@@ -318,6 +318,7 @@ class PrestoGenerator(generator.Generator):
     PAD_FILL_PATTERN_IS_REQUIRED = True
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_MEDIAN = False
+    SUPPORTS_COT = False
     ARRAY_SIZE_NAME = "CARDINALITY"
 
     PROPERTIES_LOCATION = {
