@@ -47,14 +47,14 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
                     "SELECT SINH(x), COSH(y), TANH(z)",
                 )
 
-    def test_mysql_singlestore_tsql_fabric_lower_hyperbolic_trig(self):
+    def test_mysql_singlestore_tsql_fabric_hive_lower_hyperbolic_trig(self):
         expected = (
             "SELECT (EXP(x) - EXP(-x)) / 2.0, "
             "(EXP(y) + EXP(-y)) / 2.0, "
             "SIGN(z) * (1.0 - EXP(-2.0 * ABS(z))) / (1.0 + EXP(-2.0 * ABS(z)))"
         )
         for source in ("duckdb", "postgres", "bigquery", "snowflake", "spark"):
-            for target in ("mysql", "singlestore", "tsql", "fabric"):
+            for target in ("mysql", "singlestore", "tsql", "fabric", "hive"):
                 with self.subTest(source=source, target=target):
                     self.assertEqual(
                         sqlglot.transpile(
@@ -64,7 +64,7 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
                     )
 
     def test_composition_with_sech_csch_coth(self):
-        for target in ("mysql", "singlestore", "tsql", "fabric"):
+        for target in ("mysql", "singlestore", "tsql", "fabric", "hive"):
             with self.subTest(target=target):
                 self.assertEqual(
                     sqlglot.transpile("SELECT SECH(x)", read="bigquery", write=target)[0],
@@ -124,6 +124,10 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
                     sqlglot.transpile(sql, read="tsql", write="tsql")[0],
                     expected,
                 )
+                self.assertEqual(
+                    sqlglot.transpile(sql, read="hive", write="hive")[0],
+                    expected,
+                )
 
     def test_non_mutation_under_copy_false(self):
         expr = sqlglot.parse_one("SELECT SINH(x) + COSH(y) + TANH(z)", read="duckdb")
@@ -133,6 +137,13 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
             "SIGN(z) * (1.0 - EXP(-2.0 * ABS(z))) / (1.0 + EXP(-2.0 * ABS(z)))",
         )
         self.assertEqual(expr.sql("doris", copy=False), "SELECT SINH(x) + COSH(y) + TANH(z)")
+        self.assertEqual(expr.sql("spark2", copy=False), "SELECT SINH(x) + COSH(y) + TANH(z)")
+        self.assertEqual(expr.sql("spark", copy=False), "SELECT SINH(x) + COSH(y) + TANH(z)")
+        self.assertEqual(
+            expr.sql("hive", copy=False),
+            "SELECT (EXP(x) - EXP(-x)) / 2.0 + (EXP(y) + EXP(-y)) / 2.0 + "
+            "SIGN(z) * (1.0 - EXP(-2.0 * ABS(z))) / (1.0 + EXP(-2.0 * ABS(z)))",
+        )
         self.assertEqual(expr.sql("duckdb", copy=False), "SELECT SINH(x) + COSH(y) + TANH(z)")
         self.assertEqual(expr.sql("", copy=False), "SELECT SINH(x) + COSH(y) + TANH(z)")
 
