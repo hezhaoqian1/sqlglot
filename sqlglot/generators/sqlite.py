@@ -189,6 +189,7 @@ class SQLiteGenerator(generator.Generator):
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_MEDIAN = False
     SUPPORTS_CBRT = False
+    SUPPORTS_COT = False
     JSON_KEY_VALUE_PAIR_SEP = ","
     PARSE_JSON_NAME: str | None = None
 

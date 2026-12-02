@@ -654,6 +654,9 @@ class Generator:
     # Whether CBRT(x) (cube root) is supported natively
     SUPPORTS_CBRT = True
 
+    # Whether COT(x) (cotangent) is supported natively
+    SUPPORTS_COT = True
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5918,6 +5921,24 @@ class Generator:
                 this=self._cbrt_power_base(this.copy()),
                 expression=self._cbrt_exponent(),
             ),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def cot_sql(self, expression: exp.Cot) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_COT or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.Div(
+            this=exp.Literal.number("1.0"),
+            expression=exp.Tan(this=this.copy()),
+            typed=True,
         )
         parent = expression.parent
         if isinstance(

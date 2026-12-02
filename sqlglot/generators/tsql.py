@@ -185,6 +185,7 @@ class TSQLGenerator(generator.Generator):
     ALTER_SET_WRAPPED = True
     ALTER_SET_TYPE = ""
     SUPPORTS_ALTER_COLUMN_NULLABILITY = True
+    SUPPORTS_CBRT = False
     LEFT_RIGHT_NEGATIVE_MODE = "error"
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
@@ -1116,6 +1117,9 @@ class TSQLGenerator(generator.Generator):
 
     def _ceil_floor_power_base(self) -> exp.Expr:
         return exp.cast(exp.Literal.number(10), exp.DType.DOUBLE)
+
+    def _cbrt_power_base(self, expression: exp.Expr) -> exp.Expr:
+        return exp.Abs(this=exp.cast(expression, exp.DType.DOUBLE, copy=False))
 
     def ceil_sql(self, expression: exp.Ceil) -> str:
         if (

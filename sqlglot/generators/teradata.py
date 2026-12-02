@@ -62,6 +62,8 @@ class TeradataGenerator(generator.Generator):
     CAN_IMPLEMENT_ARRAY_ANY = True
     TZ_TO_WITH_TIME_ZONE = True
     ARRAY_SIZE_NAME = "CARDINALITY"
+    SUPPORTS_CBRT = False
+    SUPPORTS_COT = False
 
     TYPE_MAPPING = {
         **generator.Generator.TYPE_MAPPING,
@@ -288,3 +290,6 @@ class TeradataGenerator(generator.Generator):
         ):
             result = exp.paren(result, copy=False)
         return self.sql(result)
+
+    def _cbrt_exponent(self) -> exp.Expr:
+        return exp.paren(super()._cbrt_exponent(), copy=False)
