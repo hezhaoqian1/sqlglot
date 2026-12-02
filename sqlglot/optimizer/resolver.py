@@ -347,6 +347,25 @@ class Resolver:
             else:
                 column_aliases = []
 
+            if isinstance(source, Scope):
+                def_aliases: list[str] = []
+                prev: exp.Expr = source.expression
+                parent = prev.parent
+                while isinstance(parent, (exp.Subquery, exp.CTE)) and parent.this is prev:
+                    if parent is node:
+                        break
+                    if parent.alias_column_names:
+                        def_aliases = parent.alias_column_names
+                        break
+                    if isinstance(parent, exp.CTE):
+                        break
+                    prev = parent
+                    parent = parent.parent
+                if def_aliases:
+                    columns = [
+                        alias or col for (col, alias) in itertools.zip_longest(columns, def_aliases)
+                    ]
+
             if column_aliases:
                 # If the source's columns are aliased, their aliases shadow the corresponding column names.
                 # This can be expensive if there are lots of columns, so only do this if column_aliases exist.

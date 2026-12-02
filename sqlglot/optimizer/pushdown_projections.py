@@ -739,6 +739,27 @@ def _projection_properties(
     return aggregate, has_column, has_srf
 
 
+def _order_subquery_output_refs(order: exp.Order) -> set[str]:
+    refs: set[str] = set()
+    for select in order.find_all(exp.Select):
+        has_sources = bool(select.args.get("from_") or select.args.get("joins"))
+        if not has_sources:
+            refs.update(c.name for c in find_all_in_scope(select, exp.Column) if not c.table)
+            continue
+
+        # In a SetOperation's ORDER BY, subqueries aren't scoped by `traverse_scope`.
+        # Collect unqualified columns in projections, plus all unqualified columns when the
+        # subquery already uses qualified table refs (keeping standalone unqualified `WHERE`
+        # filters like `ORDER BY (SELECT 1 FROM y WHERE b = 5)` unbound to SetOperation outputs).
+        select_cols = list(find_all_in_scope(select, exp.Column))
+        if any(c.table for c in select_cols):
+            refs.update(c.name for c in select_cols if not c.table)
+        else:
+            for proj in select.expressions:
+                refs.update(c.name for c in find_all_in_scope(proj, exp.Column) if not c.table)
+    return refs
+
+
 def _output_column_refs(expression: exp.Expr, scoped: bool) -> set[str]:
     refs: set[str] = set()
 
@@ -747,6 +768,8 @@ def _output_column_refs(expression: exp.Expr, scoped: bool) -> set[str]:
         if node:
             columns = find_all_in_scope(node, exp.Column) if scoped else node.find_all(exp.Column)
             refs.update(c.name for c in columns if not c.table)
+            if scoped and isinstance(node, exp.Order):
+                refs.update(_order_subquery_output_refs(node))
 
     for window in expression.args.get("windows") or ():
         columns = find_all_in_scope(window, exp.Column) if scoped else window.find_all(exp.Column)
@@ -761,6 +784,8 @@ def _output_column_refs(expression: exp.Expr, scoped: bool) -> set[str]:
                 else parent_order.find_all(exp.Column)
             )
             refs.update(c.name for c in columns if not c.table)
+            if scoped and isinstance(parent_order, exp.Order):
+                refs.update(_order_subquery_output_refs(parent_order))
         parent = parent.parent
 
     return refs
