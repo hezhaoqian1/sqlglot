@@ -675,6 +675,9 @@ class Generator:
     # Whether ASINH(x), ACOSH(x), and ATANH(x) are supported natively
     SUPPORTS_INVERSE_HYPERBOLIC_TRIG = True
 
+    # Whether bitwise |, &, <<, >> share equal left-to-right precedence (e.g. DuckDB, SQLite)
+    FLAT_BITWISE_PRECEDENCE = False
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -4842,23 +4845,88 @@ class Generator:
         sep = "\n" if self.pretty and self.too_wide(sqls) else " "
         return sep.join(sqls)
 
+    _BITWISE_LOW_PREC: t.ClassVar[tuple[type[exp.Expr], ...]] = (
+        exp.Connector,
+        exp.Predicate,
+        exp.Not,
+    )
+    _BITWISE_BINARY_OPS: t.ClassVar[tuple[type[exp.Expr], ...]] = (
+        exp.BitwiseAnd,
+        exp.BitwiseOr,
+        exp.BitwiseXor,
+        exp.BitwiseLeftShift,
+        exp.BitwiseRightShift,
+    )
+
+    def _bitwise_binary_sql(
+        self,
+        expression: exp.Binary,
+        op: str,
+        left_wrap: tuple[type[exp.Expr], ...] = (),
+        right_wrap: tuple[type[exp.Expr], ...] = (),
+        lhs: exp.Expr | None = None,
+        rhs: exp.Expr | None = None,
+    ) -> str:
+        l_node = expression.this if lhs is None else lhs
+        r_node = expression.expression if rhs is None else rhs
+        if self._is_base_dialect():
+            left_wrap = ()
+            right_wrap = ()
+        elif self.FLAT_BITWISE_PRECEDENCE:
+            right_wrap = (*right_wrap, *self._BITWISE_BINARY_OPS)
+        wrap_l = isinstance(l_node, (*left_wrap, *self._BITWISE_LOW_PREC))
+        wrap_r = isinstance(r_node, (*right_wrap, *self._BITWISE_LOW_PREC))
+        if (
+            not wrap_l
+            and not wrap_r
+            and l_node is expression.this
+            and r_node is expression.expression
+        ):
+            return self.binary(expression, op)
+        l_sql = self.sql(exp.paren(l_node.copy(), copy=False) if wrap_l else l_node)
+        r_sql = self.sql(exp.paren(r_node.copy(), copy=False) if wrap_r else r_node)
+        return f"{l_sql} {self.maybe_comment(op, comments=expression.comments)} {r_sql}"
+
     def bitwiseand_sql(self, expression: exp.BitwiseAnd) -> str:
-        return self.binary(expression, "&")
+        return self._bitwise_binary_sql(
+            expression,
+            "&",
+            left_wrap=(exp.BitwiseOr, exp.BitwiseXor),
+            right_wrap=(exp.BitwiseOr, exp.BitwiseXor),
+        )
 
     def bitwiseleftshift_sql(self, expression: exp.BitwiseLeftShift) -> str:
-        return self.binary(expression, "<<")
+        return self._bitwise_binary_sql(
+            expression,
+            "<<",
+            left_wrap=(exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor),
+            right_wrap=self._BITWISE_BINARY_OPS,
+        )
 
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
-        return f"~{self.sql(expression, 'this')}"
+        this = expression.this
+        if isinstance(this, (exp.Binary, exp.Predicate, exp.Not)):
+            return f"~{self.sql(exp.paren(this.copy(), copy=False))}"
+        return f"~{self.sql(this)}"
 
     def bitwiseor_sql(self, expression: exp.BitwiseOr) -> str:
-        return self.binary(expression, "|")
+        return self._bitwise_binary_sql(expression, "|")
 
     def bitwiserightshift_sql(self, expression: exp.BitwiseRightShift) -> str:
-        return self.binary(expression, ">>")
+        return self._bitwise_binary_sql(
+            expression,
+            ">>",
+            left_wrap=(exp.BitwiseAnd, exp.BitwiseOr, exp.BitwiseXor),
+            right_wrap=self._BITWISE_BINARY_OPS,
+        )
 
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
-        return self.binary(expression, "^")
+        return self._bitwise_binary_sql(
+            expression,
+            "^",
+            left_wrap=(exp.BitwiseOr,),
+            right_wrap=(exp.BitwiseOr,),
+        )
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         format_sql = self.sql(expression, "format")

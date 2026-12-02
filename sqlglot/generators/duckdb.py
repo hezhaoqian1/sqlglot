@@ -1171,15 +1171,16 @@ def _cast_to_bit(arg: exp.Expr) -> exp.Expr:
 
     if isinstance(arg, exp.HexString):
         arg = exp.Unhex(this=exp.Literal.string(arg.this))
+    else:
+        arg = arg.copy()
 
     return exp.cast(arg, exp.DType.BIT)
 
 
-def _prepare_binary_bitwise_args(expression: exp.Binary) -> None:
-    if _is_binary(expression.this):
-        expression.set("this", _cast_to_bit(expression.this))
-    if _is_binary(expression.expression):
-        expression.set("expression", _cast_to_bit(expression.expression))
+def _prepare_binary_bitwise_args(expression: exp.Binary) -> tuple[exp.Expr, exp.Expr]:
+    lhs = _cast_to_bit(expression.this)
+    rhs = _cast_to_bit(expression.expression)
+    return lhs, rhs
 
 
 def _day_navigation_sql(self: DuckDBGenerator, expression: exp.NextDay | exp.PreviousDay) -> str:
@@ -1418,15 +1419,26 @@ def _bitshift_sql(
     """
     operator = "<<" if isinstance(expression, exp.BitwiseLeftShift) else ">>"
     result_is_blob = False
-    this = expression.this
+    lhs = expression.this
+    rhs = expression.expression
 
-    if _is_binary(this):
+    if _is_binary(lhs):
         result_is_blob = True
-        expression.set("this", exp.cast(this, exp.DType.BIT))
+        lhs = exp.cast(lhs.copy(), exp.DType.BIT)
     elif expression.args.get("requires_int128"):
-        this.replace(exp.cast(this, exp.DType.INT128))
+        lhs = exp.cast(lhs.copy(), exp.DType.INT128)
 
-    result_sql = self.binary(expression, operator)
+    # _bitshift_sql already wraps nested BitwiseLeftShift/BitwiseRightShift children
+    # when their parent is exp.Binary, and BitwiseXor is emitted as XOR(...).
+    non_shift = (exp.BitwiseAnd, exp.BitwiseOr)
+    wrap_l = isinstance(lhs, (*non_shift, *self._BITWISE_LOW_PREC))
+    wrap_r = isinstance(rhs, (*non_shift, *self._BITWISE_LOW_PREC))
+    if not wrap_l and not wrap_r and lhs is expression.this and rhs is expression.expression:
+        result_sql = self.binary(expression, operator)
+    else:
+        l_sql = self.sql(exp.paren(lhs.copy(), copy=False) if wrap_l else lhs)
+        r_sql = self.sql(exp.paren(rhs.copy(), copy=False) if wrap_r else rhs)
+        result_sql = f"{l_sql} {self.maybe_comment(operator, comments=expression.comments)} {r_sql}"
 
     # Wrap in parentheses if parent is a bitwise operator to "fix" DuckDB precedence issue
     # DuckDB parses: a << b | c << d  as  (a << b | c) << d
@@ -4356,13 +4368,24 @@ class DuckDBGenerator(generator.Generator):
         return _gen_with_cast_to_blob(self, expression, result_sql)
 
     def _bitwise_op(self, expression: exp.Binary, op: str) -> str:
-        _prepare_binary_bitwise_args(expression)
-        result_sql = self.binary(expression, op)
+        lhs, rhs = _prepare_binary_bitwise_args(expression)
+        # _bitshift_sql already wraps shift children inside exp.Binary, so only wrap
+        # non-shift bitwise children here (BitwiseXor is emitted as XOR(...)).
+        left_wrap: tuple[type[exp.Expr], ...] = (exp.BitwiseOr,) if op == "&" else ()
+        right_wrap: tuple[type[exp.Expr], ...] = (exp.BitwiseAnd, exp.BitwiseOr)
+        wrap_l = isinstance(lhs, (*left_wrap, *self._BITWISE_LOW_PREC))
+        wrap_r = isinstance(rhs, (*right_wrap, *self._BITWISE_LOW_PREC))
+        if not wrap_l and not wrap_r and lhs is expression.this and rhs is expression.expression:
+            result_sql = self.binary(expression, op)
+        else:
+            l_sql = self.sql(exp.paren(lhs.copy(), copy=False) if wrap_l else lhs)
+            r_sql = self.sql(exp.paren(rhs.copy(), copy=False) if wrap_r else rhs)
+            result_sql = f"{l_sql} {self.maybe_comment(op, comments=expression.comments)} {r_sql}"
         return _gen_with_cast_to_blob(self, expression, result_sql)
 
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
-        _prepare_binary_bitwise_args(expression)
-        result_sql = self.func("XOR", expression.this, expression.expression)
+        lhs, rhs = _prepare_binary_bitwise_args(expression)
+        result_sql = self.func("XOR", lhs, rhs)
         return _gen_with_cast_to_blob(self, expression, result_sql)
 
     def objectinsert_sql(self, expression: exp.ObjectInsert) -> str:
@@ -5493,20 +5516,18 @@ class DuckDBGenerator(generator.Generator):
 
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
         this = expression.this
-
-        if _is_binary(this):
-            expression.type = exp.DType.BINARY.into_expr()
-
+        is_binary = _is_binary(this) or _is_binary(expression)
         arg = _cast_to_bit(this)
 
-        if isinstance(this, exp.Neg):
-            arg = exp.Paren(this=arg)
+        if isinstance(this, (exp.Neg, exp.Binary, exp.Predicate, exp.Not)) and arg is this:
+            result_sql = f"~{self.sql(exp.paren(arg.copy(), copy=False))}"
+        else:
+            result_sql = f"~{self.sql(arg)}"
 
-        expression.set("this", arg)
-
-        result_sql = f"~{self.sql(expression, 'this')}"
-
-        return _gen_with_cast_to_blob(self, expression, result_sql)
+        if is_binary:
+            blob = exp.DataType.from_str("BLOB", dialect="duckdb")
+            result_sql = self.sql(exp.Cast(this=result_sql, to=blob))
+        return result_sql
 
     def window_sql(self, expression: exp.Window) -> str:
         this = expression.this
