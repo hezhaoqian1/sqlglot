@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import sys
 import typing as t
 from enum import IntEnum, auto
 
@@ -14,7 +13,10 @@ _DIGIT_CHARS: frozenset[str] = frozenset("0123456789")
 _DIGIT_VALUES: dict[str, int] = {c: int(c, 16) for c in "0123456789abcdefABCDEF"}
 _OCTAL_CHARS: frozenset[str] = frozenset("01234567")
 _SPACE_CHARS: frozenset[str] = frozenset(" \t\n\r\f\v\x1c\x1d\x1e\x1f")
-_POSSESSIVE: str = "+" if sys.version_info >= (3, 11) else ""
+_NUM_STOP_CHARS: frozenset[str] = frozenset(" \t\n\r,);+-*/=<>!|&%:~^]}[(")
+_OP_SAFE_NEXT_CHARS: frozenset[str] = frozenset(
+    " \t\n\r0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+)
 # PostgreSQL continues a quoted string across a newline, including after a line comment.
 _QUOTE_CONTINUATION = re.compile(
     r"[ \t\f\v]*(?:--[^\r\n]*)?[\r\n](?:[ \t\f\v\r\n]|--[^\r\n]*[\r\n])*'"
@@ -569,9 +571,20 @@ class _CoreTables:
         "comment_starts_by_char",
         "nested_comment_starts",
         "var_re",
-        "fast_re",
-        "trie_word_heads",
-        "has_var_single",
+        "fast_enabled",
+        "fast_char",
+        "word_cont",
+        "word_delim",
+        "fast_keywords",
+        "trie_word_next",
+        "two_word_keywords",
+        "pure_two_word_heads",
+        "pure_quote_neg_look",
+        "pure_ident_end",
+        "safe_trie_single",
+        "safe_two_char_ops",
+        "has_str_backslash",
+        "has_ident_backslash",
     )
 
     def __init__(
@@ -579,16 +592,38 @@ class _CoreTables:
         comment_starts_by_char: dict[str, tuple[str, ...]],
         nested_comment_starts: dict[str, str],
         var_re: re.Pattern[str],
-        fast_re: re.Pattern[str],
-        trie_word_heads: frozenset[str],
-        has_var_single: bool,
+        fast_enabled: bool,
+        fast_char: dict[str, TokenType],
+        word_cont: frozenset[str],
+        word_delim: frozenset[str],
+        fast_keywords: dict[str, TokenType],
+        trie_word_next: dict[str, frozenset[str]],
+        two_word_keywords: dict[str, dict[str, tuple[TokenType, str]]],
+        pure_two_word_heads: frozenset[str],
+        pure_quote_neg_look: dict[str, bool],
+        pure_ident_end: dict[str, str],
+        safe_trie_single: dict[str, TokenType],
+        safe_two_char_ops: dict[str, tuple[TokenType, frozenset[str] | None]],
+        has_str_backslash: bool,
+        has_ident_backslash: bool,
     ) -> None:
         self.comment_starts_by_char = comment_starts_by_char
         self.nested_comment_starts = nested_comment_starts
         self.var_re = var_re
-        self.fast_re = fast_re
-        self.trie_word_heads = trie_word_heads
-        self.has_var_single = has_var_single
+        self.fast_enabled = fast_enabled
+        self.fast_char = fast_char
+        self.word_cont = word_cont
+        self.word_delim = word_delim
+        self.fast_keywords = fast_keywords
+        self.trie_word_next = trie_word_next
+        self.two_word_keywords = two_word_keywords
+        self.pure_two_word_heads = pure_two_word_heads
+        self.pure_quote_neg_look = pure_quote_neg_look
+        self.pure_ident_end = pure_ident_end
+        self.safe_trie_single = safe_trie_single
+        self.safe_two_char_ops = safe_two_char_ops
+        self.has_str_backslash = has_str_backslash
+        self.has_ident_backslash = has_ident_backslash
 
 
 def _copy_trie(trie: dict[t.Any, t.Any]) -> dict[t.Any, t.Any]:
@@ -598,11 +633,13 @@ def _copy_trie(trie: dict[t.Any, t.Any]) -> dict[t.Any, t.Any]:
 class _CacheEntry:
     __slots__ = (
         "single_tokens",
+        "keywords",
         "quotes",
         "format_strings",
         "identifiers",
         "comments",
         "string_escapes",
+        "identifier_escapes",
         "commands",
         "var_single_tokens",
         "keyword_trie",
@@ -612,22 +649,26 @@ class _CacheEntry:
     def __init__(
         self,
         single_tokens: dict[str, TokenType],
+        keywords: dict[str, TokenType],
         quotes: dict[str, str],
         format_strings: dict[str, tuple[str, TokenType]],
         identifiers: dict[str, str],
         comments: dict[str, str | None],
         string_escapes: set[str],
+        identifier_escapes: set[str],
         commands: set[TokenType],
         var_single_tokens: set[str],
         keyword_trie: dict[t.Any, t.Any],
         tables: _CoreTables,
     ) -> None:
         self.single_tokens = single_tokens
+        self.keywords = keywords
         self.quotes = quotes
         self.format_strings = format_strings
         self.identifiers = identifiers
         self.comments = comments
         self.string_escapes = string_escapes
+        self.identifier_escapes = identifier_escapes
         self.commands = commands
         self.var_single_tokens = var_single_tokens
         self.keyword_trie = keyword_trie
@@ -635,46 +676,56 @@ class _CacheEntry:
 
 
 _CORE_TABLES_CACHE: dict[
-    tuple[int, int, int, int, int, int, int, int, int, bool, bool],
+    tuple[int, int, int, int, int, int, int, int, int, int, int, bool, bool, bool, bool],
     _CacheEntry,
 ] = {}
 
 
 def _get_core_tables(
     single_tokens: dict[str, TokenType],
+    keywords: dict[str, TokenType],
     quotes: dict[str, str],
     format_strings: dict[str, tuple[str, TokenType]],
     identifiers: dict[str, str],
     comments: dict[str, str | None],
     string_escapes: set[str],
+    identifier_escapes: set[str],
     commands: set[TokenType],
     var_single_tokens: set[str],
     keyword_trie: dict[t.Any, t.Any],
     numbers_can_have_decimals: bool,
     has_str_backslash: bool,
+    has_ident_backslash: bool,
+    has_non_bs_unescaped: bool,
 ) -> _CoreTables:
     key = (
         id(single_tokens),
+        id(keywords),
         id(quotes),
         id(format_strings),
         id(identifiers),
         id(comments),
         id(string_escapes),
+        id(identifier_escapes),
         id(commands),
         id(var_single_tokens),
         id(keyword_trie),
         numbers_can_have_decimals,
         has_str_backslash,
+        has_ident_backslash,
+        has_non_bs_unescaped,
     )
     cached = _CORE_TABLES_CACHE.get(key)
     if (
         cached is not None
         and single_tokens == cached.single_tokens
+        and keywords == cached.keywords
         and quotes == cached.quotes
         and format_strings == cached.format_strings
         and identifiers == cached.identifiers
         and comments == cached.comments
         and string_escapes == cached.string_escapes
+        and identifier_escapes == cached.identifier_escapes
         and commands == cached.commands
         and var_single_tokens == cached.var_single_tokens
         and keyword_trie == cached.keyword_trie
@@ -703,8 +754,17 @@ def _get_core_tables(
         ch: tuple(sorted(starts, key=len, reverse=True)) for ch, starts in comment_starts.items()
     }
 
+    special_dispatch_types = {
+        TokenType.VAR,
+        TokenType.NUMBER,
+        TokenType.STRING,
+        TokenType.IDENTIFIER,
+        TokenType.BREAK,
+        TokenType.SENTINEL,
+        TokenType.PARAMETER,
+    }
     pure_single_tokens: dict[str, TokenType] = {}
-    safe_trie_single: list[str] = []
+    safe_trie_single: dict[str, TokenType] = {}
     all_single: set[str] = set()
     for ch, tt in single_tokens.items():
         if len(ch) == 1:
@@ -717,11 +777,17 @@ def _get_core_tables(
                 and ch not in comments
                 and tt not in commands
                 and tt != TokenType.SEMICOLON
+                and tt != TokenType.PARAMETER
                 and not ch.isspace()
             ):
                 ch_upper = _CHAR_UPPER.get(ch, ch)
-                if ch not in keyword_trie and ch_upper not in keyword_trie:
-                    pure_single_tokens[ch] = tt
+                if (
+                    ch not in keyword_trie
+                    and ch_upper not in keyword_trie
+                    and ch not in comment_starts_by_char
+                ):
+                    if tt not in special_dispatch_types:
+                        pure_single_tokens[ch] = tt
                 elif ch == ch_upper:
                     sub = keyword_trie.get(ch)
                     if (
@@ -731,11 +797,60 @@ def _get_core_tables(
                             isinstance(k, str) and (k.isalnum() or k == "_" or k.isspace())
                             for k in sub
                         )
+                        and not any(
+                            len(cs) > 1 and cs[1] in _OP_SAFE_NEXT_CHARS
+                            for cs in comment_starts_by_char.get(ch, ())
+                        )
                     ):
-                        safe_trie_single.append(ch)
+                        safe_trie_single[ch] = tt
 
-    pure_quotes: list[tuple[str, bool]] = []
-    if TokenType.STRING not in commands:
+    safe_two_char_ops: dict[str, tuple[TokenType, frozenset[str] | None]] = {}
+    for op, tt in keywords.items():
+        if (
+            len(op) == 2
+            and op[0] in all_single
+            and op[1] in all_single
+            and op == op.upper()
+            and op == op.lower()
+            and op[0] not in _DIGIT_CHARS
+            and op[0] not in identifiers
+            and op[0] not in quotes
+            and op[0] not in format_strings
+            and op[0] not in comments
+            and op not in comments
+            and op not in quotes
+            and op not in format_strings
+            and tt not in commands
+            and tt != TokenType.PARAMETER
+            and tt not in _NON_OPERATOR_COMMENT_TOKENS
+            and op[1] not in comment_starts_by_char
+            and not any(
+                cs.startswith(op) or op.startswith(cs)
+                for cs in comment_starts_by_char.get(op[0], ())
+            )
+        ):
+            sub1 = keyword_trie.get(op[0])
+            sub2 = sub1.get(op[1]) if isinstance(sub1, dict) else None
+            if isinstance(sub2, dict) and 0 in sub2:
+                if len(sub2) == 1:
+                    safe_two_char_ops[op] = (tt, None)
+                else:
+                    blocked_chars: set[str] = set()
+                    valid_blocked = True
+                    for k in sub2:
+                        if k == 0:
+                            continue
+                        if isinstance(k, str) and len(k) == 1 and not k.isspace():
+                            blocked_chars.add(k)
+                            blocked_chars.add(k.lower())
+                        else:
+                            valid_blocked = False
+                            break
+                    if valid_blocked:
+                        safe_two_char_ops[op] = (tt, frozenset(blocked_chars))
+
+    pure_quote_neg_look: dict[str, bool] = {}
+    if TokenType.STRING not in commands and not has_non_bs_unescaped:
         for q, q_end in quotes.items():
             if (
                 len(q) == 1
@@ -743,13 +858,15 @@ def _get_core_tables(
                 and q not in _DIGIT_CHARS
                 and q not in identifiers
                 and q not in comments
+                and q not in comment_starts_by_char
                 and not q.isspace()
                 and q == _CHAR_UPPER.get(q, q)
+                and not any(e != q and e != "\\" for e in string_escapes)
             ):
                 sub = keyword_trie.get(q)
                 if isinstance(sub, dict) and 0 in sub:
                     if len(sub) == 1:
-                        pure_quotes.append((q, q in string_escapes))
+                        pure_quote_neg_look[q] = q in string_escapes
                     elif len(sub) == 2 and q in sub:
                         sub2 = sub[q]
                         if (
@@ -758,14 +875,31 @@ def _get_core_tables(
                             and len(sub2) == 1
                             and q in sub2
                         ):
-                            pure_quotes.append((q, True))
+                            pure_quote_neg_look[q] = True
+
+    pure_ident_end: dict[str, str] = {}
+    if TokenType.IDENTIFIER not in commands and not has_non_bs_unescaped:
+        for i_start, i_end in identifiers.items():
+            if (
+                len(i_start) == 1
+                and len(i_end) == 1
+                and i_start not in _DIGIT_CHARS
+                and i_start not in quotes
+                and i_start not in format_strings
+                and i_start not in comments
+                and i_start not in comment_starts_by_char
+                and not i_start.isspace()
+                and not any(e != i_end and e != "\\" for e in identifier_escapes)
+            ):
+                pure_ident_end[i_start] = i_end
 
     var_stop = all_single - var_single_tokens
     var_re = re.compile(r"[^\s" + "".join(re.escape(c) for c in sorted(var_stop)) + "]+")
-    has_var_single = bool(var_single_tokens & all_single)
 
-    trie_word_heads_set: set[str] = set()
-    fast_word_enabled = not any(c != c.lower() for c in all_single)
+    trie_word_next_sets: dict[str, set[str]] = {}
+    fast_word_enabled = TokenType.VAR not in commands and not any(
+        c != c.lower() for c in all_single
+    )
     stack: list[tuple[dict[t.Any, t.Any], str]] = [(keyword_trie, "")]
     while stack:
         node, prefix = stack.pop()
@@ -793,85 +927,161 @@ def _get_core_tables(
                 if stop_idx == -1:
                     fast_word_enabled = False
                 else:
-                    trie_word_heads_set.add(prefix[:stop_idx].upper())
+                    head = prefix[:stop_idx].upper()
+                    stop_ch = prefix[stop_idx]
+                    next_key = " " if stop_ch.isspace() else stop_ch.upper()
+                    trie_word_next_sets.setdefault(head, set()).add(next_key)
             elif isinstance(v, dict):
                 stack.append((v, prefix + str(k)))
 
-    p = _POSSESSIVE
-    branches: list[str] = []
+    trie_word_next: dict[str, frozenset[str]] = {
+        head: frozenset(nexts) for head, nexts in trie_word_next_sets.items()
+    }
 
-    # Group 1: plain identifiers and single-word keywords (hottest branch)
+    ident_1 = {c for c in identifiers if len(c) == 1}
+    quote_1 = {q for q in quotes if len(q) == 1}
+    word_no_start = (
+        all_single
+        | set(_DIGIT_CHARS)
+        | ident_1
+        | quote_1
+        | set(comment_starts_by_char)
+        | {f for f in format_strings if len(f) == 1}
+    )
+    word_cont = frozenset(chr(i) for i in range(33, 127) if chr(i) not in all_single)
+    word_delim = frozenset(var_stop) | _SPACE_CHARS
+
+    # Precompute safe 2-word leaf keywords (e.g. ORDER BY, GROUP BY, PARTITION BY, DOUBLE PRECISION)
+    two_word_keywords: dict[str, dict[str, tuple[TokenType, str]]] = {}
+    pure_two_word_heads_set: set[str] = set()
     if fast_word_enabled:
-        ident_1 = {c for c in identifiers if len(c) == 1}
-        quote_1 = {q for q in quotes if len(q) == 1}
-        word_no_start = all_single | set(_DIGIT_CHARS) | ident_1 | quote_1
-        ws_esc = "".join(re.escape(c) for c in sorted(word_no_start))
-        wc_esc = "".join(re.escape(c) for c in sorted(all_single))
-        branches.append(rf"([^\s{ws_esc}][^\s{wc_esc}]*{p})")
-    else:
-        branches.append("((?!))")
+        for head, nexts in trie_word_next.items():
+            if " " not in nexts:
+                continue
+            cur_node: dict[t.Any, t.Any] | None = keyword_trie
+            for ch in head:
+                sub_node = cur_node.get(ch) if isinstance(cur_node, dict) else None
+                cur_node = sub_node if isinstance(sub_node, dict) else None
+                if cur_node is None:
+                    break
+            if not isinstance(cur_node, dict):
+                continue
+            space_node = cur_node.get(" ")
+            if not isinstance(space_node, dict):
+                continue
 
-    # Group 2: pure single-character punctuation (single char-class lookup)
-    if pure_single_tokens:
-        ps_esc = "".join(re.escape(c) for c in sorted(pure_single_tokens))
-        branches.append(f"([{ps_esc}])")
-    else:
-        branches.append("((?!))")
+            head_is_pure = len(nexts) == 1 and all(k == 0 or k == " " for k in cur_node)
+            w2_map: dict[str, tuple[TokenType, str]] = {}
+            sub_stack: list[tuple[dict[t.Any, t.Any], str]] = [(space_node, "")]
+            while sub_stack:
+                snode, w2 = sub_stack.pop()
+                for sk, sv in snode.items():
+                    if sk == 0:
+                        full_kw = f"{head} {w2}"
+                        kw_tt = keywords.get(full_kw)
+                        if (
+                            len(snode) == 1
+                            and w2
+                            and w2[0] not in word_no_start
+                            and all(c in word_cont for c in w2)
+                            and kw_tt is not None
+                            and kw_tt not in commands
+                            and kw_tt != TokenType.PARAMETER
+                            and kw_tt not in _NON_OPERATOR_COMMENT_TOKENS
+                            and full_kw not in comments
+                            and full_kw not in quotes
+                            and full_kw not in format_strings
+                        ):
+                            entry = (kw_tt, full_kw)
+                            w2_map[w2] = entry
+                            w2_map[w2.lower()] = entry
+                        else:
+                            head_is_pure = False
+                    elif isinstance(sv, dict):
+                        if not isinstance(sk, str) or sk not in word_cont:
+                            head_is_pure = False
+                        sub_stack.append((sv, w2 + str(sk)))
+                    else:
+                        head_is_pure = False
 
-    # Group 3: pure numbers (integers and optionally simple decimals)
-    if TokenType.NUMBER not in commands:
-        if numbers_can_have_decimals:
-            branches.append(
-                rf"([0-9]+{p}(?:\.[0-9]*{p})?)(?=[ \t\n\r,);+\-*/=<>!|&%:~^\]}}\[(]|\Z)"
+            if w2_map:
+                two_word_keywords[head] = w2_map
+                if head_is_pure:
+                    pure_two_word_heads_set.add(head)
+
+    # Unified case-preserving lookup for ASCII single-word keywords + special trie/command sentinels
+    fast_keywords: dict[str, TokenType] = {}
+    tok_sentinel = TokenType.SENTINEL
+    for kw, tt in keywords.items():
+        if kw.isascii() and kw == kw.upper() and " " not in kw and all(c in word_cont for c in kw):
+            val = (
+                tok_sentinel
+                if (tt in commands or tt == TokenType.PARAMETER or kw in trie_word_next)
+                else tt
             )
-        else:
-            branches.append(rf"([0-9]+{p})(?=[ \t\n\r,);+\-*/=<>!|&%:~^\]}}\[(]|\Z)")
-    else:
-        branches.append("((?!))")
+            fast_keywords[kw] = val
+            fast_keywords[kw.lower()] = val
+    for head in trie_word_next:
+        if head.isascii():
+            fast_keywords[head] = tok_sentinel
+            fast_keywords[head.lower()] = tok_sentinel
 
-    # Group 4: LF / CRLF newline
-    branches.append(r"(\r?\n)")
-
-    # Group 5: trie-safe single-char operators (e.g. '=', '+', '>', '<', '-') followed by safe char
-    if safe_trie_single:
-        st_esc = "".join(re.escape(c) for c in sorted(safe_trie_single))
-        branches.append(rf"([{st_esc}])(?=[ \t\n\r0-9A-Za-z_]|\Z)")
-    else:
-        branches.append("((?!))")
-
-    # Groups 6 & 7: pure single-line single-character quoted strings (up to 2 quote chars, e.g. ' and ")
-    bs_esc = r"\\" if has_str_backslash else ""
-    for i in range(2):
-        if i < len(pure_quotes):
-            q, need_neg_look = pure_quotes[i]
-            q_esc = re.escape(q)
-            neg_look = f"(?!{q_esc})" if need_neg_look else ""
-            branches.append(rf"{q_esc}([^{q_esc}{bs_esc}\n\r]*{p}){q_esc}{neg_look}")
-        else:
-            branches.append("((?!))")
-
-    # Group 8: fallback sentinel (matches after skipping spaces/tabs with zero backtracking)
-    branches.append("()")
-
-    fast_re = re.compile(rf"[ \t]*{p}(?:" + "|".join(branches) + ")")
+    fast_enabled = " " not in comment_starts_by_char and "\t" not in comment_starts_by_char
+    fast_char: dict[str, TokenType] = {}
+    if fast_enabled:
+        fast_char.update(pure_single_tokens)
+        if fast_word_enabled:
+            for i in range(33, 127):
+                ch = chr(i)
+                if ch not in word_no_start:
+                    fast_char[ch] = TokenType.VAR
+        if TokenType.NUMBER not in commands:
+            for ch in _DIGIT_CHARS:
+                if ch not in comment_starts_by_char and ch not in identifiers and ch not in quotes:
+                    fast_char[ch] = TokenType.NUMBER
+        for q in pure_quote_neg_look:
+            fast_char[q] = TokenType.STRING
+        for i_start in pure_ident_end:
+            fast_char[i_start] = TokenType.IDENTIFIER
+        fast_char["\n"] = TokenType.BREAK
+        fast_char["\r"] = TokenType.BREAK
+        for ch in safe_trie_single:
+            if ch not in fast_char:
+                fast_char[ch] = tok_sentinel
+        for op in safe_two_char_ops:
+            if op[0] not in fast_char:
+                fast_char[op[0]] = tok_sentinel
 
     tables = _CoreTables(
         comment_starts_by_char=comment_starts_by_char,
         nested_comment_starts=nested_comment_starts,
         var_re=var_re,
-        fast_re=fast_re,
-        trie_word_heads=frozenset(trie_word_heads_set),
-        has_var_single=has_var_single,
+        fast_enabled=fast_enabled,
+        fast_char=fast_char,
+        word_cont=word_cont,
+        word_delim=word_delim,
+        fast_keywords=fast_keywords,
+        trie_word_next=trie_word_next,
+        two_word_keywords=two_word_keywords,
+        pure_two_word_heads=frozenset(pure_two_word_heads_set),
+        pure_quote_neg_look=pure_quote_neg_look,
+        pure_ident_end=pure_ident_end,
+        safe_trie_single=safe_trie_single,
+        safe_two_char_ops=safe_two_char_ops,
+        has_str_backslash=has_str_backslash,
+        has_ident_backslash=has_ident_backslash,
     )
     if len(_CORE_TABLES_CACHE) >= 256:
         _CORE_TABLES_CACHE.clear()
     _CORE_TABLES_CACHE[key] = _CacheEntry(
         single_tokens=dict(single_tokens),
+        keywords=dict(keywords),
         quotes=dict(quotes),
         format_strings=dict(format_strings),
         identifiers=dict(identifiers),
         comments=dict(comments),
         string_escapes=set(string_escapes),
+        identifier_escapes=set(identifier_escapes),
         commands=set(commands),
         var_single_tokens=set(var_single_tokens),
         keyword_trie=_copy_trie(keyword_trie),
@@ -899,9 +1109,7 @@ class TokenizerCore:
         "_comment_starts_by_char",
         "_nested_comment_starts",
         "_var_re",
-        "_fast_re",
-        "_trie_word_heads",
-        "_has_var_single",
+        "_tables",
         "single_tokens",
         "keywords",
         "quotes",
@@ -1025,23 +1233,25 @@ class TokenizerCore:
         self._has_unicode_identifiers = False
         tables = _get_core_tables(
             single_tokens,
+            keywords,
             quotes,
             format_strings,
             identifiers,
             comments,
             string_escapes,
+            identifier_escapes,
             commands,
             var_single_tokens,
             keyword_trie,
             numbers_can_have_decimals,
             bool(unescaped_sequences or "\\" in string_escapes),
+            bool(unescaped_sequences or "\\" in identifier_escapes),
+            any(not k.startswith("\\") for k in unescaped_sequences),
         )
         self._comment_starts_by_char = tables.comment_starts_by_char
         self._nested_comment_starts = tables.nested_comment_starts
         self._var_re = tables.var_re
-        self._fast_re = tables.fast_re
-        self._trie_word_heads = tables.trie_word_heads
-        self._has_var_single = tables.has_var_single
+        self._tables = tables
 
     def reset(self) -> None:
         self.sql = ""
@@ -1182,20 +1392,47 @@ class TokenizerCore:
             return
 
         space_chars = _SPACE_CHARS
-        single_tokens = self.single_tokens
-        var_single_tokens = self.var_single_tokens
-        has_var_single = self._has_var_single
+        char_upper = _CHAR_UPPER
+        num_stop = _NUM_STOP_CHARS
+        op_safe_next = _OP_SAFE_NEXT_CHARS
         keywords = self.keywords
         commands = self.commands
-        trie_word_heads = self._trie_word_heads
-        fast_match = self._fast_re.match
+        numbers_can_have_decimals = self.numbers_can_have_decimals
+        tables = self._tables
+        fast_enabled = tables.fast_enabled
+        fast_char = tables.fast_char
+        fast_char_get = fast_char.get
+        word_cont = tables.word_cont
+        word_delim = tables.word_delim
+        fast_kw_get = tables.fast_keywords.get
+        trie_word_next_get = tables.trie_word_next.get
+        two_word_keywords_get = tables.two_word_keywords.get
+        pure_two_word_heads = tables.pure_two_word_heads
+        pure_quote_neg_look = tables.pure_quote_neg_look
+        pure_ident_end = tables.pure_ident_end
+        safe_trie_single_get = tables.safe_trie_single.get
+        safe_two_char_ops_get = tables.safe_two_char_ops.get
+        has_str_backslash = tables.has_str_backslash
+        has_ident_backslash = tables.has_ident_backslash
+        sql_find = sql.find
+        sql_s = sql + "\x00" if fast_enabled else ""
         tokens = self.tokens
         tokens_append = tokens.append
         token_cls = Token
         tok_number = TokenType.NUMBER
         tok_string = TokenType.STRING
+        tok_identifier = TokenType.IDENTIFIER
         tok_var = TokenType.VAR
+        tok_break = TokenType.BREAK
         tok_parameter = TokenType.PARAMETER
+        tok_sentinel = TokenType.SENTINEL
+        tok_comma = TokenType.COMMA
+        tok_dot = TokenType.DOT
+        tok_lparen = TokenType.L_PAREN
+        has_pure_comma = fast_char_get(",") is tok_comma
+        has_pure_dot = fast_char_get(".") is tok_dot
+        has_pure_lparen = fast_char_get("(") is tok_lparen
+        has_pure_dquote = pure_ident_end.get('"') == '"'
 
         current = self._current
         line = self._line
@@ -1207,95 +1444,335 @@ class TokenizerCore:
 
         while current < size:
             if (
-                not has_comments
+                fast_enabled
+                and not has_comments
+                and not prev_is_param
                 and not self._has_unicode_identifiers
                 and prev_char != "\n"
                 and prev_char != "\r"
             ):
                 line_start = current - col
+                start_tok_len = len(tokens)
                 while current < size:
-                    m = fast_match(sql, current)
-                    if m is None:
-                        col = current - line_start
-                        prev_char = ""
-                        break
-                    g = m.lastindex
-                    end = m.end()
-                    if g == 1:
-                        text = m.group(1)
-                        start = end - len(text)
-                        if has_var_single and end < size and sql[end] in var_single_tokens:
-                            current = start
-                            col = start - line_start
-                            prev_char = ""
+                    ch = sql_s[current]
+                    if ch == " ":
+                        current += 1
+                        ch = sql_s[current]
+                        if ch == " " or ch == "\t":
+                            current += 1
+                            while (ch := sql_s[current]) == " " or ch == "\t":
+                                current += 1
+                        if current >= size:
                             break
-                        text_upper = text.upper()
-                        if not prev_is_param and text_upper in trie_word_heads:
-                            current = start
-                            col = start - line_start
-                            prev_char = ""
+                    elif ch == "\t":
+                        current += 1
+                        while (ch := sql_s[current]) == " " or ch == "\t":
+                            current += 1
+                        if current >= size:
                             break
-                        tt = tok_var if prev_is_param else keywords.get(text_upper, tok_var)
-                        if tt in commands:
-                            current = start
-                            col = start - line_start
-                            prev_char = ""
-                            break
-                        tokens_append(
-                            token_cls(tt, text, line, end - line_start, start, end - 1, [])
-                        )
-                        prev_token_line = line
-                        prev_is_param = tt == tok_parameter
-                        current = end
-                    elif g == 2 or g == 5:
-                        text = sql[end - 1]
-                        tt = single_tokens[text]
-                        tokens_append(
-                            token_cls(tt, text, line, end - line_start, end - 1, end - 1, [])
-                        )
-                        prev_token_line = line
-                        prev_is_param = tt == tok_parameter
-                        current = end
-                    elif g == 3:
-                        text = m.group(3)
-                        start = end - len(text)
-                        if prev_is_param and "." in text:
-                            current = start
-                            col = start - line_start
-                            prev_char = ""
-                            break
-                        tokens_append(
-                            token_cls(tok_number, text, line, end - line_start, start, end - 1, [])
-                        )
-                        prev_token_line = line
-                        prev_is_param = False
-                        current = end
-                    elif g == 4:
-                        line += 1
-                        line_start = end
-                        current = end
-                    elif g == 6 or g == 7:
-                        text = m.group(6) if g == 6 else m.group(7)
-                        start = end - len(text) - 2
-                        tokens_append(
-                            token_cls(tok_string, text, line, end - line_start, start, end - 1, [])
-                        )
-                        prev_token_line = line
-                        prev_is_param = False
-                        current = end
-                    else:
-                        current = end
-                        col = end - line_start
-                        prev_char = ""
-                        break
-                else:
-                    col = current - line_start
-                    prev_char = sql[current - 1] if current > 0 else ""
-                    break
 
+                    tt = fast_char_get(ch)
+                    if tt is tok_var:
+                        end = current + 1
+                        while (c2 := sql_s[end]) in word_cont:
+                            end += 1
+                        if c2 not in word_delim and end < size:
+                            break
+                        text = sql[current:end]
+                        kw_tt = fast_kw_get(text)
+                        if kw_tt is None:
+                            if text.islower() or text.isupper():
+                                tokens_append(
+                                    token_cls(
+                                        tok_var, text, line, end - line_start, current, end - 1, []
+                                    )
+                                )
+                                if c2 == " ":
+                                    current = end + 1
+                                elif c2 == "." and has_pure_dot:
+                                    tokens_append(
+                                        token_cls(
+                                            tok_dot, ".", line, end + 1 - line_start, end, end, []
+                                        )
+                                    )
+                                    current = end + 1
+                                elif c2 == "," and has_pure_comma:
+                                    end2 = end + 1
+                                    tokens_append(
+                                        token_cls(
+                                            tok_comma, ",", line, end2 - line_start, end, end, []
+                                        )
+                                    )
+                                    current = end2 + 1 if sql_s[end2] == " " else end2
+                                elif c2 == "(" and has_pure_lparen:
+                                    tokens_append(
+                                        token_cls(
+                                            tok_lparen,
+                                            "(",
+                                            line,
+                                            end + 1 - line_start,
+                                            end,
+                                            end,
+                                            [],
+                                        )
+                                    )
+                                    current = end + 1
+                                else:
+                                    current = end
+                                continue
+                            text_upper = text.upper()
+                            kw_tt = fast_kw_get(text_upper)
+                            if kw_tt is None:
+                                tokens_append(
+                                    token_cls(
+                                        tok_var, text, line, end - line_start, current, end - 1, []
+                                    )
+                                )
+                                current = end + 1 if c2 == " " else end
+                                continue
+                            if kw_tt is not tok_sentinel:
+                                tokens_append(
+                                    token_cls(
+                                        kw_tt, text, line, end - line_start, current, end - 1, []
+                                    )
+                                )
+                                current = end + 1 if c2 == " " else end
+                                continue
+                        elif kw_tt is not tok_sentinel:
+                            tokens_append(
+                                token_cls(kw_tt, text, line, end - line_start, current, end - 1, [])
+                            )
+                            current = end + 1 if c2 == " " else end
+                            continue
+                        else:
+                            text_upper = text if text.isupper() else text.upper()
+
+                        # kw_tt is tok_sentinel: trie head, command, or parameter keyword
+                        next_set = trie_word_next_get(text_upper)
+                        if next_set is not None and end < size:
+                            if c2 == " " and (tw_map := two_word_keywords_get(text_upper)):
+                                w2_start = end + 1
+                                if fast_char_get(sql_s[w2_start]) is tok_var:
+                                    w2_end = w2_start + 1
+                                    while (wc2 := sql_s[w2_end]) in word_cont:
+                                        w2_end += 1
+                                    if wc2 in word_delim or w2_end >= size:
+                                        w2 = sql[w2_start:w2_end]
+                                        tw_entry = tw_map.get(w2)
+                                        if tw_entry is None and not (w2.islower() or w2.isupper()):
+                                            tw_entry = tw_map.get(w2.upper())
+                                        if tw_entry is not None:
+                                            tw_tt, tw_text = tw_entry
+                                            tokens_append(
+                                                token_cls(
+                                                    tw_tt,
+                                                    tw_text,
+                                                    line,
+                                                    w2_end - line_start,
+                                                    current,
+                                                    w2_end - 1,
+                                                    [],
+                                                )
+                                            )
+                                            current = w2_end + 1 if wc2 == " " else w2_end
+                                            continue
+                                        if text_upper in pure_two_word_heads:
+                                            next_set = None
+                            if next_set is not None:
+                                nxt_key = (
+                                    " "
+                                    if (c2 in space_chars or (c2 > "\x7f" and c2.isspace()))
+                                    else char_upper.get(c2, c2)
+                                )
+                                if nxt_key in next_set:
+                                    break
+
+                        resolved_tt = keywords.get(text_upper, tok_var)
+                        if resolved_tt in commands or resolved_tt == tok_parameter:
+                            break
+                        tokens_append(
+                            token_cls(
+                                resolved_tt, text, line, end - line_start, current, end - 1, []
+                            )
+                        )
+                        current = end + 1 if c2 == " " else end
+                    elif tt is tok_string:
+                        q_end = sql_find(ch, current + 1)
+                        if q_end != -1 and (sql_s[q_end + 1] != ch or not pure_quote_neg_look[ch]):
+                            text = sql[current + 1 : q_end]
+                            if (
+                                "\n" not in text
+                                and "\r" not in text
+                                and (not has_str_backslash or "\\" not in text)
+                            ):
+                                end = q_end + 1
+                                tokens_append(
+                                    token_cls(
+                                        tok_string,
+                                        text,
+                                        line,
+                                        end - line_start,
+                                        current,
+                                        q_end,
+                                        [],
+                                    )
+                                )
+                                nxt = sql_s[end]
+                                if nxt == "," and has_pure_comma:
+                                    end2 = end + 1
+                                    tokens_append(
+                                        token_cls(
+                                            tok_comma, ",", line, end2 - line_start, end, end, []
+                                        )
+                                    )
+                                    current = end2 + 1 if sql_s[end2] == " " else end2
+                                elif nxt == " ":
+                                    current = end + 1
+                                else:
+                                    current = end
+                                continue
+                        break
+                    elif tt is tok_number:
+                        end = current + 1
+                        while (nxt := sql_s[end]) in digit_chars:
+                            end += 1
+                        if nxt == ".":
+                            if not numbers_can_have_decimals:
+                                break
+                            end += 1
+                            while (nxt := sql_s[end]) in digit_chars:
+                                end += 1
+                            if nxt not in num_stop and end < size:
+                                break
+                        elif nxt not in num_stop and end < size:
+                            break
+                        tokens_append(
+                            token_cls(
+                                tok_number,
+                                sql[current:end],
+                                line,
+                                end - line_start,
+                                current,
+                                end - 1,
+                                [],
+                            )
+                        )
+                        if nxt == "," and has_pure_comma:
+                            end2 = end + 1
+                            tokens_append(
+                                token_cls(tok_comma, ",", line, end2 - line_start, end, end, [])
+                            )
+                            current = end2 + 1 if sql_s[end2] == " " else end2
+                        elif nxt == " ":
+                            current = end + 1
+                        else:
+                            current = end
+                    elif tt is tok_sentinel:
+                        nxt_pos = current + 1
+                        nxt_ch = sql_s[nxt_pos]
+                        op_tt = safe_trie_single_get(ch)
+                        if op_tt is not None and (
+                            nxt_ch == " " or nxt_ch in op_safe_next or nxt_pos >= size
+                        ):
+                            tokens_append(
+                                token_cls(
+                                    op_tt, ch, line, nxt_pos - line_start, current, current, []
+                                )
+                            )
+                            current = nxt_pos + 1 if nxt_ch == " " else nxt_pos
+                            continue
+                        if nxt_pos < size:
+                            op2 = sql[current : current + 2]
+                            op2_entry = safe_two_char_ops_get(op2)
+                            if op2_entry is not None:
+                                tt2, blocked = op2_entry
+                                end2 = current + 2
+                                if blocked is None or sql_s[end2] not in blocked:
+                                    tokens_append(
+                                        token_cls(
+                                            tt2,
+                                            op2,
+                                            line,
+                                            end2 - line_start,
+                                            current,
+                                            current + 1,
+                                            [],
+                                        )
+                                    )
+                                    current = end2 + 1 if sql_s[end2] == " " else end2
+                                    continue
+                        break
+                    elif tt is tok_identifier:
+                        i_end_ch = '"' if (ch == '"' and has_pure_dquote) else pure_ident_end[ch]
+                        q_end = sql_find(i_end_ch, current + 1)
+                        if q_end != -1 and sql_s[q_end + 1] != i_end_ch:
+                            text = sql[current + 1 : q_end]
+                            if (
+                                "\n" not in text
+                                and "\r" not in text
+                                and (not has_ident_backslash or "\\" not in text)
+                            ):
+                                end = q_end + 1
+                                tokens_append(
+                                    token_cls(
+                                        tok_identifier,
+                                        text,
+                                        line,
+                                        end - line_start,
+                                        current,
+                                        q_end,
+                                        [],
+                                    )
+                                )
+                                nxt = sql_s[end]
+                                if nxt == "." and has_pure_dot:
+                                    tokens_append(
+                                        token_cls(
+                                            tok_dot, ".", line, end + 1 - line_start, end, end, []
+                                        )
+                                    )
+                                    current = end + 1
+                                elif nxt == "," and has_pure_comma:
+                                    end2 = end + 1
+                                    tokens_append(
+                                        token_cls(
+                                            tok_comma, ",", line, end2 - line_start, end, end, []
+                                        )
+                                    )
+                                    current = end2 + 1 if sql_s[end2] == " " else end2
+                                elif nxt == " ":
+                                    current = end + 1
+                                else:
+                                    current = end
+                                continue
+                        break
+                    elif tt is tok_break:
+                        if ch == "\n":
+                            current += 1
+                            line += 1
+                            line_start = current
+                        elif sql_s[current + 1] == "\n":
+                            current += 2
+                            line += 1
+                            line_start = current
+                        else:
+                            break
+                    elif tt is not None:
+                        end = current + 1
+                        tokens_append(
+                            token_cls(tt, ch, line, end - line_start, current, current, [])
+                        )
+                        current = end + 1 if sql_s[end] == " " else end
+                    else:
+                        break
+
+                col = current - line_start
+                if len(tokens) > start_tok_len:
+                    prev_token_line = tokens[-1].line
                 if current >= size:
                     prev_char = sql[current - 1] if current > 0 else ""
                     break
+                prev_char = ""
 
             c = sql[current]
             if (
