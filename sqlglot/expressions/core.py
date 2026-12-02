@@ -2317,7 +2317,7 @@ class LTE(Expression, Binary, Predicate):
 
 
 class Mod(Expression, Binary):
-    arg_types = {"this": True, "expression": True, "safe": False}
+    arg_types = {"this": True, "expression": True, "safe": False, "truncating": False}
 
 
 class Mul(Expression, Binary):

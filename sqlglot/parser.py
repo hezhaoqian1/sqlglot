@@ -1988,6 +1988,9 @@ class Parser:
     # when either operand is non-integer.
     TYPED_INT_DIVISION: t.ClassVar = False
 
+    # Whether the % operator truncates non-integer operands to integers before modulo (SQLite).
+    TRUNCATING_MOD_OPERATOR: t.ClassVar = False
+
     # Whether field names can be digit-prefixed, e.g. data.144A_FLAG or data.144 (BigQuery)
     SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES: t.ClassVar = False
 
@@ -7242,6 +7245,8 @@ class Parser:
                 this.set("typed", True)
             elif isinstance(this, exp.Mod):
                 this.set("safe", self.dialect.SAFE_DIVISION)
+                if self.TRUNCATING_MOD_OPERATOR:
+                    this.set("truncating", True)
 
         return this
 

@@ -1709,7 +1709,9 @@ class SQLiteGenerator(generator.Generator):
         if this is None or expr is None:
             return super().mod_sql(expression)
 
-        if self._is_non_integer_expr(this) or self._is_non_integer_expr(expr):
+        if not expression.args.get("truncating") and (
+            self._is_non_integer_expr(this) or self._is_non_integer_expr(expr)
+        ):
             return self.func(
                 "MOD",
                 (this.unnest() or this) if isinstance(this, exp.Paren) else this,

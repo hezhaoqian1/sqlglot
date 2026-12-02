@@ -123,6 +123,8 @@ class SQLiteParser(parser.Parser):
         *parser.Parser.FACTOR,
     } - {TokenType.COLLATE}
 
+    TRUNCATING_MOD_OPERATOR = True
+
     FUNCTIONS = {
         **parser.Parser.FUNCTIONS,
         "DATE": _build_date,
