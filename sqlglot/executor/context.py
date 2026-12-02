@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import typing as t
 
-from sqlglot.executor.env import ENV
+from sqlglot.executor.env import ENV, sortable
 
 if t.TYPE_CHECKING:
     from sqlglot.executor.table import Table, TableIter
@@ -89,7 +89,7 @@ class Context:
     def sort(self, key) -> None:
         def sort_key(row: tuple) -> tuple:
             self.set_row(row)
-            return tuple((t is None, t) for t in self.eval_tuple(key))
+            return tuple(sortable(t) for t in self.eval_tuple(key))
 
         self.table.rows.sort(key=sort_key)
 

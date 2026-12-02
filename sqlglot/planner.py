@@ -6,8 +6,55 @@ import typing as t
 from sqlglot import alias, exp
 from sqlglot.helper import name_sequence
 from sqlglot.optimizer.eliminate_joins import join_condition
-from sqlglot.optimizer.scope import find_all_in_scope, find_in_scope
+from sqlglot.optimizer.scope import build_scope, find_all_in_scope, walk_in_scope
 from collections.abc import Iterator, Sequence, Iterable
+
+_AGG_WRAPPERS = (exp.Filter, exp.WithinGroup, exp.IgnoreNulls, exp.RespectNulls)
+
+
+def _find_aggregate_roots(expression: exp.Expr) -> list[exp.Expr]:
+    windowed_aggregates: set[int] = set()
+    roots: list[exp.Expr] = []
+    seen_roots: set[int] = set()
+
+    def _lift_root(agg: exp.Expr) -> exp.Expr:
+        root = agg
+        while (
+            root is not expression
+            and isinstance(root.parent, _AGG_WRAPPERS)
+            and root.arg_key == "this"
+        ):
+            root = root.parent
+        return root
+
+    def _in_seen_root(node: exp.Expr) -> bool:
+        cur = node.parent
+        while cur is not None:
+            if id(cur) in seen_roots:
+                return True
+            if cur is expression:
+                break
+            cur = cur.parent
+        return False
+
+    for node in walk_in_scope(expression, prune=lambda n: id(n) in seen_roots):
+        if isinstance(node, exp.Window):
+            target = node.this
+            while isinstance(target, exp.Expr) and not isinstance(target, exp.Func):
+                target = target.this
+            if isinstance(target, exp.AggFunc):
+                windowed_aggregates.add(id(target))
+        elif (
+            isinstance(node, exp.AggFunc)
+            and id(node) not in windowed_aggregates
+            and not _in_seen_root(node)
+        ):
+            root = _lift_root(node)
+            if id(root) not in seen_roots:
+                seen_roots.add(id(root))
+                roots.append(root)
+
+    return roots
 
 
 class Plan:
@@ -130,6 +177,7 @@ class Step:
         operands: dict[exp.Expr, str] = {}
         aggregations: dict[exp.Expr, None] = {}
         next_operand_name = name_sequence("_a_")
+        next_agg_name = name_sequence("_agg_")
 
         def extract_agg_operands(expression: exp.Expr) -> bool:
             agg_funcs = tuple(find_all_in_scope(expression, exp.AggFunc))
@@ -152,16 +200,41 @@ class Step:
 
             return bool(agg_funcs)
 
+        def extract_aggs(
+            expression: exp.Expr,
+            table_name: str | None,
+            prefix: str | None = None,
+            agg_roots: list[exp.Expr] | None = None,
+        ) -> exp.Expr:
+            roots = _find_aggregate_roots(expression) if agg_roots is None else agg_roots
+            if not roots:
+                return expression
+
+            next_name = name_sequence(prefix) if prefix else next_agg_name
+            for agg in roots:
+                agg_name = next_name()
+                col = exp.column(agg_name, table_name, quoted=True)
+                if agg is expression:
+                    expression = col
+                else:
+                    agg.replace(col)
+                extract_agg_operands(exp.alias_(agg, agg_name, quoted=True))
+
+            return expression
+
         def set_ops_and_aggs(step) -> None:
             step.operands = tuple(alias(operand, alias_) for operand, alias_ in operands.items())
             step.aggregations = list(aggregations)
 
         for e in expression.expressions:
-            if find_in_scope(e, exp.AggFunc):
+            agg_roots = _find_aggregate_roots(e)
+            if not agg_roots:
+                projections.append(e)
+            elif len(agg_roots) == 1 and agg_roots[0] is e.unalias():
                 projections.append(exp.column(e.alias_or_name, step.name, quoted=True))
                 extract_agg_operands(e)
             else:
-                projections.append(e)
+                projections.append(extract_aggs(e, step.name, agg_roots=agg_roots))
 
         where: exp.Where | None = expression.args.get("where")
 
@@ -169,19 +242,46 @@ class Step:
             step.condition = where.this
 
         group: exp.Group | None = expression.args.get("group")
+        having: exp.Having | None = expression.args.get("having")
 
-        if group is not None or aggregations:
+        intermediate: dict[exp.Expr, str] = {}
+        bare_names: dict[str, str | None] = {}
+
+        def replace_group_refs(
+            target: exp.Expr, table_name: str | None, allow_bare_name: bool = False
+        ) -> exp.Expr:
+            replaced: set[int] = set()
+
+            for node in walk_in_scope(target, prune=lambda n: id(n) in replaced):
+                name = intermediate.get(node) or (
+                    bare_names.get(node.name)
+                    if allow_bare_name and isinstance(node, exp.Column) and not node.table
+                    else None
+                )
+                if name:
+                    col = exp.column(name, table_name, quoted=True)
+                    if node is target:
+                        return col
+                    node.replace(col)
+                    replaced.add(id(node))
+
+            for subquery in find_all_in_scope(target, *exp.UNWRAPPED_QUERIES):
+                sub_scope = build_scope(subquery)
+                if sub_scope:
+                    for col in sub_scope.external_columns:
+                        name = intermediate.get(col)
+                        if name:
+                            col.replace(exp.column(name, table_name, quoted=True))
+
+            return target
+
+        if group is not None or aggregations or having is not None:
             aggregate = Aggregate()
             aggregate.source = step.name
             aggregate.name = step.name
 
-            having: exp.Having | None = expression.args.get("having")
-
             if having is not None:
-                if extract_agg_operands(exp.alias_(having.this, "_h", quoted=True)):
-                    aggregate.condition = exp.column("_h", step.name, quoted=True)
-                else:
-                    aggregate.condition = having.this
+                aggregate.condition = extract_aggs(having.this, step.name, "_h_")
 
             set_ops_and_aggs(aggregate)
 
@@ -190,23 +290,25 @@ class Step:
                 f"_g{i}": e for i, e in enumerate(group.expressions if group else [])
             }
 
-            intermediate: dict[str | exp.Expr, str] = {}
             for k, v in aggregate.group.items():
+                unwrapped = v.unnest()
+                if isinstance(unwrapped, exp.CONSTANTS):
+                    continue
                 intermediate[v] = k
-                if isinstance(v, exp.Column):
-                    intermediate[v.name] = k
+                intermediate[unwrapped] = k
+                if isinstance(unwrapped, exp.Column):
+                    if unwrapped.name in bare_names:
+                        bare_names[unwrapped.name] = None
+                    else:
+                        bare_names[unwrapped.name] = k
 
-            for projection in projections:
-                for node in projection.walk():
-                    name = intermediate.get(node)
-                    if name:
-                        node.replace(exp.column(name, step.name))
+            for i, projection in enumerate(projections):
+                projections[i] = replace_group_refs(projection, step.name)
 
             if aggregate.condition:
-                for node in aggregate.condition.walk():
-                    name = intermediate.get(node) or intermediate.get(node.name)
-                    if name:
-                        node.replace(exp.column(name, step.name))
+                aggregate.condition = replace_group_refs(
+                    aggregate.condition, step.name, allow_bare_name=True
+                )
 
             aggregate.add_dependency(step)
             step = aggregate
@@ -232,8 +334,9 @@ class Step:
         if order is not None:
             if aggregate is not None:
                 for i, ordered in enumerate(order.expressions):
-                    if extract_agg_operands(exp.alias_(ordered.this, f"_o_{i}", quoted=True)):
-                        ordered.this.replace(exp.column(f"_o_{i}", aggregate.name, quoted=True))
+                    ordered.set("this", extract_aggs(ordered.this, aggregate.name, f"_o_{i}_"))
+                    if intermediate:
+                        ordered.set("this", replace_group_refs(ordered.this, aggregate.name))
 
                 set_ops_and_aggs(aggregate)
 
@@ -388,7 +491,8 @@ class Join(Step):
         for join in joins:
             source_key, join_key, condition = join_condition(join)
             step.joins[join.alias_or_name] = {
-                "side": join.side,  # type: ignore
+                "side": join.side,
+                "kind": join.kind,
                 "join_key": join_key,
                 "source_key": source_key,
                 "condition": condition,
@@ -401,12 +505,18 @@ class Join(Step):
     def __init__(self) -> None:
         super().__init__()
         self.source_name: str | None = None
-        self.joins: dict[str, dict[str, list[str] | exp.Expr | list[exp.Expr]]] = {}
+        self.joins: dict[str, dict[str, str | None | list[str] | exp.Expr | list[exp.Expr]]] = {}
 
     def _to_s(self, indent: str) -> list[str]:
         lines = [f"{indent}Source: {self.source_name or self.name}"]
         for name, join in self.joins.items():
-            lines.append(f"{indent}{name}: {join['side'] or 'INNER'}")
+            kind = join.get("kind")
+            side = join.get("side") or ""
+            if kind in ("SEMI", "ANTI"):
+                join_type = f"{side} {kind}".strip()
+            else:
+                join_type = str(side or "INNER")
+            lines.append(f"{indent}{name}: {join_type}")
             join_key = ", ".join(str(key) for key in t.cast(list[str], join.get("join_key") or []))
             if join_key:
                 lines.append(f"{indent}Key: {join_key}")
@@ -459,12 +569,22 @@ class Sort(Step):
 
 
 class SetOperation(Step):
-    def __init__(self, op: type[exp.Expr], left: str, right: str, distinct: bool = False) -> None:
+    def __init__(
+        self,
+        op: type[exp.Expr],
+        left: str,
+        right: str,
+        distinct: bool = False,
+        left_step: Step | None = None,
+        right_step: Step | None = None,
+    ) -> None:
         super().__init__()
         self.op: type[exp.Expr] = op
         self.left: str = left
         self.right: str = right
         self.distinct: bool = distinct
+        self.left_step: Step | None = left_step
+        self.right_step: Step | None = right_step
 
     @classmethod
     def from_expression(
@@ -482,6 +602,8 @@ class SetOperation(Step):
             left=left.name,
             right=right.name,
             distinct=bool(expression.args.get("distinct")),
+            left_step=left,
+            right_step=right,
         )
 
         step.add_dependency(left)
