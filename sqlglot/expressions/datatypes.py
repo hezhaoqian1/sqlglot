@@ -433,19 +433,38 @@ class DataType(Expression):
         Returns:
             True, if and only if there is a type in `dtypes` which is equal to this DataType.
         """
+        self_this = self.args.get("this")
         self_is_nullable: bool | None = self.args.get("nullable")
+        self_is_udt = self_this is DType.USERDEFINED
+        check_self_nullable = bool(check_nullable and self_is_nullable)
+
         for dtype in dtypes:
-            other_type = DataType.build(dtype, copy=False, udt=True)
+            if isinstance(dtype, DType):
+                if self_this is not dtype:
+                    continue
+                if check_self_nullable:
+                    continue
+                if self_is_udt:
+                    if self == DataType(this=DType.USERDEFINED):
+                        return True
+                    continue
+                return True
+
+            other_type = (
+                dtype
+                if isinstance(dtype, DataType)
+                else DataType.build(dtype, copy=False, udt=True)
+            )
             other_is_nullable: bool | None = other_type.args.get("nullable")
             if (
                 other_type.expressions
                 or (check_nullable and (self_is_nullable or other_is_nullable))
-                or self.this == DType.USERDEFINED
-                or other_type.this == DType.USERDEFINED
+                or self_is_udt
+                or other_type.args.get("this") is DType.USERDEFINED
             ):
                 matches = self == other_type
             else:
-                matches = self.this == other_type.this
+                matches = self_this == other_type.args.get("this")
 
             if matches:
                 return True

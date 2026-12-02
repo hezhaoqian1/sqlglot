@@ -109,7 +109,7 @@ def annotate_types_on_change(func):
     def _func(self, expression: exp.Expr, *args, **kwargs) -> exp.Expr | None:
         new_expression: exp.Expr | None = func(self, expression, *args, **kwargs)
 
-        if new_expression is None:
+        if new_expression is None or new_expression is expression:
             return new_expression
 
         if self.annotate_new_expressions and expression != new_expression:
@@ -580,13 +580,13 @@ def _is_zoned_temporal(expression: exp.Expr | None, dialect: Dialect) -> bool:
 def _comparable_datetimes(
     a: exp.Expr, b: exp.Expr, dialect: Dialect
 ) -> tuple[datetime, datetime] | None:
-    if _is_zoned_temporal(a, dialect) or _is_zoned_temporal(b, dialect):
-        return None
     left = cast_as_datetime(extract_date(a, for_comparison=True))
     if left is None or left.tzinfo is not None:
         return None
     right = cast_as_datetime(extract_date(b, for_comparison=True))
     if right is None or right.tzinfo is not None:
+        return None
+    if _is_zoned_temporal(a, dialect) or _is_zoned_temporal(b, dialect):
         return None
     if not dialect.FOLD_MIXED_TEMPORAL_COMPARISONS and extract_type(a) != extract_type(b):
         return None
@@ -740,6 +740,8 @@ class Simplifier:
         self._annotator: TypeAnnotator = TypeAnnotator(
             schema=ensure_schema(None, dialect=self.dialect), overwrite_types=False
         )
+        self._has_nondet: bool = True
+        self._gen: Gen = Gen()
 
     # Value ranges for byte-sized and 64-bit signed/unsigned integers
     TINYINT_MIN: t.ClassVar = -128
@@ -826,6 +828,23 @@ class Simplifier:
     SAFE_CONNECTOR_ELIMINATION_RESULT: t.ClassVar = (exp.Connector, exp.Boolean)
 
     def simplify(
+        self,
+        expression: exp.Expr,
+        constant_propagation: bool = False,
+        coalesce_simplification: bool = False,
+    ) -> exp.Expr:
+        prev_has_nondet = self._has_nondet
+        self._has_nondet = bool(self.NONDETERMINISTIC) and (
+            expression.find(*self.NONDETERMINISTIC) is not None
+        )
+        try:
+            return self._simplify_expression(
+                expression, constant_propagation, coalesce_simplification
+            )
+        finally:
+            self._has_nondet = prev_has_nondet
+
+    def _simplify_expression(
         self,
         expression: exp.Expr,
         constant_propagation: bool = False,
@@ -921,7 +940,12 @@ class Simplifier:
 
             if not isinstance(node, SIMPLIFIABLE):
                 if isinstance(node, exp.Query):
-                    self.simplify(node, constant_propagation, coalesce_simplification)
+                    if not self._has_nondet and type(self).simplify is Simplifier.simplify:
+                        self._simplify_expression(
+                            node, constant_propagation, coalesce_simplification
+                        )
+                    else:
+                        self.simplify(node, constant_propagation, coalesce_simplification)
                 continue
 
             parent = node.parent
@@ -998,9 +1022,12 @@ class Simplifier:
             low = expression.args["low"]
             high = expression.args["high"]
 
-            if this.find(*self.NONDETERMINISTIC) or (
-                symmetric
-                and (low.find(*self.NONDETERMINISTIC) or high.find(*self.NONDETERMINISTIC))
+            if self._has_nondet and (
+                this.find(*self.NONDETERMINISTIC)
+                or (
+                    symmetric
+                    and (low.find(*self.NONDETERMINISTIC) or high.find(*self.NONDETERMINISTIC))
+                )
             ):
                 return expression
 
@@ -1091,37 +1118,47 @@ class Simplifier:
     def simplify_connectors(self, expression: exp.Expr, root: bool = True) -> exp.Expr:
         def _simplify_connectors(expression: exp.Expr, left: exp.Expr, right: exp.Expr):
             if isinstance(expression, exp.And):
-                if is_false(left) or is_false(right):
+                if isinstance(left, self.COMPARISONS) and isinstance(right, self.COMPARISONS):
+                    return self._simplify_comparison(expression, left, right)
+                if is_false(left) or is_false(right) or is_zero(left) or is_zero(right):
                     return exp.false()
-                if is_zero(left) or is_zero(right):
-                    return exp.false()
+                left_null = is_null(left)
+                right_null = is_null(right)
+                left_true = always_true(left)
+                right_true = always_true(right)
                 if (
-                    (is_null(left) and is_null(right))
-                    or (is_null(left) and always_true(right))
-                    or (always_true(left) and is_null(right))
+                    (left_null and right_null)
+                    or (left_null and right_true)
+                    or (left_true and right_null)
                 ):
                     return exp.null()
-                if always_true(left) and always_true(right):
+                if left_true and right_true:
                     return exp.true()
-                if always_true(left):
+                if left_true:
                     return right
-                if always_true(right):
+                if right_true:
                     return left
-                return self._simplify_comparison(expression, left, right)
+                return None
             elif isinstance(expression, exp.Or):
-                if always_true(left) or always_true(right):
+                if isinstance(left, self.COMPARISONS) and isinstance(right, self.COMPARISONS):
+                    return self._simplify_comparison(expression, left, right, or_=True)
+                left_true = always_true(left)
+                right_true = always_true(right)
+                if left_true or right_true:
                     return exp.true()
+                left_null = is_null(left)
+                right_null = is_null(right)
                 if (
-                    (is_null(left) and is_null(right))
-                    or (is_null(left) and always_false(right))
-                    or (always_false(left) and is_null(right))
+                    (left_null and right_null)
+                    or (left_null and always_false(right))
+                    or (always_false(left) and right_null)
                 ):
                     return exp.null()
                 if is_false(left):
                     return right
                 if is_false(right):
                     return left
-                return self._simplify_comparison(expression, left, right, or_=True)
+                return None
 
         if isinstance(expression, exp.Connector):
             original_parent = expression.parent
@@ -1174,7 +1211,7 @@ class Simplifier:
                 or _starts_with_subquery_predicate(ll)
                 or _starts_with_subquery_predicate(lr)
                 or _starts_with_subquery_predicate(rr)
-                or ll.find(*self.NONDETERMINISTIC)
+                or (self._has_nondet and ll.find(*self.NONDETERMINISTIC))
             ):
                 return None
 
@@ -1201,9 +1238,9 @@ class Simplifier:
                     return None
                 l = lr.name
                 r = rr.name
-            elif not _is_zoned_temporal(ll, self.dialect) and (
+            elif (
                 datetimes := _comparable_datetimes(lr, rr, self.dialect)
-            ):
+            ) and not _is_zoned_temporal(ll, self.dialect):
                 l, r = datetimes
             else:
                 return None
@@ -1258,7 +1295,7 @@ class Simplifier:
                 if (
                     isinstance(op, exp.Not)
                     and op.this in ops
-                    and not op.this.find(*self.NONDETERMINISTIC)
+                    and not (self._has_nondet and op.this.find(*self.NONDETERMINISTIC))
                 ):
                     if expression.meta_get("nonnull") is True:
                         return exp.false() if isinstance(expression, exp.And) else exp.true()
@@ -1279,20 +1316,24 @@ class Simplifier:
                 result_func = exp.xor
                 # Do not deduplicate XOR as A XOR A != A if A == True
                 deduped = False
-                arr = tuple((gen(e), e) for e in flattened)
+                arr = tuple((self._gen.gen(e), e) for e in flattened)
             else:
                 result_func = exp.and_ if isinstance(expression, exp.And) else exp.or_
                 deduped_entries: list[tuple[str, exp.Expr]] = []
                 seen: dict[str, int] = {}
                 for e in flattened:
-                    sql = gen(e)
-                    if e.find(*self.NONDETERMINISTIC):
-                        deduped_entries.append((sql, e))
-                    elif sql in seen:
-                        deduped_entries[seen[sql]] = (sql, e)
-                    else:
+                    sql = self._gen.gen(e)
+                    idx = seen.get(sql)
+                    if idx is None:
                         seen[sql] = len(deduped_entries)
                         deduped_entries.append((sql, e))
+                    elif self._has_nondet and e.find(*self.NONDETERMINISTIC):
+                        deduped_entries.append((sql, e))
+                    elif self._has_nondet and deduped_entries[idx][1].find(*self.NONDETERMINISTIC):
+                        seen[sql] = len(deduped_entries)
+                        deduped_entries.append((sql, e))
+                    else:
+                        deduped_entries[idx] = (sql, e)
                 arr = tuple(deduped_entries)
                 deduped = len(arr) < len(flattened)
 
@@ -1341,7 +1382,7 @@ class Simplifier:
 
             # Populate the lookup tables
             for op in ops:
-                op_is_nondet = bool(op.find(*self.NONDETERMINISTIC))
+                op_is_nondet = self._has_nondet and bool(op.find(*self.NONDETERMINISTIC))
                 if not op_is_nondet:
                     op_set.add(op)
 
@@ -1794,7 +1835,7 @@ class Simplifier:
         if isinstance(expression, exp.Case):
             ifs = expression.args["ifs"]
             if this := expression.this:
-                if this.find(*self.NONDETERMINISTIC):
+                if self._has_nondet and this.find(*self.NONDETERMINISTIC):
                     return expression
                 # Convert CASE x WHEN matching_value ... to CASE WHEN x = matching_value ...
                 this.pop()
@@ -1967,7 +2008,11 @@ class Simplifier:
                 or _starts_with_subquery_predicate(r)
             ):
                 return expression
-            if (r_column and not l_column) or (l_const and not r_const) or (gen(l) > gen(r)):
+            if (
+                (r_column and not l_column)
+                or (l_const and not r_const)
+                or (self._gen.gen(l) > self._gen.gen(r))
+            ):
                 return self.INVERSE_COMPARISONS.get(expression.__class__, expression.__class__)(
                     this=r, expression=l
                 )
@@ -2028,42 +2073,57 @@ def gen(expression: exp.Expr, comments: bool = False) -> str:
 
 
 class Gen:
-    def __init__(self):
-        self.stack = []
-        self.sqls = []
+    __slots__ = ("stack", "sqls")
+
+    def __init__(self) -> None:
+        self.stack: list[t.Any] = []
+        self.sqls: list[str] = []
 
     def gen(self, expression: exp.Expr, comments: bool = False) -> str:
-        self.stack = [expression]
-        self.sqls.clear()
-        dispatch = GEN_DISPATCH
+        stack = self.stack
+        stack.clear()
+        stack.append(expression)
+        sqls = self.sqls
+        sqls.clear()
+        dispatch = _GEN_FAST_DISPATCH
 
-        while self.stack:
-            node = self.stack.pop()
+        while stack:
+            node = stack.pop()
 
-            if isinstance(node, exp.Expr):
+            if type(node) is str:
+                sqls.append(node)
+            elif isinstance(node, exp.Expr):
                 if comments and node.comments:
-                    self.stack.append(f" /*{','.join(node.comments)}*/")
+                    stack.append(f" /*{','.join(node.comments)}*/")
 
                 handler = dispatch.get(node.key)
 
-                if handler is not None:
+                if isinstance(handler, str):
+                    args = node.args
+                    stack.append(args.get("expression"))
+                    stack.append(handler)
+                    stack.append(args.get("this"))
+                elif handler is not None:
                     handler(self, node)
                 elif isinstance(node, exp.Func):
                     self._function(node)
                 else:
                     key = node.key.upper()
-                    self.stack.append(f"{key} " if self._args(node) else key)
+                    stack.append(f"{key} " if self._args(node) else key)
             elif type(node) is list:
-                for n in reversed(node):
-                    if n is not None:
-                        self.stack.extend((n, ","))
                 if node:
-                    self.stack.pop()
-            else:
-                if node is not None:
-                    self.sqls.append(str(node))
+                    first = True
+                    for n in reversed(node):
+                        if n is not None:
+                            if first:
+                                first = False
+                            else:
+                                stack.append(",")
+                            stack.append(n)
+            elif node is not None:
+                sqls.append(str(node))
 
-        return "".join(self.sqls)
+        return "".join(sqls)
 
     def add_sql(self, e: exp.Add) -> None:
         self._binary(e, " + ")
@@ -2117,7 +2177,7 @@ class Gen:
         )
 
     def boolean_sql(self, e: exp.Boolean) -> None:
-        self.stack.append("TRUE" if e.this else "FALSE")
+        self.sqls.append("TRUE" if e.args.get("this") else "FALSE")
 
     def bracket_sql(self, e: exp.Bracket) -> None:
         self._args(e, 2)
@@ -2131,9 +2191,57 @@ class Gen:
         )
 
     def column_sql(self, e: exp.Column) -> None:
-        for p in reversed(e.parts):
-            self.stack.extend((p, "."))
-        self.stack.pop()
+        args = e.args
+        catalog = args.get("catalog")
+        db = args.get("db")
+        table = args.get("table")
+        this = args.get("this")
+
+        if not catalog and not db:
+            if not table:
+                if this:
+                    if type(this) is exp.Identifier and not this.comments:
+                        self.identifier_sql(this)
+                    else:
+                        self.stack.append(this)
+                return
+            if (
+                this
+                and type(table) is exp.Identifier
+                and not table.comments
+                and type(this) is exp.Identifier
+                and not this.comments
+            ):
+                t_this = table.args.get("this")
+                c_this = this.args.get("this")
+                if type(t_this) is str and type(c_this) is str:
+                    if table.args.get("quoted"):
+                        if '"' in t_this:
+                            t_this = t_this.replace('"', '""')
+                        t_this = f'"{t_this}"'
+                    if this.args.get("quoted"):
+                        if '"' in c_this:
+                            c_this = c_this.replace('"', '""')
+                        c_this = f'"{c_this}"'
+                    self.sqls.append(f"{t_this}.{c_this}")
+                    return
+            stack = self.stack
+            if this:
+                stack.append(this)
+                stack.append(".")
+            stack.append(table)
+            return
+
+        parts = e.parts
+        if parts:
+            stack = self.stack
+            first = True
+            for p in reversed(parts):
+                if first:
+                    first = False
+                else:
+                    stack.append(".")
+                stack.append(p)
 
     def datatype_sql(self, e: exp.DataType) -> None:
         self._args(e, 1)
@@ -2159,11 +2267,17 @@ class Gen:
         self._binary(e, " >= ")
 
     def identifier_sql(self, e: exp.Identifier) -> None:
-        if e.quoted:
-            escaped = e.this.replace('"', '""')
-            self.stack.append(f'"{escaped}"')
-        else:
-            self.stack.append(e.this)
+        args = e.args
+        this = args.get("this")
+        if args.get("quoted"):
+            text = this if type(this) is str else ("" if this is None else str(this))
+            if '"' in text:
+                text = text.replace('"', '""')
+            self.sqls.append(f'"{text}"')
+        elif type(this) is str:
+            self.sqls.append(this)
+        elif this is not None:
+            self.stack.append(this)
 
     def ilike_sql(self, e: exp.ILike) -> None:
         self._binary(e, " NOT ILIKE " if e.args.get("negate") else " ILIKE ")
@@ -2189,11 +2303,17 @@ class Gen:
         self._binary(e, " NOT Like " if e.args.get("negate") else " Like ")
 
     def literal_sql(self, e: exp.Literal) -> None:
-        if e.is_string:
-            escaped = e.this.replace("'", "''")
-            self.stack.append(f"'{escaped}'")
-        else:
-            self.stack.append(e.this)
+        args = e.args
+        this = args.get("this")
+        if args.get("is_string"):
+            text = this if type(this) is str else ("" if this is None else str(this))
+            if "'" in text:
+                text = text.replace("'", "''")
+            self.sqls.append(f"'{text}'")
+        elif type(this) is str:
+            self.sqls.append(this)
+        elif this is not None:
+            self.stack.append(this)
 
     def lt_sql(self, e: exp.LT) -> None:
         self._binary(e, " < ")
@@ -2220,19 +2340,16 @@ class Gen:
         self._unary(e, "NOT ")
 
     def null_sql(self, e: exp.Null) -> None:
-        self.stack.append("NULL")
+        self.sqls.append("NULL")
 
     def or_sql(self, e: exp.Or) -> None:
         self._binary(e, " OR ")
 
     def paren_sql(self, e: exp.Paren) -> None:
-        self.stack.extend(
-            (
-                ")",
-                e.this,
-                "(",
-            )
-        )
+        self.sqls.append("(")
+        stack = self.stack
+        stack.append(")")
+        stack.append(e.args.get("this"))
 
     def sub_sql(self, e: exp.Sub) -> None:
         self._binary(e, " - ")
@@ -2262,13 +2379,22 @@ class Gen:
         self.stack.extend((e.this, " AS "))
 
     def var_sql(self, e: exp.Var) -> None:
-        self.stack.append(e.this)
+        this = e.args.get("this")
+        if type(this) is str:
+            self.sqls.append(this)
+        elif this is not None:
+            self.stack.append(this)
 
     def _binary(self, e: exp.Binary, op: str) -> None:
-        self.stack.extend((e.expression, op, e.this))
+        args = e.args
+        stack = self.stack
+        stack.append(args.get("expression"))
+        stack.append(op)
+        stack.append(args.get("this"))
 
     def _unary(self, e: exp.Unary, op: str) -> None:
-        self.stack.extend((e.this, op))
+        self.sqls.append(op)
+        self.stack.append(e.args.get("this"))
 
     def _function(self, e: exp.Func) -> None:
         self.stack.extend(
@@ -2307,3 +2433,23 @@ def _build_gen_dispatch() -> dict[str, t.Callable[..., None]]:
 
 
 GEN_DISPATCH = _build_gen_dispatch()
+
+_GEN_BINARY_OPS: dict[str, str] = {
+    "add": " + ",
+    "and": " AND ",
+    "div": " / ",
+    "dot": ".",
+    "eq": " = ",
+    "gt": " > ",
+    "gte": " >= ",
+    "intdiv": " DIV ",
+    "lt": " < ",
+    "lte": " <= ",
+    "mod": " % ",
+    "mul": " * ",
+    "neq": " <> ",
+    "or": " OR ",
+    "sub": " - ",
+}
+
+_GEN_FAST_DISPATCH: dict[str, str | t.Callable[..., None]] = {**GEN_DISPATCH, **_GEN_BINARY_OPS}
