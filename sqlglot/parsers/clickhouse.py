@@ -325,6 +325,7 @@ class ClickHouseParser(parser.Parser):
         "ARRAYSORT": _build_array_sort("arraySort", asc=True),
         "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
         "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
+        "BITCOUNT": exp.BitwiseCount.from_arg_list,
         "BITXOR": binary_from_function(exp.BitwiseXor),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,

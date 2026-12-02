@@ -324,6 +324,7 @@ class ClickHouseGenerator(generator.Generator):
         exp.ArgMin: arg_max_or_min_no_count("argMin"),
         exp.Array: inline_array_unless_query,
         exp.BitwiseAndAgg: rename_func("groupBitAnd"),
+        exp.BitwiseCount: rename_func("bitCount"),
         exp.BitwiseOrAgg: rename_func("groupBitOr"),
         exp.BitwiseXorAgg: rename_func("groupBitXor"),
         exp.CityHash64: rename_func("cityHash64"),
