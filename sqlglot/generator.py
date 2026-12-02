@@ -669,6 +669,9 @@ class Generator:
     # Whether SINH(x), COSH(x), and TANH(x) are supported natively
     SUPPORTS_HYPERBOLIC_TRIG = True
 
+    # Optional override when SINH(x) support differs from COSH/TANH (e.g. PrestoDB lacks sinh)
+    SUPPORTS_SINH: bool | None = None
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -5996,9 +5999,10 @@ class Generator:
         self,
         expression: exp.Sinh | exp.Cosh,
         op_cls: type[exp.Sub] | type[exp.Add],
+        supported: bool,
     ) -> str:
         this = expression.this
-        if this is None or self.SUPPORTS_HYPERBOLIC_TRIG or self._is_base_dialect():
+        if this is None or supported or self._is_base_dialect():
             return self.function_fallback_sql(expression)
 
         neg_arg: exp.Expr = this.copy()
@@ -6027,10 +6031,13 @@ class Generator:
         return self.sql(result)
 
     def sinh_sql(self, expression: exp.Sinh) -> str:
-        return self._hyperbolic_sin_cos_sql(expression, exp.Sub)
+        supported = (
+            self.SUPPORTS_HYPERBOLIC_TRIG if self.SUPPORTS_SINH is None else self.SUPPORTS_SINH
+        )
+        return self._hyperbolic_sin_cos_sql(expression, exp.Sub, supported)
 
     def cosh_sql(self, expression: exp.Cosh) -> str:
-        return self._hyperbolic_sin_cos_sql(expression, exp.Add)
+        return self._hyperbolic_sin_cos_sql(expression, exp.Add, self.SUPPORTS_HYPERBOLIC_TRIG)
 
     def tanh_sql(self, expression: exp.Tanh) -> str:
         this = expression.this

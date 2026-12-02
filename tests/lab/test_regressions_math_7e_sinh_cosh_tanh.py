@@ -25,7 +25,6 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
             "oracle",
             "teradata",
             "clickhouse",
-            "presto",
             "trino",
             "athena",
             "dune",
@@ -77,6 +76,34 @@ class TestRegressionsMath7eSinhCoshTanh(unittest.TestCase):
                 self.assertEqual(
                     sqlglot.transpile("SELECT COTH(x)", read="bigquery", write=target)[0],
                     "SELECT 1.0 / (SIGN(x) * (1.0 - EXP(-2.0 * ABS(x))) / (1.0 + EXP(-2.0 * ABS(x))))",
+                )
+
+    def test_presto_lowers_only_sinh_while_trino_family_preserves_all(self):
+        for source in ("duckdb", "bigquery", "trino", "presto"):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    sqlglot.transpile(
+                        "SELECT SINH(x), COSH(y), TANH(z)", read=source, write="presto"
+                    )[0],
+                    "SELECT (EXP(x) - EXP(-x)) / 2.0, COSH(y), TANH(z)",
+                )
+        self.assertEqual(
+            sqlglot.transpile("SELECT SECH(x), CSCH(y), COTH(z)", read="bigquery", write="presto")[
+                0
+            ],
+            "SELECT 1.0 / COSH(x), 1.0 / ((EXP(y) - EXP(-y)) / 2.0), 1.0 / TANH(z)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT SINH(a + b), 2 * SINH(-x)", read="trino", write="presto")[0],
+            "SELECT (EXP(a + b) - EXP(-(a + b))) / 2.0, 2 * ((EXP(-x) - EXP(-(-x))) / 2.0)",
+        )
+        for target in ("trino", "athena", "dune"):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    sqlglot.transpile(
+                        "SELECT SINH(x), COSH(y), TANH(z)", read="bigquery", write=target
+                    )[0],
+                    "SELECT SINH(x), COSH(y), TANH(z)",
                 )
 
     def test_argument_and_outer_precedence_wrapping(self):

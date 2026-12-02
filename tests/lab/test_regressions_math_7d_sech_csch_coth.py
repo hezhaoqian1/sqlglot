@@ -52,7 +52,6 @@ class TestRegressionsMath7dSechCschCoth(unittest.TestCase):
             "oracle",
             "teradata",
             "clickhouse",
-            "presto",
             "trino",
             "athena",
             "dune",
@@ -70,6 +69,14 @@ class TestRegressionsMath7dSechCschCoth(unittest.TestCase):
                     )[0],
                     "SELECT 1.0 / COSH(x), 1.0 / SINH(y), 1.0 / TANH(z)",
                 )
+
+        # PrestoDB supports COSH/TANH natively but lacks SINH, so CSCH composes via EXP
+        self.assertEqual(
+            sqlglot.transpile("SELECT SECH(x), CSCH(y), COTH(z)", read="bigquery", write="presto")[
+                0
+            ],
+            "SELECT 1.0 / COSH(x), 1.0 / ((EXP(y) - EXP(-y)) / 2.0), 1.0 / TANH(z)",
+        )
 
         # Round-tripping COTH from RisingWave into non-native dialects lowers to 1.0 / TANH(z)
         for target in ("duckdb", "sqlite", "postgres", "snowflake", "spark"):
