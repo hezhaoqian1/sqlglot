@@ -28,9 +28,27 @@ from sqlglot.dialects.dialect import (
     unit_to_var,
     trim_sql,
     timestrtotime_sql,
+    week_unit_to_dow,
 )
 from sqlglot.generator import unsupported_args
 from collections import defaultdict
+
+_DATETIME_TYPES = exp.DataType.TEMPORAL_TYPES - {exp.DType.DATE, exp.DType.DATE32}
+_DATETIME_EXPRS = (
+    exp.CurrentTimestamp,
+    exp.CurrentTimestampLTZ,
+    exp.CurrentDatetime,
+    exp.Localtimestamp,
+    exp.Timestamp,
+    exp.Datetime,
+)
+
+
+def _has_time_component(arg: exp.Expr | None) -> bool:
+    inner = arg.unnest() if arg is not None else None
+    if inner is None:
+        return False
+    return isinstance(inner, _DATETIME_EXPRS) or inner.is_type(*_DATETIME_TYPES)
 
 
 def _date_trunc_sql(self: MySQLGenerator, expression: exp.DateTrunc) -> str:
@@ -978,12 +996,89 @@ class MySQLGenerator(generator.Generator):
         if unit is None:
             return self.func("DATEDIFF", this, expr)
 
+        boundary = expression.args.get("date_part_boundary") is True
+        if boundary and this is not None and expr is not None:
+            dow: int | None = None
+            unit_name_b = ""
+            if isinstance(unit, exp.WeekStart):
+                dow = week_unit_to_dow(unit)
+                if dow is not None:
+                    unit_name_b = "WEEK"
+            elif isinstance(unit, exp.Var):
+                unit_name_b = self.TIME_PART_SINGULARS.get(unit.name.upper(), unit.name.upper())
+                if unit_name_b in ("WEEK", "ISOWEEK"):
+                    dow = 1
+                    unit_name_b = "WEEK"
+
+            if unit_name_b == "YEAR":
+                return self.sql(
+                    exp.paren(exp.Year(this=this.copy()) - exp.Year(this=expr.copy()), copy=False)
+                )
+            if unit_name_b == "QUARTER":
+                end_q = exp.paren(exp.Year(this=this.copy()) * 4, copy=False) + exp.Quarter(
+                    this=this.copy()
+                )
+                start_q = exp.paren(exp.Year(this=expr.copy()) * 4, copy=False) + exp.Quarter(
+                    this=expr.copy()
+                )
+                return self.sql(
+                    exp.paren(
+                        exp.paren(end_q, copy=False) - exp.paren(start_q, copy=False), copy=False
+                    )
+                )
+            if unit_name_b == "MONTH":
+                end_m = exp.paren(exp.Year(this=this.copy()) * 12, copy=False) + exp.Month(
+                    this=this.copy()
+                )
+                start_m = exp.paren(exp.Year(this=expr.copy()) * 12, copy=False) + exp.Month(
+                    this=expr.copy()
+                )
+                return self.sql(
+                    exp.paren(
+                        exp.paren(end_m, copy=False) - exp.paren(start_m, copy=False), copy=False
+                    )
+                )
+            if unit_name_b == "WEEK" and dow is not None:
+
+                def _week_start(arg: exp.Expr) -> exp.Expr:
+                    wd: exp.Expr = exp.func("WEEKDAY", arg.copy())
+                    offset = (
+                        wd
+                        if dow == 1
+                        else exp.paren(wd + exp.Literal.number(8 - dow), copy=False) % 7
+                    )
+                    return exp.DateSub(
+                        this=exp.Date(this=arg.copy()),
+                        expression=offset,
+                        unit=exp.var("DAY"),
+                    )
+
+                return self.func(
+                    "TIMESTAMPDIFF", exp.var("WEEK"), _week_start(expr), _week_start(this)
+                )
+            if unit_name_b in ("HOUR", "MINUTE", "SECOND"):
+                fmt = {
+                    "HOUR": "%Y-%m-%d %H:00:00",
+                    "MINUTE": "%Y-%m-%d %H:%i:00",
+                    "SECOND": "%Y-%m-%d %H:%i:%s",
+                }[unit_name_b]
+                return self.func(
+                    "TIMESTAMPDIFF",
+                    exp.var(unit_name_b),
+                    self.func("DATE_FORMAT", expr, exp.Literal.string(fmt)),
+                    self.func("DATE_FORMAT", this, exp.Literal.string(fmt)),
+                )
+
         unit_expr: exp.Expr
         if isinstance(unit, exp.WeekStart):
             unit_expr = exp.var(self.weekstart_name(unit))
         elif isinstance(unit, exp.Var):
             unit_name = self.TIME_PART_SINGULARS.get(unit.name.upper(), unit.name.upper())
             if unit_name == "DAY":
+                if expression.args.get("date_part_boundary") is False and (
+                    _has_time_component(this) or _has_time_component(expr)
+                ):
+                    return self.func("TIMESTAMPDIFF", exp.var("DAY"), expr, this)
                 return self.func("DATEDIFF", this, expr)
             if unit_name not in self.TIMESTAMPDIFF_UNITS:
                 self.unsupported(f"TIMESTAMPDIFF does not support unit '{unit_name}'.")

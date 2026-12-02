@@ -10,22 +10,22 @@ class TestAUD410MySQLDorisDateDiffUnit(unittest.TestCase):
             (
                 "bigquery",
                 "SELECT DATE_DIFF(DATE '2024-04-01', DATE '2024-01-01', MONTH)",
-                "SELECT TIMESTAMPDIFF(MONTH, CAST('2024-01-01' AS DATE), CAST('2024-04-01' AS DATE))",
+                "SELECT (((YEAR(CAST('2024-04-01' AS DATE)) * 12) + MONTH(CAST('2024-04-01' AS DATE))) - ((YEAR(CAST('2024-01-01' AS DATE)) * 12) + MONTH(CAST('2024-01-01' AS DATE))))",
             ),
             (
                 "duckdb",
                 "SELECT DATE_DIFF('YEAR', DATE '2020-01-01', DATE '2024-01-01')",
-                "SELECT TIMESTAMPDIFF(YEAR, CAST('2020-01-01' AS DATE), CAST('2024-01-01' AS DATE))",
+                "SELECT (YEAR(CAST('2024-01-01' AS DATE)) - YEAR(CAST('2020-01-01' AS DATE)))",
             ),
             (
                 "duckdb",
                 "SELECT DATE_DIFF('months', a, b)",
-                "SELECT TIMESTAMPDIFF(MONTH, a, b)",
+                "SELECT (((YEAR(b) * 12) + MONTH(b)) - ((YEAR(a) * 12) + MONTH(a)))",
             ),
             (
                 "snowflake",
                 "SELECT DATEDIFF(HOUR, a, b)",
-                "SELECT TIMESTAMPDIFF(HOUR, a, b)",
+                "SELECT TIMESTAMPDIFF(HOUR, DATE_FORMAT(a, '%Y-%m-%d %H:00:00'), DATE_FORMAT(b, '%Y-%m-%d %H:00:00'))",
             ),
             (
                 "presto",
@@ -40,17 +40,17 @@ class TestAUD410MySQLDorisDateDiffUnit(unittest.TestCase):
             (
                 "bigquery",
                 "SELECT DATE_DIFF(a, b, QUARTER)",
-                "SELECT TIMESTAMPDIFF(QUARTER, b, a)",
+                "SELECT (((YEAR(a) * 4) + QUARTER(a)) - ((YEAR(b) * 4) + QUARTER(b)))",
             ),
             (
                 "bigquery",
                 "SELECT DATE_DIFF(a, b, WEEK(MONDAY))",
-                "SELECT TIMESTAMPDIFF(WEEK, b, a)",
+                "SELECT TIMESTAMPDIFF(WEEK, DATE_SUB(DATE(b), INTERVAL (WEEKDAY(b)) DAY), DATE_SUB(DATE(a), INTERVAL (WEEKDAY(a)) DAY))",
             ),
             (
                 "tsql",
                 "SELECT DATEDIFF(MONTH, '2024-01-01', '2024-04-01')",
-                "SELECT TIMESTAMPDIFF(MONTH, CAST('2024-01-01' AS DATETIME), CAST('2024-04-01' AS DATETIME))",
+                "SELECT (((YEAR(CAST('2024-04-01' AS DATETIME)) * 12) + MONTH(CAST('2024-04-01' AS DATETIME))) - ((YEAR(CAST('2024-01-01' AS DATETIME)) * 12) + MONTH(CAST('2024-01-01' AS DATETIME))))",
             ),
             (
                 "",
@@ -118,9 +118,7 @@ class TestAUD410MySQLDorisDateDiffUnit(unittest.TestCase):
             for source, sql in (
                 ("bigquery", "SELECT DATE_DIFF(a, b, MILLISECOND)"),
                 ("tsql", "SELECT DATEDIFF(NANOSECOND, a, b)"),
-                ("bigquery", "SELECT DATE_DIFF(a, b, ISOWEEK)"),
                 ("bigquery", "SELECT DATE_DIFF(a, b, ISOYEAR)"),
-                ("bigquery", "SELECT DATE_DIFF(a, b, WEEK)"),
                 ("clickhouse", "SELECT dateDiff('month', a, b, 'UTC')"),
                 ("clickhouse", "SELECT dateDiff('day', a, b, 'UTC')"),
             ):
