@@ -934,13 +934,14 @@ class BigQueryGenerator(generator.Generator):
         return self.func(func, this, self._trunc_unit_sql(expression), zone)
 
     def mod_sql(self, expression: exp.Mod) -> str:
-        self.nullif_zero_divisor(expression)
         this = expression.this
         expr = expression.expression
+        if expr is not None and not self.dialect.SAFE_DIVISION and expression.args.get("safe"):
+            expr = exp.Nullif(this=expr.copy(), expression=exp.Literal.number(0))
         return self.func(
             "MOD",
-            this.unnest() if isinstance(this, exp.Paren) else this,
-            expr.unnest() if isinstance(expr, exp.Paren) else expr,
+            (this.unnest() or this) if isinstance(this, exp.Paren) else this,
+            (expr.unnest() or expr) if isinstance(expr, exp.Paren) else expr,
         )
 
     def column_parts(self, expression: exp.Column) -> str:

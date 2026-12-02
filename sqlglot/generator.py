@@ -4172,6 +4172,7 @@ class Generator:
             dialect=self.dialect,
             allow_unknown_index=safe is not None and expression.args.get("offset") == 0,
             allow_unknown_index_for_array=safe is not None,
+            copy=True,
         )
 
     def bracket_sql(self, expression: exp.Bracket) -> str:
