@@ -2293,7 +2293,7 @@ class ILike(Expression, Binary, Predicate):
 
 
 class IntDiv(Expression, Binary):
-    pass
+    arg_types = {"this": True, "expression": True, "typed": False}
 
 
 class Is(Expression, Binary, Predicate):

@@ -1984,6 +1984,10 @@ class Parser:
 
     SUPPORTS_GROUP_BY_AUTO: t.ClassVar = False
 
+    # Whether the integer division operator (e.g. DuckDB //) falls back to float/decimal division
+    # when either operand is non-integer.
+    TYPED_INT_DIVISION: t.ClassVar = False
+
     # Whether field names can be digit-prefixed, e.g. data.144A_FLAG or data.144 (BigQuery)
     SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES: t.ClassVar = False
 
@@ -7234,6 +7238,8 @@ class Parser:
             if isinstance(this, exp.Div):
                 this.set("typed", self.dialect.TYPED_DIVISION)
                 this.set("safe", self.dialect.SAFE_DIVISION)
+            elif isinstance(this, exp.IntDiv) and self.TYPED_INT_DIVISION:
+                this.set("typed", True)
             elif isinstance(this, exp.Mod):
                 this.set("safe", self.dialect.SAFE_DIVISION)
 
