@@ -691,8 +691,13 @@ class MySQLGenerator(generator.Generator):
         return self.func("CONCAT", *expression.flatten())
 
     def intdiv_sql(self, expression: exp.IntDiv) -> str:
-        this = self.sql(exp._wrap(expression.this, exp.Binary))
-        divisor = self.sql(exp._wrap(expression.expression, exp.Binary))
+        this_expr = expression.this
+        divisor_expr = expression.expression
+        if this_expr is None or divisor_expr is None:
+            return self.binary(expression, "DIV")
+
+        this = self.sql(exp._wrap(this_expr.copy(), exp.Binary))
+        divisor = self.sql(exp._wrap(divisor_expr.copy(), exp.Binary))
         sql = f"{this} {self.maybe_comment('DIV', comments=expression.comments)} {divisor}"
 
         parent = expression.parent
@@ -862,8 +867,18 @@ class MySQLGenerator(generator.Generator):
         from_tz = expression.args.get("source_tz")
         to_tz = expression.args.get("target_tz")
         dt = expression.args.get("timestamp")
+        if from_tz is None and dt is not None and to_tz is not None:
+            from_tz = exp.var("@@session.time_zone")
 
         return self.func("CONVERT_TZ", dt, from_tz, to_tz)
+
+    def fromtimezone_sql(self, expression: exp.FromTimeZone) -> str:
+        return self.func(
+            "CONVERT_TZ",
+            expression.this,
+            expression.args.get("zone"),
+            exp.Literal.string("UTC"),
+        )
 
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         self.unsupported("AT TIME ZONE is not supported by MySQL")

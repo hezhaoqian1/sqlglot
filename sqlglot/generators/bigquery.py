@@ -535,9 +535,6 @@ class BigQueryGenerator(generator.Generator):
         exp.DayOfMonth: _extract_part("DAY"),
         exp.DayOfYear: _extract_part("DAYOFYEAR"),
         exp.Filter: no_filter_sql,
-        exp.FromTimeZone: lambda self, e: self.func(
-            "DATETIME", self.func("TIMESTAMP", e.this, e.args.get("zone")), "'UTC'"
-        ),
         exp.GenerateSeries: generate_series_sql("GENERATE_ARRAY"),
         exp.GroupConcat: lambda self, e: groupconcat_sql(
             self, e, func_name="STRING_AGG", within_group=False, sep=None, supports_limit=True
@@ -1066,6 +1063,54 @@ class BigQueryGenerator(generator.Generator):
         template: exp.Expr = exp.maybe_parse(template_sql)
         return self.sql(exp.replace_placeholders(template, this=expression.this.copy()))
 
+    def fromtimezone_sql(self, expression: exp.FromTimeZone) -> str:
+        this = expression.this
+        zone = expression.args.get("zone")
+        if this is not None:
+            inner = this.unnest() or this
+            if inner.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ) or isinstance(
+                inner, exp.CurrentTimestamp
+            ):
+                this = exp.cast(this.copy(), exp.DType.DATETIME)
+        return self.func(
+            "DATETIME",
+            self.func("TIMESTAMP", this, zone),
+            exp.Literal.string("UTC"),
+        )
+
+    def converttimezone_sql(self, expression: exp.ConvertTimezone) -> str:
+        source_tz = expression.args.get("source_tz")
+        target_tz = expression.args.get("target_tz")
+        timestamp = expression.args.get("timestamp")
+        if timestamp is None or target_tz is None:
+            return super().converttimezone_sql(expression)
+
+        inner = timestamp.unnest() or timestamp
+        if source_tz is not None:
+            if inner.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ) or isinstance(
+                inner, exp.CurrentTimestamp
+            ):
+                timestamp = exp.cast(timestamp.copy(), exp.DType.DATETIME)
+            return self.func(
+                "DATETIME",
+                self.func("TIMESTAMP", timestamp, source_tz),
+                target_tz,
+            )
+
+        if (
+            inner.is_string
+            or inner.is_type(
+                exp.DType.TIMESTAMP,
+                exp.DType.TIMESTAMPNTZ,
+                exp.DType.DATETIME,
+                exp.DType.DATE,
+                *exp.DataType.TEXT_TYPES,
+            )
+            or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime))
+        ):
+            timestamp = exp.cast(timestamp.copy(), exp.DType.TIMESTAMPTZ)
+        return self.func("DATETIME", timestamp, target_tz)
+
     def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
         parent = expression.parent
 
@@ -1073,10 +1118,24 @@ class BigQueryGenerator(generator.Generator):
         # Only the TIMESTAMP one should use the below conversion, when AT TIME ZONE is included.
         if not isinstance(parent, exp.Cast) or not parent.is_type("text"):
             this = expression.this
-            if this and expression.args.get("session_zone"):
+            inner = (this.unnest() or this) if this is not None else None
+            if this is not None and expression.args.get("session_zone"):
                 # DATETIME(<ts>, <zone>) only accepts a TIMESTAMP and BigQuery reads a DATETIME
                 # cast to TIMESTAMP as UTC, so this assumes the source session time zone is UTC
-                this = exp.cast(this, exp.DType.TIMESTAMPTZ)
+                if inner is None or not inner.is_type(
+                    exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ
+                ):
+                    this = exp.cast(this.copy(), exp.DType.TIMESTAMPTZ)
+            elif inner is not None and (
+                inner.is_type(
+                    exp.DType.TIMESTAMP,
+                    exp.DType.TIMESTAMPNTZ,
+                    exp.DType.DATETIME,
+                    exp.DType.DATE,
+                )
+                or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime))
+            ):
+                return self.func("TIMESTAMP", this, expression.args.get("zone"))
 
             return self.func("TIMESTAMP", self.func("DATETIME", this, expression.args.get("zone")))
 
