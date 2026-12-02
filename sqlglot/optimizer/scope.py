@@ -34,7 +34,10 @@ COLLECTIBLE_TYPES = (
     exp.TableColumn,
     exp.JoinHint,
     exp.Comprehension,
+    exp.Join,
 )
+
+_SCOPE_BOUNDARY_TYPES = (exp.CTE, exp.Query, exp.UDTF)
 
 
 class ScopeType(Enum):
@@ -115,6 +118,7 @@ class Scope:
     _ordered_sources: list[exp.Expr]
     _ctes: list[exp.CTE]
     _subqueries: list[exp.Select | exp.SetOperation]
+    _joins: list[exp.Join]
     _join_hints: list[exp.JoinHint]
     _comprehensions: list[exp.Comprehension]
     _semi_anti_join_tables: set[str]
@@ -174,6 +178,7 @@ class Scope:
         self._ordered_sources = []
         self._ctes = []
         self._subqueries = []
+        self._joins = []
         self._join_hints = []
         self._comprehensions = []
         self._semi_anti_join_tables = set()
@@ -218,76 +223,201 @@ class Scope:
         self._raw_columns = []
         self._table_columns = []
         self._stars = []
+        self._joins = []
         self._join_hints = []
         self._comprehensions = []
         self._semi_anti_join_tables = set()
         self._column_index = set()
 
+        self_expr = self.expression
+
         # The inner query of a Subquery-rooted scope is scoped as a derived table by
         # `_traverse_tables`, so it must not also be collected as a subquery
-        inner_query = (
-            self.expression.unnest() if isinstance(self.expression, exp.Subquery) else None
-        )
+        inner_query = self_expr.unnest() if isinstance(self_expr, exp.Subquery) else None
 
-        for node in self.walk():
-            # Most nodes (identifiers, literals, operators etc.) aren't collectible, so a
-            # single isinstance gate lets them skip the classification chain below.
-            if node is self.expression or not isinstance(node, COLLECTIBLE_TYPES):
-                continue
+        self._collect_walk(self_expr, inner_query)
 
-            if isinstance(node, exp.Dot) and node.is_star:
-                self._stars.append(node)
-            elif type(node) is exp.Column:
-                self._column_index.add(id(node))
-
-                if isinstance(node.this, exp.Star):
-                    self._stars.append(node)
-                else:
-                    self._raw_columns.append(node)
-            elif isinstance(node, exp.Table) and not isinstance(node.parent, exp.JoinHint):
-                if _is_semi_or_anti_join_rhs(node):
-                    self._semi_anti_join_tables.add(node.alias_or_name)
-
-                self._tables.append(node)
-                if isinstance(node.parent, exp.TableArgument):
-                    # Hoisting a CTE can rename this node to the name of another visible CTE.
-                    self._table_arguments.append((node, None if node.db else node.name))
-                else:
-                    self._ordered_sources.append(node)
-            elif isinstance(node, exp.JoinHint):
-                self._join_hints.append(node)
-            elif type(node) is exp.Lateral or (
-                isinstance(node, exp.UDTF) and isinstance(node.parent, (exp.From, exp.Join))
-            ):
-                if _is_semi_or_anti_join_rhs(node):
-                    self._semi_anti_join_tables.add(node.alias_or_name)
-
-                self._udtfs.append(node)
-                self._ordered_sources.append(node)
-            elif isinstance(node, exp.CTE):
-                self._ctes.append(node)
-            elif _is_derived_table(node) and _is_from_or_join(node):
-                if _is_semi_or_anti_join_rhs(node):
-                    self._semi_anti_join_tables.add(node.alias_or_name)
-
-                self._derived_tables.append(t.cast(exp.Subquery, node))
-                self._ordered_sources.append(node)
-            elif (
-                isinstance(node, exp.UNWRAPPED_QUERIES)
-                and not _is_from_or_join(node)
-                and node is not inner_query
-            ):
-                self._subqueries.append(node)
-            elif isinstance(node, exp.TableColumn):
-                self._table_columns.append(node)
-            elif isinstance(node, exp.Comprehension):
-                self._comprehensions.append(node)
-            elif isinstance(node, exp.Star) and (
-                node.args.get("except_") or not isinstance(node.parent, ROW_LEVEL_AGG_FUNCS)
-            ):
-                self._scans_all_subscope_columns = True
+        if isinstance(self_expr, exp.Query) and not isinstance(self_expr, exp.Subquery):
+            stop = self.parent.expression if self.parent else None
+            wrapper = self_expr.parent
+            while isinstance(wrapper, exp.Subquery) and wrapper is not stop:
+                for key, vs in wrapper.args.items():
+                    if key in _SUBQUERY_OUTER_ARGS:
+                        continue
+                    if isinstance(vs, list):
+                        for v in vs:
+                            if isinstance(v, exp.Expr):
+                                self._collect_walk(v, inner_query)
+                    elif isinstance(vs, exp.Expr):
+                        self._collect_walk(vs, inner_query)
+                wrapper = wrapper.parent
 
         self._collected = True
+
+    def _collect_walk(self, walk_root: exp.Expr, inner_query: exp.Expr | None) -> None:
+        self_expr = self.expression
+        stack: list[exp.Expr] = [walk_root]
+
+        while stack:
+            node = stack.pop()
+
+            if type(node) is exp.Column:
+                node_args = node.args
+                this_v = node_args.get("this")
+                if node is not self_expr:
+                    self._column_index.add(id(node))
+                    if isinstance(this_v, exp.Star):
+                        self._stars.append(node)
+                    else:
+                        self._raw_columns.append(node)
+                if this_v.__class__ is exp.Identifier:
+                    targs = this_v.args
+                    if (
+                        len(targs) == 2
+                        and type(targs.get("this")) is str
+                        and type(targs.get("quoted")) is bool
+                    ) or (len(targs) == 1 and type(targs.get("this")) is str):
+                        nargs_len = len(node_args)
+                        if nargs_len == 1:
+                            continue
+                        if nargs_len == 2 and "table" in node_args:
+                            tbl_v = node_args["table"]
+                            if tbl_v is None:
+                                continue
+                            if tbl_v.__class__ is exp.Identifier:
+                                pargs = tbl_v.args
+                                if (
+                                    len(pargs) == 2
+                                    and type(pargs.get("this")) is str
+                                    and type(pargs.get("quoted")) is bool
+                                ) or (len(pargs) == 1 and type(pargs.get("this")) is str):
+                                    continue
+            # Most remaining nodes (operators, aliases, etc.) aren't collectible, and
+            # _SCOPE_BOUNDARY_TYPES is a subset of COLLECTIBLE_TYPES, so one isinstance gate
+            # skips both classification and boundary checks for non-collectible nodes.
+            elif isinstance(node, COLLECTIBLE_TYPES):
+                if node is not self_expr:
+                    if isinstance(node, exp.Dot) and node.is_star:
+                        self._stars.append(node)
+                    elif isinstance(node, exp.Join):
+                        self._joins.append(node)
+                    elif isinstance(node, exp.Table) and not isinstance(node.parent, exp.JoinHint):
+                        if _is_semi_or_anti_join_rhs(node):
+                            self._semi_anti_join_tables.add(node.alias_or_name)
+
+                        self._tables.append(node)
+                        if isinstance(node.parent, exp.TableArgument):
+                            # Hoisting a CTE can rename this node to the name of another visible CTE.
+                            self._table_arguments.append((node, None if node.db else node.name))
+                        else:
+                            self._ordered_sources.append(node)
+                    elif isinstance(node, exp.JoinHint):
+                        self._join_hints.append(node)
+                    elif type(node) is exp.Lateral or (
+                        isinstance(node, exp.UDTF) and isinstance(node.parent, (exp.From, exp.Join))
+                    ):
+                        if _is_semi_or_anti_join_rhs(node):
+                            self._semi_anti_join_tables.add(node.alias_or_name)
+
+                        self._udtfs.append(node)
+                        self._ordered_sources.append(node)
+                    elif isinstance(node, exp.CTE):
+                        self._ctes.append(node)
+                    elif _is_derived_table(node) and _is_from_or_join(node):
+                        if _is_semi_or_anti_join_rhs(node):
+                            self._semi_anti_join_tables.add(node.alias_or_name)
+
+                        self._derived_tables.append(t.cast(exp.Subquery, node))
+                        self._ordered_sources.append(node)
+                    elif (
+                        isinstance(node, exp.UNWRAPPED_QUERIES)
+                        and not _is_from_or_join(node)
+                        and node is not inner_query
+                    ):
+                        self._subqueries.append(node)
+                    elif isinstance(node, exp.TableColumn):
+                        self._table_columns.append(node)
+                    elif isinstance(node, exp.Comprehension):
+                        self._comprehensions.append(node)
+                    elif isinstance(node, exp.Star) and (
+                        node.args.get("except_") or not isinstance(node.parent, ROW_LEVEL_AGG_FUNCS)
+                    ):
+                        self._scans_all_subscope_columns = True
+
+                if node is not walk_root and isinstance(node, _SCOPE_BOUNDARY_TYPES):
+                    if isinstance(node, (exp.CTE, exp.Query)) and (
+                        isinstance(node, exp.CTE)
+                        or (_is_from_or_join(node) and _is_derived_table(node))
+                        or isinstance(node.parent, exp.UDTF)
+                        or isinstance(node, exp.UNWRAPPED_QUERIES)
+                    ):
+                        if isinstance(node, (exp.Subquery, exp.UDTF)):
+                            for key in ("joins", "laterals", "pivots"):
+                                args_list = node.args.get(key)
+                                if args_list:
+                                    for arg in args_list:
+                                        self._collect_walk(arg, inner_query)
+                        continue
+
+                    if isinstance(node, exp.UDTF) and (
+                        type(node) is exp.Lateral or isinstance(node.parent, (exp.From, exp.Join))
+                    ):
+                        continue
+
+                    if isinstance(node, exp.Subquery) and not _is_from_or_join(node):
+                        if isinstance(node.this, exp.Expr):
+                            stack.append(node.this)
+                        continue
+
+            for vs in reversed(node.args.values()):
+                vcls = vs.__class__
+                if vcls is exp.Identifier:
+                    vargs = vs.args
+                    if (
+                        len(vargs) == 2
+                        and type(vargs.get("this")) is str
+                        and type(vargs.get("quoted")) is bool
+                    ) or (len(vargs) == 1 and type(vargs.get("this")) is str):
+                        continue
+                    stack.append(vs)
+                elif vcls is exp.Literal:
+                    vargs = vs.args
+                    if (
+                        len(vargs) == 2
+                        and type(vargs.get("this")) is str
+                        and type(vargs.get("is_string")) is bool
+                    ):
+                        continue
+                    stack.append(vs)
+                elif vcls is list:
+                    for v in reversed(vs):
+                        icls = v.__class__
+                        if icls is exp.Identifier:
+                            vargs = v.args
+                            if (
+                                len(vargs) == 2
+                                and type(vargs.get("this")) is str
+                                and type(vargs.get("quoted")) is bool
+                            ) or (len(vargs) == 1 and type(vargs.get("this")) is str):
+                                continue
+                            stack.append(v)
+                        elif icls is exp.Literal:
+                            vargs = v.args
+                            if (
+                                len(vargs) == 2
+                                and type(vargs.get("this")) is str
+                                and type(vargs.get("is_string")) is bool
+                            ):
+                                continue
+                            stack.append(v)
+                        elif isinstance(v, exp.Expr):
+                            stack.append(v)
+                elif isinstance(vs, exp.Expr):
+                    stack.append(vs)
+                elif isinstance(vs, list):
+                    for v in reversed(vs):
+                        if isinstance(v, exp.Expr):
+                            stack.append(v)
 
     def _ensure_collected(self) -> None:
         if not self._collected:
@@ -608,6 +738,17 @@ class Scope:
              list[exp.Column]: Unqualified columns
         """
         return [c for c in self.columns if not c.text("table")]
+
+    @property
+    def joins(self) -> list[exp.Join]:
+        """
+        List of joins in this scope.
+
+        Returns:
+            list[exp.Join]: joins
+        """
+        self._ensure_collected()
+        return self._joins
 
     @property
     def join_hints(self) -> list[exp.JoinHint]:
@@ -1200,47 +1341,72 @@ def walk_in_scope(
 
         yield node
 
-        # Only CTEs and Queries can start child scopes; checking that first lets all
-        # other nodes (the vast majority) skip the rest of the boundary checks.
-        if (
-            node is not expression
-            and isinstance(node, (exp.CTE, exp.Query))
-            and (
+        cls = node.__class__
+        if cls is exp.Identifier:
+            if prune is not None and prune(node):
+                continue
+            args = node.args
+            if (
+                len(args) == 2
+                and type(args.get("this")) is str
+                and type(args.get("quoted")) is bool
+            ) or (len(args) == 1 and type(args.get("this")) is str):
+                continue
+        elif cls is exp.Literal:
+            if prune is not None and prune(node):
+                continue
+            args = node.args
+            if (
+                len(args) == 2
+                and type(args.get("this")) is str
+                and type(args.get("is_string")) is bool
+            ):
+                continue
+        elif node is not expression and isinstance(node, _SCOPE_BOUNDARY_TYPES):
+            # Only CTEs, Queries, and UDTFs can start child scopes; checking once lets all
+            # other nodes (the vast majority) skip the rest of the boundary checks.
+            if isinstance(node, (exp.CTE, exp.Query)) and (
                 isinstance(node, exp.CTE)
                 or (_is_from_or_join(node) and _is_derived_table(node))
                 or isinstance(node.parent, exp.UDTF)
                 or isinstance(node, exp.UNWRAPPED_QUERIES)
-            )
-        ):
-            if isinstance(node, (exp.Subquery, exp.UDTF)):
-                for key in ("joins", "laterals", "pivots"):
-                    for arg in node.args.get(key) or []:
-                        yield from walk_in_scope(arg, include_udtfs=include_udtfs)
-            continue
+            ):
+                if isinstance(node, (exp.Subquery, exp.UDTF)):
+                    for key in ("joins", "laterals", "pivots"):
+                        args_list = node.args.get(key)
+                        if args_list:
+                            for arg in args_list:
+                                yield from walk_in_scope(arg, include_udtfs=include_udtfs)
+                continue
 
-        if (
-            not include_udtfs
-            and node is not expression
-            and isinstance(node, exp.UDTF)
-            and (type(node) is exp.Lateral or isinstance(node.parent, (exp.From, exp.Join)))
-        ):
-            continue
+            if (
+                not include_udtfs
+                and isinstance(node, exp.UDTF)
+                and (type(node) is exp.Lateral or isinstance(node.parent, (exp.From, exp.Join)))
+            ):
+                continue
 
-        if prune and prune(node):
-            continue
+            if prune is not None and prune(node):
+                continue
 
-        if node is not expression and isinstance(node, exp.Subquery) and not _is_from_or_join(node):
-            if isinstance(node.this, exp.Expr):
-                stack.append(node.this)
+            if isinstance(node, exp.Subquery) and not _is_from_or_join(node):
+                if isinstance(node.this, exp.Expr):
+                    stack.append(node.this)
+                continue
+        elif prune is not None and prune(node):
             continue
 
         for vs in reversed(node.args.values()):
-            if isinstance(vs, list):
+            if type(vs) is list:
                 for v in reversed(vs):
                     if isinstance(v, exp.Expr):
                         stack.append(v)
             elif isinstance(vs, exp.Expr):
                 stack.append(vs)
+            elif isinstance(vs, list):
+                for v in reversed(vs):
+                    if isinstance(v, exp.Expr):
+                        stack.append(v)
 
 
 def find_all_in_scope(
@@ -1262,9 +1428,123 @@ def find_all_in_scope(
     Yields:
         The matching nodes.
     """
-    for node in walk_in_scope(expression, include_udtfs=include_udtfs):
+    skip_ident = not issubclass(exp.Identifier, expression_types)
+    skip_lit = not issubclass(exp.Literal, expression_types)
+    stack: list[exp.Expr] = [expression]
+
+    while stack:
+        node = stack.pop()
+
         if isinstance(node, expression_types):
             yield node
+
+        if type(node) is exp.Column and skip_ident:
+            node_args = node.args
+            this_v = node_args.get("this")
+            if this_v.__class__ is exp.Identifier:
+                targs = this_v.args
+                if (
+                    len(targs) == 2
+                    and type(targs.get("this")) is str
+                    and type(targs.get("quoted")) is bool
+                ) or (len(targs) == 1 and type(targs.get("this")) is str):
+                    nargs_len = len(node_args)
+                    if nargs_len == 1:
+                        continue
+                    if nargs_len == 2 and "table" in node_args:
+                        tbl_v = node_args["table"]
+                        if tbl_v is None:
+                            continue
+                        if tbl_v.__class__ is exp.Identifier:
+                            pargs = tbl_v.args
+                            if (
+                                len(pargs) == 2
+                                and type(pargs.get("this")) is str
+                                and type(pargs.get("quoted")) is bool
+                            ) or (len(pargs) == 1 and type(pargs.get("this")) is str):
+                                continue
+        elif node is not expression and isinstance(node, _SCOPE_BOUNDARY_TYPES):
+            if isinstance(node, (exp.CTE, exp.Query)) and (
+                isinstance(node, exp.CTE)
+                or (_is_from_or_join(node) and _is_derived_table(node))
+                or isinstance(node.parent, exp.UDTF)
+                or isinstance(node, exp.UNWRAPPED_QUERIES)
+            ):
+                if isinstance(node, (exp.Subquery, exp.UDTF)):
+                    for key in ("joins", "laterals", "pivots"):
+                        args_list = node.args.get(key)
+                        if args_list:
+                            for arg in args_list:
+                                yield from find_all_in_scope(
+                                    arg, *expression_types, include_udtfs=include_udtfs
+                                )
+                continue
+
+            if (
+                not include_udtfs
+                and isinstance(node, exp.UDTF)
+                and (type(node) is exp.Lateral or isinstance(node.parent, (exp.From, exp.Join)))
+            ):
+                continue
+
+            if isinstance(node, exp.Subquery) and not _is_from_or_join(node):
+                if isinstance(node.this, exp.Expr):
+                    stack.append(node.this)
+                continue
+
+        for vs in reversed(node.args.values()):
+            vcls = vs.__class__
+            if vcls is exp.Identifier:
+                if skip_ident:
+                    vargs = vs.args
+                    if (
+                        len(vargs) == 2
+                        and type(vargs.get("this")) is str
+                        and type(vargs.get("quoted")) is bool
+                    ) or (len(vargs) == 1 and type(vargs.get("this")) is str):
+                        continue
+                stack.append(vs)
+            elif vcls is exp.Literal:
+                if skip_lit:
+                    vargs = vs.args
+                    if (
+                        len(vargs) == 2
+                        and type(vargs.get("this")) is str
+                        and type(vargs.get("is_string")) is bool
+                    ):
+                        continue
+                stack.append(vs)
+            elif vcls is list:
+                for v in reversed(vs):
+                    icls = v.__class__
+                    if icls is exp.Identifier:
+                        if skip_ident:
+                            vargs = v.args
+                            if (
+                                len(vargs) == 2
+                                and type(vargs.get("this")) is str
+                                and type(vargs.get("quoted")) is bool
+                            ) or (len(vargs) == 1 and type(vargs.get("this")) is str):
+                                continue
+                        stack.append(v)
+                    elif icls is exp.Literal:
+                        if skip_lit:
+                            vargs = v.args
+                            if (
+                                len(vargs) == 2
+                                and type(vargs.get("this")) is str
+                                and type(vargs.get("is_string")) is bool
+                            ):
+                                continue
+                        stack.append(v)
+                    elif isinstance(v, exp.Expr):
+                        stack.append(v)
+            elif isinstance(vs, exp.Expr):
+                stack.append(vs)
+            elif isinstance(vs, list):
+                for v in reversed(vs):
+                    if isinstance(v, exp.Expr):
+                        stack.append(v)
 
 
 def find_in_scope(

@@ -53,7 +53,7 @@ def projection_has_aggregate(
     windowed_aggregates: set[int] = set()
     remaining_windows = {window.name: window for window in windows or []}
 
-    for node in walk_in_scope(projection):
+    for node in find_all_in_scope(projection, exp.Window, exp.AggFunc):
         if isinstance(node, exp.Window):
             target = node.this
 
@@ -185,14 +185,18 @@ def has_unqualified_correlated_column(scope: Scope, *, include_self: bool = True
 def has_unqualified_column(expression: exp.Expr | None) -> bool:
     if not expression:
         return False
-    if any(
-        not col.table
-        and not (isinstance(col.parent, exp.Alias) and col.parent.arg_key == "rename")
-        and not is_lambda_param(col, expression)
-        for col in find_all_in_scope(expression, exp.Column)
-    ):
-        return True
-    for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
+    subqueries: list[exp.Expr] = []
+    for node in find_all_in_scope(expression, exp.Column, *exp.UNWRAPPED_QUERIES):
+        if isinstance(node, exp.Column):
+            if (
+                not node.table
+                and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
+                and not is_lambda_param(node, expression)
+            ):
+                return True
+        else:
+            subqueries.append(node)
+    for subquery in subqueries:
         subquery_scope = build_scope(subquery)
         if subquery_scope and has_unqualified_correlated_column(subquery_scope):
             return True

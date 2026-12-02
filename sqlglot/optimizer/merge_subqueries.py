@@ -591,14 +591,11 @@ def _mergeable(
             or join.kind in ("ASOF", "ANY", "PASTE")
             or join.args.get("nearest")
             for scope in (outer_scope, inner_scope)
-            for join in scope.find_all(exp.Join)
+            for join in scope.joins
         )
         # Unexpanded NATURAL / USING joins in the outer query depend on the subquery's exact output
         # column names; merging exposes underlying table columns or changes aliased join keys.
-        or any(
-            join.method == "NATURAL" or join.args.get("using")
-            for join in outer_scope.find_all(exp.Join)
-        )
+        or any(join.method == "NATURAL" or join.args.get("using") for join in outer_scope.joins)
         or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
         or (
             (inner_joins := inner_select.args.get("joins"))

@@ -171,7 +171,7 @@ def pushdown_predicates(
                 join.method in ("ASOF", "POSITIONAL")
                 or join.kind in ("ASOF", "ANY", "PASTE", "ARRAY")
                 or join.args.get("nearest")
-                for join in scope.find_all(exp.Join)
+                for join in scope.joins
             ):
                 continue
 
@@ -401,10 +401,15 @@ def pushdown_dnf(
 
 
 def _predicate_columns(predicate: exp.Expr) -> tuple[list[exp.Column], bool]:
-    columns = list(find_all_in_scope(predicate, exp.Column))
-    has_subquery = False
-    for subquery in find_all_in_scope(predicate, *exp.UNWRAPPED_QUERIES):
-        has_subquery = True
+    columns: list[exp.Column] = []
+    subqueries: list[exp.Expr] = []
+    for node in find_all_in_scope(predicate, exp.Column, *exp.UNWRAPPED_QUERIES):
+        if isinstance(node, exp.Column):
+            columns.append(node)
+        else:
+            subqueries.append(node)
+    has_subquery = bool(subqueries)
+    for subquery in subqueries:
         subquery_scope = build_scope(subquery)
         if subquery_scope and subquery_scope.external_columns:
             columns.extend(subquery_scope.external_columns)
@@ -586,19 +591,13 @@ def nodes_for_predicate(
             ) or _has_wrapper_alias_columns(wrapper_node, node)
             referenced_lower = {c.name.lower() for c in columns if c.table == table}
             distinct = node.args.get("distinct")
-            has_window_or_srf = any(
-                find_in_scope(select, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
-                for select in node.selects
-            )
             # we can't push down predicates to select statements if they are referenced in
             # multiple places.
             if (
                 not node.args.get("group")
                 and scope_ref_count[id(source)] < 2
-                and not has_window_or_srf
                 and not has_subquery
                 and not has_alias_column_names
-                and _columns_resolvable_in_select(node, source, table, columns)
                 # These clauses select rows before the outer predicate runs
                 and not node.args.get("limit")
                 and not node.args.get("offset")
@@ -607,8 +606,13 @@ def nodes_for_predicate(
                 and not node.args.get("match")
                 and not node.args.get("connect")
                 and not node.args.get("pivots")
-                and not _has_blocking_order(node)
                 and not (distinct and distinct.args.get("on"))
+                and not any(
+                    find_in_scope(select, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
+                    for select in node.selects
+                )
+                and _columns_resolvable_in_select(node, source, table, columns)
+                and not _has_blocking_order(node)
                 # Replacing a reference in the filter would evaluate the projection again.
                 and not any(
                     s.alias_or_name.lower() in referenced_lower
