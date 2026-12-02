@@ -968,6 +968,13 @@ class Generator:
         "_next_name",
         "_identifier_start",
         "_identifier_end",
+        "_quote_start",
+        "_quote_end",
+        "_default_maybe_comment",
+        "_default_replace_line_breaks",
+        "_simple_literal_escape",
+        "_escape_table",
+        "_escape_table_no_backslash",
         "_quote_json_path_key_using_brackets",
         "_dispatch",
     )
@@ -1023,10 +1030,23 @@ class Generator:
 
         self._identifier_start = self.dialect.IDENTIFIER_START
         self._identifier_end = self.dialect.IDENTIFIER_END
+        self._quote_start = self.dialect.QUOTE_START
+        self._quote_end = self.dialect.QUOTE_END
 
         self._quote_json_path_key_using_brackets = True
 
         cls = type(self)
+        self._default_maybe_comment: bool = cls.maybe_comment is Generator.maybe_comment
+        self._default_replace_line_breaks: bool = (
+            cls._replace_line_breaks is Generator._replace_line_breaks
+        )
+        self._simple_literal_escape: bool = (
+            not self.dialect.STRINGS_SUPPORT_ESCAPED_SEQUENCES
+            and cls.escape_str is Generator.escape_str
+            and self._default_replace_line_breaks
+        )
+        self._escape_table: dict[int, str] | None = None
+        self._escape_table_no_backslash: dict[int, str] | None = None
         dispatch = _DISPATCH_CACHE.get(cls)
         if dispatch is None:
             dispatch = _build_dispatch(cls)
@@ -1218,14 +1238,16 @@ class Generator:
         if not expression:
             return ""
 
+        if key:
+            if isinstance(expression, str):
+                return expression
+            expression = expression.args.get(key)
+            if not expression:
+                return ""
+            comment = True
+
         if isinstance(expression, str):
             return expression
-
-        if key:
-            value = expression.args.get(key)
-            if value:
-                return self.sql(value)
-            return ""
 
         handler = self._dispatch.get(expression.__class__)
 
@@ -1241,7 +1263,13 @@ class Generator:
         else:
             raise ValueError(f"Unsupported expression type {expression.__class__.__name__}")
 
-        return self.maybe_comment(sql, expression) if self.comments and comment else sql
+        return (
+            self.maybe_comment(sql, expression)
+            if self.comments
+            and comment
+            and (expression.comments or not self._default_maybe_comment)
+            else sql
+        )
 
     def uncache_sql(self, expression: exp.Uncache) -> str:
         table = self.sql(expression, "this")
@@ -1263,20 +1291,33 @@ class Generator:
         return f"{default}CHARACTER SET={self.sql(expression, 'this')}"
 
     def column_parts(self, expression: exp.Column) -> str:
-        if expression.args.get("shadow") and self.dialect.PROJECTION_ALIASES_SHADOW_SOURCE_NAMES:
+        args = expression.args
+        this = args.get("this")
+        if args.get("shadow") and self.dialect.PROJECTION_ALIASES_SHADOW_SOURCE_NAMES:
             # The qualifier would be captured by a colliding projection alias (see qualify_columns)
-            return self.sql(expression, "this")
+            return self.sql(this)
 
-        return ".".join(
-            self.sql(part)
-            for part in (
-                expression.args.get("catalog"),
-                expression.args.get("db"),
-                expression.args.get("table"),
-                expression.args.get("this"),
-            )
-            if part
-        )
+        table = args.get("table")
+        db = args.get("db")
+        catalog = args.get("catalog")
+
+        if not catalog and not db:
+            if not table:
+                return self.sql(this) if this else ""
+            if this:
+                return f"{self.sql(table)}.{self.sql(this)}"
+            return self.sql(table)
+
+        parts: list[str] = []
+        if catalog:
+            parts.append(self.sql(catalog))
+        if db:
+            parts.append(self.sql(db))
+        if table:
+            parts.append(self.sql(table))
+        if this:
+            parts.append(self.sql(this))
+        return ".".join(parts)
 
     def column_sql(self, expression: exp.Column) -> str:
         join_mark = " (+)" if expression.args.get("join_mark") else ""
@@ -2199,23 +2240,32 @@ class Generator:
         return self.func("IDENTIFIER", this)
 
     def identifier_sql(self, expression: exp.Identifier) -> str:
-        text = expression.name
-        lower = text.lower()
-        quoted = expression.quoted
-        text = lower if self.normalize and not quoted else text
+        args = expression.args
+        this = args.get("this")
+        text = this if isinstance(this, str) else expression.name
+        raw_text = text
+        quoted = bool(args.get("quoted"))
+        lower: str | None = None
+        if self.normalize and not quoted:
+            lower = text.lower()
+            text = lower
         if self._identifier_escaped_sequences:
             for char, escaped in self._identifier_escaped_sequences.items():
                 text = text.replace(char, escaped)
-        text = text.replace(self._identifier_end, self._escaped_identifier_end)
+        if self._identifier_end in text:
+            text = text.replace(self._identifier_end, self._escaped_identifier_end)
         if (
             quoted
-            or self.dialect.can_quote(expression, self.identify)
-            or lower in self.RESERVED_KEYWORDS
+            or (self.identify and self.dialect.can_quote(expression, self.identify))
+            or (
+                self.RESERVED_KEYWORDS
+                and (lower if lower is not None else raw_text.lower()) in self.RESERVED_KEYWORDS
+            )
             or (not self.dialect.IDENTIFIERS_CAN_START_WITH_DIGIT and text[:1].isdigit())
         ):
-            text = (
-                f"{self._identifier_start}{self._replace_line_breaks(text)}{self._identifier_end}"
-            )
+            if self.pretty or not self._default_replace_line_breaks:
+                text = self._replace_line_breaks(text)
+            text = f"{self._identifier_start}{text}{self._identifier_end}"
         return text
 
     def hex_sql(self, expression: exp.Hex) -> str:
@@ -3388,9 +3438,17 @@ class Generator:
         return f"{lock_type}{expressions}{wait or ''}"
 
     def literal_sql(self, expression: exp.Literal) -> str:
-        text = expression.this or ""
-        if expression.is_string:
-            text = f"{self.dialect.QUOTE_START}{self.escape_str(text)}{self.dialect.QUOTE_END}"
+        args = expression.args
+        this = args.get("this")
+        text = this if isinstance(this, str) else ("" if this is None else str(this))
+        if args.get("is_string"):
+            if self._simple_literal_escape:
+                if self.pretty and "\n" in text:
+                    text = text.replace("\n", self.SENTINEL_LINE_BREAK)
+                if self._quote_end in text:
+                    text = text.replace(self._quote_end, self._escaped_quote_end)
+                return f"{self._quote_start}{text}{self._quote_end}"
+            return f"{self._quote_start}{self.escape_str(text)}{self._quote_end}"
         return text
 
     def escape_str(
@@ -3408,19 +3466,39 @@ class Generator:
             supports_escape_sequences = self.dialect.STRINGS_SUPPORT_ESCAPED_SEQUENCES
 
         if supports_escape_sequences:
-            text = "".join(
-                self.dialect.ESCAPED_SEQUENCES.get(ch, ch) if escape_backslash or ch != "\\" else ch
-                for ch in text
-            )
+            escaped_sequences = self.dialect.ESCAPED_SEQUENCES
+            if escaped_sequences:
+                if escape_backslash:
+                    table = self._escape_table
+                    if table is None and all(len(k) == 1 for k in escaped_sequences):
+                        table = {ord(k): v for k, v in escaped_sequences.items()}
+                        self._escape_table = table
+                else:
+                    table = self._escape_table_no_backslash
+                    if table is None and all(len(k) == 1 for k in escaped_sequences):
+                        table = {ord(k): v for k, v in escaped_sequences.items() if k != "\\"}
+                        self._escape_table_no_backslash = table
+
+                if table is not None:
+                    text = text.translate(table)
+                else:
+                    text = "".join(
+                        escaped_sequences.get(ch, ch) if escape_backslash or ch != "\\" else ch
+                        for ch in text
+                    )
 
             if is_bytes and "x" in self.dialect.tokenizer_class.NUMERIC_ESCAPES:
                 # Escape high bytes so they aren't re-encoded as UTF-8 characters.
                 text = _HIGH_BYTE_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
-        delimiter = delimiter or self.dialect.QUOTE_END
+        delimiter = delimiter or self._quote_end
         escaped_delimiter = escaped_delimiter or self._escaped_quote_end
 
-        return self._replace_line_breaks(text).replace(delimiter, escaped_delimiter)
+        if self.pretty or not self._default_replace_line_breaks:
+            text = self._replace_line_breaks(text)
+        if delimiter in text:
+            text = text.replace(delimiter, escaped_delimiter)
+        return text
 
     def loaddata_sql(self, expression: exp.LoadData) -> str:
         is_overwrite = expression.args.get("overwrite")
@@ -5395,29 +5473,61 @@ class Generator:
         return f"USE{kind}{this}"
 
     def binary(self, expression: exp.Binary, op: str) -> str:
+        binary_type = type(expression)
+        args = expression.args
+        lhs = args.get("this")
+        rhs = args.get("expression")
+        is_is = binary_type is exp.Is and op in ("IS", "IS NOT")
+
+        if type(lhs) is not binary_type and type(rhs) is not binary_type:
+            op_func = args.get("operator")
+            if op_func:
+                op = f"OPERATOR({self.sql(op_func)})"
+            elif is_is:
+                op = "IS NOT" if args.get("negate") else "IS"
+
+            op_sql = (
+                self.maybe_comment(op, comments=expression.comments)
+                if (self.comments and expression.comments) or not self._default_maybe_comment
+                else op
+            )
+            return f"{self.sql(lhs)} {op_sql} {self.sql(rhs)}"
+
         sqls: list[str] = []
         stack: list[None | str | exp.Expr] = [expression]
-        binary_type = type(expression)
-        is_is = binary_type is exp.Is and op in ("IS", "IS NOT")
-        negate = expression.args.get("negate")
+        negate = args.get("negate")
 
         while stack:
             node = stack.pop()
 
-            if type(node) is binary_type and (
-                node is expression
-                or (is_is and not isinstance(node.expression, exp.Boolean))
-                or node.args.get("negate") == negate
+            if isinstance(node, str):
+                sqls.append(node)
+            elif (
+                node is not None
+                and type(node) is binary_type
+                and (
+                    node is expression
+                    or (is_is and not isinstance(node.expression, exp.Boolean))
+                    or node.args.get("negate") == negate
+                )
             ):
-                op_func = node.args.get("operator")
+                node_args = node.args
+                op_func = node_args.get("operator")
                 if op_func:
-                    op = f"OPERATOR({self.sql(op_func)})"
+                    node_op = f"OPERATOR({self.sql(op_func)})"
                 elif is_is:
-                    op = "IS NOT" if node.args.get("negate") else "IS"
+                    node_op = "IS NOT" if node_args.get("negate") else "IS"
+                else:
+                    node_op = op
 
-                stack.append(node.args.get("expression"))
-                stack.append(f" {self.maybe_comment(op, comments=node.comments)} ")
-                stack.append(node.args.get("this"))
+                op_sql = (
+                    self.maybe_comment(node_op, comments=node.comments)
+                    if (self.comments and node.comments) or not self._default_maybe_comment
+                    else node_op
+                )
+                stack.append(node_args.get("expression"))
+                stack.append(f" {op_sql} ")
+                stack.append(node_args.get("this"))
             else:
                 sqls.append(self.sql(node))
 
@@ -5530,6 +5640,33 @@ class Generator:
         if flat:
             return sep.join(sql for sql in (self.sql(e) for e in expressions) if sql)
 
+        if not self.pretty:
+            result_sqls: list[str] = []
+            trailing_empty = False
+            check_comments = self.comments
+            default_maybe_comment = self._default_maybe_comment
+
+            for e in expressions:
+                sql = self.sql(e, comment=False)
+                if not sql:
+                    trailing_empty = True
+                    continue
+
+                trailing_empty = False
+                if isinstance(e, exp.Expr) and (
+                    (check_comments and e.comments) or not default_maybe_comment
+                ):
+                    comments = self.maybe_comment("", e)
+                    if comments:
+                        sql = f"{sql}{comments}"
+                if prefix:
+                    sql = f"{prefix}{sql}"
+                result_sqls.append(sql)
+
+            if not result_sqls:
+                return ""
+            return f"{sep.join(result_sqls)}{sep}" if trailing_empty else sep.join(result_sqls)
+
         num_sqls = len(expressions)
         result_sqls = []
 
@@ -5538,19 +5675,21 @@ class Generator:
             if not sql:
                 continue
 
-            comments = self.maybe_comment("", e) if isinstance(e, exp.Expr) else ""
+            comments = (
+                self.maybe_comment("", e)
+                if isinstance(e, exp.Expr)
+                and ((self.comments and e.comments) or not self._default_maybe_comment)
+                else ""
+            )
 
-            if self.pretty:
-                if self.leading_comma:
-                    result_sqls.append(f"{sep if i > 0 else ''}{prefix}{sql}{comments}")
-                else:
-                    result_sqls.append(
-                        f"{prefix}{sql}{(sep.rstrip() if comments else sep) if i + 1 < num_sqls else ''}{comments}"
-                    )
+            if self.leading_comma:
+                result_sqls.append(f"{sep if i > 0 else ''}{prefix}{sql}{comments}")
             else:
-                result_sqls.append(f"{prefix}{sql}{comments}{sep if i + 1 < num_sqls else ''}")
+                result_sqls.append(
+                    f"{prefix}{sql}{(sep.rstrip() if comments else sep) if i + 1 < num_sqls else ''}{comments}"
+                )
 
-        if self.pretty and (not dynamic or self.too_wide(result_sqls)):
+        if not dynamic or self.too_wide(result_sqls):
             if new_line:
                 result_sqls.insert(0, "")
                 result_sqls.append("")
@@ -6274,7 +6413,7 @@ class Generator:
 
     def _replace_line_breaks(self, string: str) -> str:
         """We don't want to extra indent line breaks so we temporarily replace them with sentinels."""
-        if self.pretty:
+        if self.pretty and "\n" in string:
             return string.replace("\n", self.SENTINEL_LINE_BREAK)
         return string
 
