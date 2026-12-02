@@ -5136,6 +5136,54 @@ class Generator:
     def respectnulls_sql(self, expression: exp.RespectNulls) -> str:
         return self._embed_ignore_nulls(expression, "RESPECT NULLS")
 
+    def _greatest_least_sql(self, expression: exp.Greatest | exp.Least) -> str:
+        ignore_nulls = expression.args.get("ignore_nulls")
+        if (
+            ignore_nulls is None
+            or expression.this is None
+            or not expression.expressions
+            or ignore_nulls == self.dialect.LEAST_GREATEST_IGNORES_NULLS
+        ):
+            return self.function_fallback_sql(expression)
+
+        args = [expression.this, *expression.expressions]
+        if any(arg is None for arg in args):
+            return self.function_fallback_sql(expression)
+
+        if self.dialect.LEAST_GREATEST_IGNORES_NULLS:
+            case_expr = exp.case().when(
+                exp.or_(
+                    *(
+                        (
+                            exp.paren(arg.copy(), copy=False)
+                            if isinstance(arg, exp.Predicate)
+                            else arg.copy()
+                        ).is_(exp.null())
+                        for arg in args
+                    ),
+                    copy=False,
+                ),
+                exp.null(),
+                copy=False,
+            )
+            case_expr.set("default", self.function_fallback_sql(expression))
+            return self.sql(case_expr)
+
+        coalesces = [
+            exp.Coalesce(
+                this=args[i].copy(),
+                expressions=[arg.copy() for arg in args[i + 1 :] + args[:i]],
+            )
+            for i in range(len(args))
+        ]
+        return self.func(expression.sql_name(), *coalesces)
+
+    def greatest_sql(self, expression: exp.Greatest) -> str:
+        return self._greatest_least_sql(expression)
+
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._greatest_least_sql(expression)
+
     def havingmax_sql(self, expression: exp.HavingMax) -> str:
         this_sql = self.sql(expression, "this")
         expression_sql = self.sql(expression, "expression")
