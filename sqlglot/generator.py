@@ -5872,6 +5872,9 @@ class Generator:
                     )
             truncate = None
 
+        if truncate is not None and decimals is None:
+            decimals = exp.Literal.number(0)
+
         return self.func(
             func_name,
             expression.this,

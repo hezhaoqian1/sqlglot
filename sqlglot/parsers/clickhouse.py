@@ -390,6 +390,11 @@ class ClickHouseParser(parser.Parser):
         "REGEXP_REPLACE": _build_regexp_replace("REGEXP_REPLACE"),
         "REPLACEREGEXPALL": _build_regexp_replace("replaceRegexpAll"),
         "REPLACEREGEXPONE": _build_regexp_replace("replaceRegexpOne", single_replace=True),
+        "ROUNDBANKERS": lambda args: exp.Round(
+            this=seq_get(args, 0),
+            decimals=seq_get(args, 1),
+            truncate=exp.Literal.string("ROUND_HALF_EVEN"),
+        ),
         "STR_TO_DATE": _build_str_to_date,
         "TIMESTAMP_SUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),

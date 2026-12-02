@@ -66,6 +66,11 @@ class DorisParser(MySQLParser):
         "MONTHS_ADD": exp.AddMonths.from_arg_list,
         "REGEXP": exp.RegexpLike.from_arg_list,
         "REGEXP_EXTRACT": build_regexp_extract(exp.RegexpExtract),
+        "ROUND_BANKERS": lambda args: exp.Round(
+            this=seq_get(args, 0),
+            decimals=seq_get(args, 1),
+            truncate=exp.Literal.string("ROUND_HALF_EVEN"),
+        ),
         "SUBDATE": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "TO_DATE": exp.TsOrDsToDate.from_arg_list,
     }

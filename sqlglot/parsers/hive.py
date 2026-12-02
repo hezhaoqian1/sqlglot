@@ -81,6 +81,11 @@ class HiveParser(parser.Parser):
     FUNCTIONS = {
         **parser.Parser.FUNCTIONS,
         "BASE64": exp.ToBase64.from_arg_list,
+        "BROUND": lambda args: exp.Round(
+            this=seq_get(args, 0),
+            decimals=seq_get(args, 1),
+            truncate=exp.Literal.string("ROUND_HALF_EVEN"),
+        ),
         "COLLECT_LIST": lambda args: exp.ArrayAgg(this=seq_get(args, 0), nulls_excluded=True),
         "COLLECT_SET": exp.ArrayUniqueAgg.from_arg_list,
         "CONCAT_WS": lambda args, dialect: exp.ConcatWs(
