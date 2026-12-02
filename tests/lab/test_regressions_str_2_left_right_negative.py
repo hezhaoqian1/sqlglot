@@ -162,6 +162,69 @@ class TestStr2LeftRightNegativeLength(unittest.TestCase):
                     with self.subTest(cls=cls.__name__, tgt=tgt):
                         self.assertIsInstance(malformed.sql(tgt), str)
 
+    def test_postgres_duckdb_negative_length_to_mysql_bigquery_tsql(self):
+        # Postgres and DuckDB drop |n| characters from the opposite end for negative LEFT/RIGHT
+        # lengths; MySQL/Doris/StarRocks would silently return '', BigQuery/T-SQL would error.
+        for src in ("postgres", "duckdb"):
+            for fn in ("LEFT", "RIGHT"):
+                # Literal negative length
+                for tgt, len_fn in (
+                    ("mysql", "CHAR_LENGTH"),
+                    ("doris", "CHAR_LENGTH"),
+                    ("starrocks", "CHAR_LENGTH"),
+                    ("bigquery", "LENGTH"),
+                    ("tsql", "LEN"),
+                    ("fabric", "LEN"),
+                ):
+                    with self.subTest(src=src, tgt=tgt, fn=fn):
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, -2)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, CASE WHEN {len_fn}(x) <= 2 THEN 0 ELSE {len_fn}(x) - 2 END)",
+                        )
+                        # Non-negative literal stays clean with zero bloat
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, 2)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, 2)",
+                        )
+                        # Dynamic length guards negative drop without unsigned subtraction underflow
+                        self.assertEqual(
+                            sqlglot.transpile(f"SELECT {fn}(x, n)", read=src, write=tgt)[0],
+                            f"SELECT {fn}(x, CASE WHEN n < 0 THEN CASE WHEN {len_fn}(x) <= -n THEN 0 ELSE {len_fn}(x) - (-n) END ELSE n END)",
+                        )
+
+                # Same-semantics round-trips stay clean
+                self.assertEqual(
+                    sqlglot.transpile(f"SELECT {fn}(x, -2)", read=src, write="postgres")[0],
+                    f"SELECT {fn}(x, -2)",
+                )
+                self.assertEqual(
+                    sqlglot.transpile(f"SELECT {fn}(x, -2)", read=src, write="duckdb")[0],
+                    f"SELECT {fn}(x, -2)",
+                )
+
+        # Redshift does not support negative-length drop (does not inherit Postgres drop tagging)
+        self.assertEqual(
+            sqlglot.transpile("SELECT LEFT(x, n)", read="redshift", write="mysql")[0],
+            "SELECT LEFT(x, n)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT RIGHT(x, n)", read="redshift", write="bigquery")[0],
+            "SELECT RIGHT(x, n)",
+        )
+
+        # copy=False AST non-mutation for Postgres/DuckDB -> MySQL/BigQuery/T-SQL
+        for src in ("postgres", "duckdb"):
+            for tgt in ("mysql", "bigquery", "tsql"):
+                with self.subTest(copy_false_src=src, copy_false_tgt=tgt):
+                    ast = sqlglot.parse_one("SELECT LEFT(x, -2), RIGHT(x, n)", read=src)
+                    before_repr = repr(ast)
+                    before_parents = [(id(n), id(n.parent)) for n in ast.walk()]
+                    out1 = ast.sql(tgt, copy=False)
+                    out2 = ast.sql(tgt, copy=False)
+                    self.assertEqual(out1, out2)
+                    self.assertEqual(repr(ast), before_repr)
+                    self.assertEqual([(id(n), id(n.parent)) for n in ast.walk()], before_parents)
+
 
 if __name__ == "__main__":
     unittest.main()
