@@ -1440,15 +1440,15 @@ def _bitshift_sql(
         r_sql = self.sql(exp.paren(rhs.copy(), copy=False) if wrap_r else rhs)
         result_sql = f"{l_sql} {self.maybe_comment(operator, comments=expression.comments)} {r_sql}"
 
-    # Wrap in parentheses if parent is a bitwise operator to "fix" DuckDB precedence issue
-    # DuckDB parses: a << b | c << d  as  (a << b | c) << d
-    if isinstance(expression.parent, exp.Binary):
-        result_sql = self.sql(exp.Paren(this=result_sql))
-
     if result_is_blob:
-        result_sql = self.sql(
+        return self.sql(
             exp.Cast(this=result_sql, to=exp.DataType.from_str("BLOB", dialect="duckdb"))
         )
+
+    # Wrap in parentheses if parent is a binary/unary operator to preserve precedence
+    # (DuckDB parses `a << b | c << d` as `(a << b | c) << d` and `-1 >> 1` as `(-1) >> 1`).
+    if isinstance(expression.parent, (exp.Binary, exp.Neg, exp.Pos)):
+        result_sql = self.sql(exp.Paren(this=result_sql))
 
     return result_sql
 
@@ -4381,7 +4381,11 @@ class DuckDBGenerator(generator.Generator):
             l_sql = self.sql(exp.paren(lhs.copy(), copy=False) if wrap_l else lhs)
             r_sql = self.sql(exp.paren(rhs.copy(), copy=False) if wrap_r else rhs)
             result_sql = f"{l_sql} {self.maybe_comment(op, comments=expression.comments)} {r_sql}"
-        return _gen_with_cast_to_blob(self, expression, result_sql)
+        if _is_binary(expression):
+            return _gen_with_cast_to_blob(self, expression, result_sql)
+        if isinstance(expression.parent, self._BITWISE_HIGHER_PREC_PARENTS):
+            return f"({result_sql})"
+        return result_sql
 
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
         lhs, rhs = _prepare_binary_bitwise_args(expression)

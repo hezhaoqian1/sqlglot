@@ -713,6 +713,28 @@ class MySQLGenerator(generator.Generator):
         self.unsupported("Array operations are not supported by MySQL")
         return self.function_fallback_sql(expression)
 
+    _BITWISE_XOR_WRAP: t.ClassVar[tuple[type[exp.Expr], ...]] = (
+        exp.Add,
+        exp.Sub,
+        exp.Mul,
+        exp.Div,
+        exp.IntDiv,
+        exp.Mod,
+        exp.BitwiseAnd,
+        exp.BitwiseOr,
+        exp.BitwiseLeftShift,
+        exp.BitwiseRightShift,
+    )
+
+    def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+        return self._bitwise_binary_sql(
+            expression,
+            "^",
+            left_wrap=self._BITWISE_XOR_WRAP,
+            right_wrap=(*self._BITWISE_XOR_WRAP, exp.BitwiseXor),
+            outer_wrap=(exp.Neg, exp.Pos),
+        )
+
     def dpipe_sql(self, expression: exp.DPipe) -> str:
         return self.func("CONCAT", *expression.flatten())
 
