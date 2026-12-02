@@ -46,6 +46,39 @@ def sql_or(left, right):
     return None if left is None or right is None else False
 
 
+def _between_asymmetric(this, low, high):
+    if this is None:
+        return None
+    ge_low = None if low is None else bool(this >= low)
+    if ge_low is False:
+        return False
+    le_high = None if high is None else bool(this <= high)
+    if le_high is False:
+        return False
+    return None if ge_low is None or le_high is None else True
+
+
+def sql_between(this, low, high, symmetric=False):
+    if not symmetric:
+        return _between_asymmetric(this, low, high)
+    forward = _between_asymmetric(this, low, high)
+    if forward is True:
+        return True
+    reverse = _between_asymmetric(this, high, low)
+    if reverse is True:
+        return True
+    return None if forward is None or reverse is None else False
+
+
+def sql_case(this, ifs, default):
+    if this is not None:
+        for cond, true in ifs:
+            cond_val = cond()
+            if cond_val is not None and bool(this == cond_val):
+                return true()
+    return default()
+
+
 def sql_in(value, *candidates):
     if value is None:
         return None
@@ -54,7 +87,7 @@ def sql_in(value, *candidates):
     for candidate in candidates:
         if candidate is None:
             has_null = True
-        elif value == candidate:
+        elif bool(value == candidate):
             return True
 
     return None if has_null else False
@@ -150,21 +183,24 @@ def substring(this, start=None, length=None):
 
 @null_if_any
 def cast(this, to):
-    if to == exp.DType.DATE:
+    if to in (exp.DType.DATE, exp.DType.DATE32):
         if isinstance(this, datetime.datetime):
             return this.date()
         if isinstance(this, datetime.date):
             return this
         if isinstance(this, str):
-            return datetime.date.fromisoformat(this)
-    if to == exp.DType.TIME:
+            try:
+                return datetime.date.fromisoformat(this)
+            except ValueError:
+                return datetime.datetime.fromisoformat(this).date()
+    if to in (exp.DType.TIME, exp.DType.TIMETZ):
         if isinstance(this, datetime.datetime):
             return this.time()
         if isinstance(this, datetime.time):
             return this
         if isinstance(this, str):
             return datetime.time.fromisoformat(this)
-    if to in (exp.DType.DATETIME, exp.DType.TIMESTAMP):
+    if to in exp.DataType.TEMPORAL_TYPES:
         if isinstance(this, datetime.datetime):
             return this
         if isinstance(this, datetime.date):
@@ -175,7 +211,7 @@ def cast(this, to):
         return bool(this)
     if to in exp.DataType.TEXT_TYPES:
         return str(this)
-    if to in {exp.DType.FLOAT, exp.DType.DOUBLE}:
+    if to in exp.DataType.REAL_TYPES:
         return float(this)
     if to in exp.DataType.NUMERIC_TYPES:
         return int(this)
@@ -259,6 +295,208 @@ def zip_not_null(*args):
     return (row for row in zip(*args) if all(v is not None for v in row))
 
 
+@null_if_any("arr", "func")
+def array_any(arr, func):
+    has_null = False
+    for elem in arr:
+        result = func(elem)
+        if result is None:
+            has_null = True
+        elif bool(result):
+            return True
+    return None if has_null else False
+
+
+@null_if_any("arr", "func")
+def array_all(arr, func):
+    has_null = False
+    for elem in arr:
+        result = func(elem)
+        if result is None:
+            has_null = True
+        elif not bool(result):
+            return False
+    return None if has_null else True
+
+
+@null_if_any("this")
+def concat_ws(this, *args):
+    return str(this).join(str(a) for a in args if a is not None)
+
+
+_DATEDIFF_UNITS = {
+    "YEAR": "YEAR",
+    "YEARS": "YEAR",
+    "YY": "YEAR",
+    "YYYY": "YEAR",
+    "QUARTER": "QUARTER",
+    "QUARTERS": "QUARTER",
+    "QQ": "QUARTER",
+    "Q": "QUARTER",
+    "MONTH": "MONTH",
+    "MONTHS": "MONTH",
+    "MM": "MONTH",
+    "M": "MONTH",
+    "WEEK": "WEEK",
+    "WEEKS": "WEEK",
+    "WK": "WEEK",
+    "WW": "WEEK",
+    "W": "WEEK",
+    "DAY": "DAY",
+    "DAYS": "DAY",
+    "DD": "DAY",
+    "D": "DAY",
+    "HOUR": "HOUR",
+    "HOURS": "HOUR",
+    "HH": "HOUR",
+    "MINUTE": "MINUTE",
+    "MINUTES": "MINUTE",
+    "MI": "MINUTE",
+    "N": "MINUTE",
+    "SECOND": "SECOND",
+    "SECONDS": "SECOND",
+    "SS": "SECOND",
+    "S": "SECOND",
+    "MILLISECOND": "MILLISECOND",
+    "MILLISECONDS": "MILLISECOND",
+    "MS": "MILLISECOND",
+    "MICROSECOND": "MICROSECOND",
+    "MICROSECONDS": "MICROSECOND",
+    "US": "MICROSECOND",
+    "MCS": "MICROSECOND",
+}
+
+
+_WEEK_START_DOW = {
+    "MONDAY": 0,
+    "TUESDAY": 1,
+    "WEDNESDAY": 2,
+    "THURSDAY": 3,
+    "FRIDAY": 4,
+    "SATURDAY": 5,
+    "SUNDAY": 6,
+}
+
+
+def _parse_datediff_unit(unit):
+    if not isinstance(unit, str):
+        return None, 0
+    upper = unit.strip().upper()
+    if upper.startswith("WEEK(") and upper.endswith(")"):
+        day_name = upper[5:-1].strip()
+        if day_name in _WEEK_START_DOW:
+            return "WEEK", _WEEK_START_DOW[day_name]
+        return None, 0
+    return _DATEDIFF_UNITS.get(upper), 0
+
+
+def _to_datetime(value):
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, datetime.date):
+        return datetime.datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        return datetime.datetime.fromisoformat(value)
+    return value
+
+
+@null_if_any("this", "expression")
+def datediff(this, expression, unit="DAY", date_part_boundary=None):
+    if unit is None:
+        return None
+    unit_key, week_dow = _parse_datediff_unit(unit)
+    if unit_key is None:
+        raise NotImplementedError(f"DATEDIFF unit '{unit}' not implemented.")
+
+    end = _to_datetime(this)
+    start = _to_datetime(expression)
+    end_date = end.date()
+    start_date = start.date()
+    day_diff = (end_date - start_date).days
+    td = end - start
+    total_us = td.days * 86_400_000_000 + td.seconds * 1_000_000 + td.microseconds
+
+    if unit_key == "DAY":
+        if date_part_boundary is False:
+            return intdiv(total_us, 86_400_000_000)
+        return day_diff
+
+    if unit_key == "WEEK":
+        if date_part_boundary is True:
+            return ((end_date.toordinal() - 1 - week_dow) // 7) - (
+                (start_date.toordinal() - 1 - week_dow) // 7
+            )
+        if date_part_boundary is False:
+            return intdiv(total_us, 7 * 86_400_000_000)
+        return intdiv(day_diff, 7)
+
+    if unit_key == "YEAR":
+        diff = end.year - start.year
+        if not date_part_boundary:
+            end_rem = (end.month, end.day, end.hour, end.minute, end.second, end.microsecond)
+            start_rem = (
+                start.month,
+                start.day,
+                start.hour,
+                start.minute,
+                start.second,
+                start.microsecond,
+            )
+            if diff > 0 and end_rem < start_rem:
+                diff -= 1
+            elif diff < 0 and end_rem > start_rem:
+                diff += 1
+        return diff
+
+    if unit_key in ("MONTH", "QUARTER"):
+        months = (end.year * 12 + end.month) - (start.year * 12 + start.month)
+        if date_part_boundary:
+            if unit_key == "QUARTER":
+                return (end.year * 4 + (end.month - 1) // 3) - (
+                    start.year * 4 + (start.month - 1) // 3
+                )
+            return months
+        end_rem_m = (end.day, end.hour, end.minute, end.second, end.microsecond)
+        start_rem_m = (start.day, start.hour, start.minute, start.second, start.microsecond)
+        if months > 0 and end_rem_m < start_rem_m:
+            months -= 1
+        elif months < 0 and end_rem_m > start_rem_m:
+            months += 1
+        return intdiv(months, 3) if unit_key == "QUARTER" else months
+
+    if unit_key == "MICROSECOND":
+        return total_us
+
+    if not date_part_boundary:
+        if unit_key == "MILLISECOND":
+            return intdiv(total_us, 1_000)
+        if unit_key == "SECOND":
+            return intdiv(total_us, 1_000_000)
+        if unit_key == "MINUTE":
+            return intdiv(total_us, 60_000_000)
+        if unit_key == "HOUR":
+            return intdiv(total_us, 3_600_000_000)
+
+    end_hours = end_date.toordinal() * 24 + end.hour
+    start_hours = start_date.toordinal() * 24 + start.hour
+    if unit_key == "HOUR":
+        return end_hours - start_hours
+
+    end_minutes = end_hours * 60 + end.minute
+    start_minutes = start_hours * 60 + start.minute
+    if unit_key == "MINUTE":
+        return end_minutes - start_minutes
+
+    end_seconds = end_minutes * 60 + end.second
+    start_seconds = start_minutes * 60 + start.second
+    if unit_key == "SECOND":
+        return end_seconds - start_seconds
+
+    return (end_seconds * 1_000 + end.microsecond // 1_000) - (
+        start_seconds * 1_000 + start.microsecond // 1_000
+    )
+
+
 @null_if_any
 def arrayconcat(*args):
     result = []
@@ -303,28 +541,31 @@ ENV = {
     # scalar functions
     "ABS": null_if_any(lambda this: abs(this)),
     "ADD": null_if_any(lambda e, this: e + this),
-    "ARRAYANY": null_if_any(lambda arr, func: any(func(e) for e in arr)),
+    "ARRAYALL": array_all,
+    "ARRAYANY": array_any,
     "ARRAYCONCAT": arrayconcat,
     "ARRAYTOSTRING": arraytostring,
-    "BETWEEN": null_if_any(lambda this, low, high: low <= this and this <= high),
+    "BETWEEN": sql_between,
     "BITWISEAND": null_if_any(lambda this, e: this & e),
     "BITWISELEFTSHIFT": null_if_any(lambda this, e: this << e),
+    "BITWISENOT": null_if_any(lambda this: ~this),
     "BITWISEOR": null_if_any(lambda this, e: this | e),
     "BITWISERIGHTSHIFT": null_if_any(lambda this, e: this >> e),
     "BITWISEXOR": null_if_any(lambda this, e: this ^ e),
+    "CASE": sql_case,
     "CAST": cast,
     "COALESCE": lambda *args: next((a for a in args if a is not None), None),
     "CONCAT": null_if_any(lambda *args: "".join(args)),
     "SAFECONCAT": null_if_any(lambda *args: "".join(str(arg) for arg in args)),
-    "CONCATWS": null_if_any(lambda this, *args: this.join(args)),
-    "DATEDIFF": null_if_any(lambda this, expression, *_: (this - expression).days),
+    "CONCATWS": concat_ws,
+    "DATEDIFF": datediff,
     "DATESTRTODATE": null_if_any(lambda arg: datetime.date.fromisoformat(arg)),
     "DIV": null_if_any(lambda e, this: e / this),
     "DOT": null_if_any(lambda e, this: e[this]),
-    "EQ": null_if_any(lambda this, e: this == e),
+    "EQ": null_if_any(lambda this, e: bool(this == e)),
     "EXTRACT": null_if_any(lambda this, e: getattr(e, this)),
-    "GT": null_if_any(lambda this, e: this > e),
-    "GTE": null_if_any(lambda this, e: this >= e),
+    "GT": null_if_any(lambda this, e: bool(this > e)),
+    "GTE": null_if_any(lambda this, e: bool(this >= e)),
     "IF": lambda predicate, true, false: true if predicate else false,
     "IN": sql_in,
     "INT": null_if_any(int),
@@ -336,24 +577,26 @@ ENV = {
     "LIKE": null_if_any(lambda this, e: _like(this, e)),
     "ILIKE": null_if_any(lambda this, e: _like(this, e, re.IGNORECASE)),
     "LOWER": null_if_any(lambda arg: arg.lower()),
-    "LT": null_if_any(lambda this, e: this < e),
-    "LTE": null_if_any(lambda this, e: this <= e),
+    "LT": null_if_any(lambda this, e: bool(this < e)),
+    "LTE": null_if_any(lambda this, e: bool(this <= e)),
     "MAP": null_if_any(lambda *args: dict(zip(*args))),  # type: ignore
     "MOD": null_if_any(lambda e, this: e % this),
     "MUL": null_if_any(lambda e, this: e * this),
-    "NEQ": null_if_any(lambda this, e: this != e),
+    "NEG": null_if_any(lambda this: -this),
+    "NEQ": null_if_any(lambda this, e: bool(this != e)),
     "ORD": null_if_any(ord),
     "NOT": sql_not,
     "OR": sql_or,
     "ORDERED": ordered,
+    "POS": null_if_any(lambda this: +this),
     "POW": null_if_any(pow),
     "REVERSE": null_if_any(lambda this: this[::-1]),
-    "RIGHT": null_if_any(lambda this, e: this[-e:]),
+    "RIGHT": null_if_any(lambda this, e: "" if e == 0 else this[-e:]),
     "ROUND": null_if_any(lambda this, decimals=None, truncate=None: round(this, ndigits=decimals)),
     "STRPOSITION": str_position,
     "SUB": null_if_any(lambda e, this: e - this),
     "SUBSTRING": substring,
-    "TIMESTRTOTIME": null_if_any(lambda arg: datetime.datetime.fromisoformat(arg)),
+    "TIMESTRTOTIME": null_if_any(_to_datetime),
     "UPPER": null_if_any(lambda arg: arg.upper()),
     "ZIPNOTNULL": zip_not_null,
     "YEAR": null_if_any(lambda arg: arg.year),
@@ -367,9 +610,7 @@ ENV = {
     "STRTOTIME": null_if_any(lambda arg, format: datetime.datetime.strptime(arg, format)),
     "TRIM": null_if_any(lambda this, e=None: this.strip(e)),
     "STRUCT": lambda *args: {
-        args[x]: args[x + 1]
-        for x in range(0, len(args), 2)
-        if (args[x + 1] is not None and args[x] is not None)
+        args[x]: args[x + 1] for x in range(0, len(args), 2) if args[x] is not None
     },
     "UNIXTOTIME": null_if_any(
         lambda arg: datetime.datetime.fromtimestamp(arg, datetime.timezone.utc)

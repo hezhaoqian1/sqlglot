@@ -35,15 +35,58 @@ def _rename(self, e):
 
 def _case_sql(self, expression):
     this = self.sql(expression, "this")
-    chain = self.sql(expression, "default") or "None"
+    default = self.sql(expression, "default") or "None"
 
+    if this:
+        ifs = ", ".join(
+            f"(lambda: {self.sql(e, 'this')}, lambda: {self.sql(e, 'true')})"
+            for e in expression.args["ifs"]
+        )
+        ifs_tuple = f"({ifs},)" if ifs else "()"
+        return f"CASE({this}, {ifs_tuple}, lambda: {default})"
+
+    chain = default
     for e in reversed(expression.args["ifs"]):
         true = self.sql(e, "true")
         condition = self.sql(e, "this")
-        condition = f"{this} = ({condition})" if this else condition
         chain = f"{true} if {condition} else ({chain})"
 
     return f"({chain})"
+
+
+def _between_sql(self: generator.Generator, e: exp.Between) -> str:
+    if e.args.get("symmetric"):
+        return f"BETWEEN({self.sql(e, 'this')}, {self.sql(e, 'low')}, {self.sql(e, 'high')}, True)"
+    return self.func("BETWEEN", e.this, e.args.get("low"), e.args.get("high"))
+
+
+def _datediff_sql(self: generator.Generator, e: exp.DateDiff) -> str:
+    unit = e.args.get("unit")
+    if isinstance(unit, exp.WeekStart):
+        unit_name = f"WEEK({unit.name.upper()})" if unit.this else "WEEK"
+        unit_sql = self.sql(exp.Literal.string(unit_name))
+    elif isinstance(unit, exp.Var):
+        unit_sql = self.sql(exp.Literal.string(unit.name.upper()))
+    elif unit is not None:
+        unit_sql = self.sql(unit)
+    else:
+        unit_sql = self.sql(exp.Literal.string("DAY"))
+    boundary_arg = e.args.get("date_part_boundary")
+    boundary = "None" if boundary_arg is None else ("True" if boundary_arg else "False")
+    return f"DATEDIFF({self.sql(e, 'this')}, {self.sql(e, 'expression')}, {unit_sql}, {boundary})"
+
+
+def _struct_sql(self: generator.Generator, e: exp.Struct) -> str:
+    args: list[exp.Expr] = []
+    for expr in e.expressions:
+        if isinstance(expr, exp.PropertyEQ):
+            key = expr.this
+            if isinstance(key, exp.Identifier):
+                key = exp.Literal.string(key.name)
+            args.extend((key, expr.expression))
+        else:
+            args.append(expr)
+    return self.func("STRUCT", *args)
 
 
 def _lambda_sql(self, e: exp.Lambda) -> str:
@@ -107,13 +150,18 @@ class PythonGenerator(generator.Generator):
         exp.Alias: lambda self, e: self.sql(e.this),
         exp.Array: inline_array_sql,
         exp.And: lambda self, e: f"AND(lambda: {self.sql(e.left)}, lambda: {self.sql(e.right)})",
-        exp.Between: _rename,
+        exp.Between: _between_sql,
+        exp.BitwiseNot: _rename,
         exp.Boolean: lambda self, e: "True" if e.this else "False",
-        exp.Cast: lambda self, e: f"CAST({self.sql(e.this)}, exp.DType.{e.args['to']})",
+        exp.Cast: lambda self, e: (
+            f"CAST({self.sql(e.this)}, exp.DType."
+            f"{e.to.this.name if isinstance(e.to.this, exp.DType) else exp.DType.USERDEFINED.name})"
+        ),
         exp.Column: lambda self, e: f"scope[{self.sql(e, 'table') or None}][{self.sql(e.this)}]",
         exp.Concat: lambda self, e: self.func(
             "SAFECONCAT" if e.args.get("safe") else "CONCAT", *e.expressions
         ),
+        exp.DateDiff: _datediff_sql,
         exp.Distinct: _distinct_sql,
         exp.Div: _div_sql,
         exp.DPipe: _dpipe_sql,
@@ -132,11 +180,14 @@ class PythonGenerator(generator.Generator):
         exp.JSONPathSubscript: lambda self, e: f"'{e.this}'",
         exp.Lambda: _lambda_sql,
         exp.Like: _like_sql,
+        exp.Neg: _rename,
         exp.Not: lambda self, e: self.func("NOT", e.this),
         exp.Null: lambda *_: "None",
         exp.Or: lambda self, e: f"OR(lambda: {self.sql(e.left)}, lambda: {self.sql(e.right)})",
         exp.Ordered: _ordered_py,
+        exp.Pos: _rename,
         exp.Star: lambda *_: "1",
+        exp.Struct: _struct_sql,
     }
 
     def slice_sql(self, expression: exp.Slice) -> str:

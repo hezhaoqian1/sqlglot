@@ -573,6 +573,7 @@ class PythonExecutor:
     def sort(self, step, context):
         projections = self.generate_tuple(step.projections)
         projection_columns = [p.alias_or_name for p in step.projections]
+        n_input = len(context.columns)
         all_columns = list(context.columns) + projection_columns
         sink = self.table(all_columns)
         for reader, ctx in context:
@@ -580,8 +581,18 @@ class PythonExecutor:
 
         sort_ctx = self.context(
             {
+                **{
+                    name: Table(
+                        all_columns,
+                        sink.rows,
+                        table.column_range
+                        if table.column_range is not None
+                        else (range(0, n_input) if n_input else None),
+                    )
+                    for name, table in context.tables.items()
+                    if name is not None
+                },
                 None: sink,
-                **{table: sink for table in context.tables},
             }
         )
         sort_ctx.sort(self.generate_tuple(step.key))
