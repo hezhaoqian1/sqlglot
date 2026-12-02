@@ -212,6 +212,7 @@ class ClickHouseGenerator(generator.Generator):
     HALF_EVEN_ROUND_NAME: str | None = "roundBankers"
     SUPPORTS_CEIL_FLOOR_SCALE = True
     SUPPORTS_COT = False
+    SUPPORTS_NANVL = False
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True
@@ -323,7 +324,11 @@ class ClickHouseGenerator(generator.Generator):
         exp.ArgMin: arg_max_or_min_no_count("argMin"),
         exp.Array: inline_array_unless_query,
         exp.BitwiseAndAgg: rename_func("groupBitAnd"),
+        exp.BitwiseCount: rename_func("bitCount"),
+        exp.BitwiseLeftShift: rename_func("bitShiftLeft"),
+        exp.BitwiseNot: rename_func("bitNot"),
         exp.BitwiseOrAgg: rename_func("groupBitOr"),
+        exp.BitwiseRightShift: rename_func("bitShiftRight"),
         exp.BitwiseXorAgg: rename_func("groupBitXor"),
         exp.CityHash64: rename_func("cityHash64"),
         exp.CastToStrType: rename_func("CAST"),
@@ -985,6 +990,14 @@ class ClickHouseGenerator(generator.Generator):
             return self.func("positiveModulo", this, divisor)
 
         return super().pmod_sql(expression)
+
+    @unsupported_args("padside")
+    def bitwiseand_sql(self, expression: exp.BitwiseAnd) -> str:
+        return self.func("bitAnd", expression.this, expression.expression)
+
+    @unsupported_args("padside")
+    def bitwiseor_sql(self, expression: exp.BitwiseOr) -> str:
+        return self.func("bitOr", expression.this, expression.expression)
 
     @unsupported_args("padside")
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:

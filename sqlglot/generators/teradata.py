@@ -64,6 +64,7 @@ class TeradataGenerator(generator.Generator):
     ARRAY_SIZE_NAME = "CARDINALITY"
     SUPPORTS_CBRT = False
     SUPPORTS_COT = False
+    SUPPORTS_PI = False
 
     TYPE_MAPPING = {
         **generator.Generator.TYPE_MAPPING,

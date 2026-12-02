@@ -657,8 +657,32 @@ class Generator:
     # Whether COT(x) (cotangent) is supported natively
     SUPPORTS_COT = True
 
+    # Whether SEC(x) (secant) and CSC(x) (cosecant) are supported natively
+    SUPPORTS_SEC_CSC = False
+
+    # Whether SECH(x) (hyperbolic secant) and CSCH(x) (hyperbolic cosecant) are supported natively
+    SUPPORTS_SECH_CSCH = False
+
+    # Whether COTH(x) (hyperbolic cotangent) is supported natively
+    SUPPORTS_COTH = False
+
+    # Whether SINH(x), COSH(x), and TANH(x) are supported natively
+    SUPPORTS_HYPERBOLIC_TRIG = True
+
+    # Optional override when SINH(x) support differs from COSH/TANH (e.g. PrestoDB lacks sinh)
+    SUPPORTS_SINH: bool | None = None
+
+    # Whether ASINH(x), ACOSH(x), and ATANH(x) are supported natively
+    SUPPORTS_INVERSE_HYPERBOLIC_TRIG = True
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
+
+    # Whether PI() is supported natively
+    SUPPORTS_PI = True
+
+    # Whether DEGREES(x) and RADIANS(x) are supported natively
+    SUPPORTS_DEGREES_RADIANS = True
 
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
@@ -5933,15 +5957,199 @@ class Generator:
             result = exp.paren(result, copy=False)
         return self.sql(result)
 
-    def cot_sql(self, expression: exp.Cot) -> str:
+    def _reciprocal_trig_sql(
+        self,
+        expression: exp.Func,
+        denom_cls: type[exp.Func],
+        supported: bool,
+    ) -> str:
         this = expression.this
-        if this is None or self.SUPPORTS_COT or self._is_base_dialect():
+        if this is None or supported or self._is_base_dialect():
             return self.function_fallback_sql(expression)
 
         result: exp.Expr = exp.Div(
             this=exp.Literal.number("1.0"),
-            expression=exp.Tan(this=this.copy()),
+            expression=denom_cls(this=this.copy()),
             typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def cot_sql(self, expression: exp.Cot) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Tan, self.SUPPORTS_COT)
+
+    def sec_sql(self, expression: exp.Sec) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Cos, self.SUPPORTS_SEC_CSC)
+
+    def csc_sql(self, expression: exp.Csc) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Sin, self.SUPPORTS_SEC_CSC)
+
+    def sech_sql(self, expression: exp.Sech) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Cosh, self.SUPPORTS_SECH_CSCH)
+
+    def csch_sql(self, expression: exp.Csch) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Sinh, self.SUPPORTS_SECH_CSCH)
+
+    def coth_sql(self, expression: exp.Coth) -> str:
+        return self._reciprocal_trig_sql(expression, exp.Tanh, self.SUPPORTS_COTH)
+
+    def _wrap_hyperbolic_operand(self, expression: exp.Expr) -> exp.Expr:
+        copy = expression.copy()
+        if isinstance(copy, (exp.Binary, exp.Not, exp.Predicate, exp.Unary)) and not isinstance(
+            copy, exp.Paren
+        ):
+            return exp.paren(copy, copy=False)
+        return copy
+
+    def _hyperbolic_sin_cos_sql(
+        self,
+        expression: exp.Sinh | exp.Cosh,
+        op_cls: type[exp.Sub] | type[exp.Add],
+        supported: bool,
+    ) -> str:
+        this = expression.this
+        if this is None or supported or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        neg_arg = self._wrap_hyperbolic_operand(this)
+
+        result: exp.Expr = exp.Div(
+            this=exp.paren(
+                op_cls(
+                    this=exp.Exp(this=this.copy()),
+                    expression=exp.Exp(this=exp.Neg(this=neg_arg)),
+                ),
+                copy=False,
+            ),
+            expression=exp.Literal.number("2.0"),
+            typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def sinh_sql(self, expression: exp.Sinh) -> str:
+        supported = (
+            self.SUPPORTS_HYPERBOLIC_TRIG if self.SUPPORTS_SINH is None else self.SUPPORTS_SINH
+        )
+        return self._hyperbolic_sin_cos_sql(expression, exp.Sub, supported)
+
+    def cosh_sql(self, expression: exp.Cosh) -> str:
+        return self._hyperbolic_sin_cos_sql(expression, exp.Add, self.SUPPORTS_HYPERBOLIC_TRIG)
+
+    def tanh_sql(self, expression: exp.Tanh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        exp_term = exp.Exp(
+            this=exp.Mul(
+                this=exp.Literal.number(-2.0),
+                expression=exp.Abs(this=this.copy()),
+            )
+        )
+        result: exp.Expr = exp.Div(
+            this=exp.Mul(
+                this=exp.Sign(this=this.copy()),
+                expression=exp.paren(
+                    exp.Sub(this=exp.Literal.number("1.0"), expression=exp_term),
+                    copy=False,
+                ),
+            ),
+            expression=exp.paren(
+                exp.Add(this=exp.Literal.number("1.0"), expression=exp_term.copy()),
+                copy=False,
+            ),
+            typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def asinh_sql(self, expression: exp.Asinh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        sq = exp.Mul(
+            this=exp.Mul(this=exp.Literal.number("1E0"), expression=arg),
+            expression=arg.copy(),
+        )
+        result: exp.Expr = exp.Mul(
+            this=exp.Sign(this=this.copy()),
+            expression=exp.Ln(
+                this=exp.Add(
+                    this=exp.Abs(this=this.copy()),
+                    expression=exp.Sqrt(
+                        this=exp.Add(this=sq, expression=exp.Literal.number("1.0"))
+                    ),
+                )
+            ),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def acosh_sql(self, expression: exp.Acosh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        sq = exp.Mul(
+            this=exp.Mul(this=exp.Literal.number("1E0"), expression=arg),
+            expression=arg.copy(),
+        )
+        return self.sql(
+            exp.Ln(
+                this=exp.Add(
+                    this=arg.copy(),
+                    expression=exp.Sqrt(
+                        this=exp.Sub(this=sq, expression=exp.Literal.number("1.0"))
+                    ),
+                )
+            )
+        )
+
+    def atanh_sql(self, expression: exp.Atanh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_INVERSE_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg = self._wrap_hyperbolic_operand(this)
+        result: exp.Expr = exp.Mul(
+            this=exp.Literal.number("0.5"),
+            expression=exp.Ln(
+                this=exp.Div(
+                    this=exp.paren(
+                        exp.Add(this=exp.Literal.number("1E0"), expression=arg),
+                        copy=False,
+                    ),
+                    expression=exp.paren(
+                        exp.Sub(this=exp.Literal.number("1E0"), expression=arg.copy()),
+                        copy=False,
+                    ),
+                    typed=True,
+                )
+            ),
         )
         parent = expression.parent
         if isinstance(
@@ -5960,6 +6168,40 @@ class Generator:
         return self.sql(
             exp.case().when(exp.IsNan(this=this.copy()), expr.copy()).else_(this.copy())
         )
+
+    def pi_sql(self, expression: exp.Pi) -> str:
+        if self.SUPPORTS_PI or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.Acos(this=exp.Literal.number(-1)))
+
+    def _angle_conversion_sql(self, expression: exp.Degrees | exp.Radians, to_degrees: bool) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_DEGREES_RADIANS or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        lhs: exp.Expr = this.copy()
+        if isinstance(lhs, (exp.Binary, exp.Not, exp.Predicate)):
+            lhs = exp.paren(lhs, copy=False)
+
+        num: exp.Expr = exp.Literal.number("180.0") if to_degrees else exp.Pi()
+        den: exp.Expr = exp.Pi() if to_degrees else exp.Literal.number("180.0")
+        result: exp.Expr = exp.Mul(
+            this=lhs,
+            expression=exp.paren(exp.Div(this=num, expression=den, typed=True), copy=False),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def degrees_sql(self, expression: exp.Degrees) -> str:
+        return self._angle_conversion_sql(expression, to_degrees=True)
+
+    def radians_sql(self, expression: exp.Radians) -> str:
+        return self._angle_conversion_sql(expression, to_degrees=False)
 
     def function_fallback_sql(self, expression: exp.Func) -> str:
         args = []

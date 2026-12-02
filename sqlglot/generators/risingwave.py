@@ -8,6 +8,7 @@ from sqlglot.generators.postgres import PostgresGenerator
 class RisingWaveGenerator(PostgresGenerator):
     LOCKING_READS_SUPPORTED = False
     SUPPORTS_BETWEEN_FLAGS = False
+    SUPPORTS_COTH = True
     CAST_TO_INT_ROUNDS = True
 
     TRANSFORMS = {

@@ -1,7 +1,35 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `6de04ff` — **188 local commits**, local-only — NEVER `git push`; full `unittest` **`2,399/2,399` OK**)
-**Last Updated**: 2026-12-02 04:27 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `4ba8603` — **287 local commits**, local-only — NEVER `git push`; full `unittest` **`2,635/2,635` OK**)
+**Last Updated**: 2026-12-02 23:20 +08:00
+
+---
+
+## 会话交接（2026-12-02 晚间）
+
+### 1. 最新仓库现状与已完成工作（`#189`–`#287`，详见 `HOURLY_BRIEF.md` §0.0）
+- **分支与基线**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`（HEAD `4ba8603`，累计 **287 个本地提交**，全量纯 Python `unittest` **`2,635 / 2,635 OK`**，33 方言 AST 一致性门禁 `1,997 / 2,015` 0 新增差异；**仅本地提交，绝不 `git push` 或改动 `main`**）。
+- **本阶段主线成果（`MATH-1`–`MATH-8b` + 时区/日期算术/NULL/LEFT-RIGHT + 搭档 13 次 `--no-ff` 合入）**：
+  - `MATH-1a/1b`（`a03beb4`, `8c77da1`）：1 参基 10 `LOG(x)` 保真、Oracle/Trino/Exasol 显式底数、Snowflake `{fn LOG}`。
+  - `MATH-2a..2d`（`c93ae58`, `931b673`, `b9f05b5`, `2d27c78`）：负尺度 `ROUND`、截断/舍入模式守卫、`BROUND`/`roundBankers`、DAX `LOG_BASE_FIRST = False`、Teradata `LOG(b, x) -> LN(x) / LN(b)`。
+  - `MATH-3a..3e`（`bdfce3a`, `8586a7b`, `5145df8`, `b7f7ef3`, `1652965`, `345e6eb`, `d2ea05b`）：整除/取模保真、`exp.Pmod(safe, non_negative)` 全方言下沉、Doris/StarRocks 原生 `PMOD`、ClickHouse 欧几里得 `positiveModulo[OrNull]`。
+  - `MATH-4a/4b`（`d4c24a9`, `9095c90`）：Base 2 参 `FLOOR`/`CEIL` 下沉、`_is_base_dialect()`（抵抗 `Dialect._classes.clear()`）、Doris/StarRocks 原生、T-SQL `CEILING` + `CAST(10 AS FLOAT)`、DuckDB `_scale_rounding_sql` `copy=False` 修复。
+  - `MATH-5a..5d`（`6d99ce4`, `57b794a`, `b1d073d`, `8750e49`）：SQLite `BitwiseXor -> (a | b) & ~(a & b)` + ClickHouse `bitXor`；2 参 `ATAN(y, x) -> ATAN2/ATN2`（保留 MySQL/Doris/SingleStore，StarRocks `False`）；`CBRT -> SIGN(x) * POWER(ABS(x), 1E0 / 3)`（T-SQL `ABS(CAST(x AS FLOAT))`、Teradata `** (1E0 / 3)`）；`COT -> 1.0 / TAN(x)`（SQLite/Oracle/Teradata/ClickHouse/Presto/Trino/Athena/Dune/Hive/Spark2，保留 Spark 3+/Databricks）。
+  - `MATH-6a/6b`（`9364459`, `28e1d36`）：Presto/Trino/Athena/Dune `IS_INFINITE`、`SUPPORTS_NANVL` + `nanvl_sql`（DuckDB/BigQuery/Presto 系/ClickHouse/Doris/Postgres 系）、Doris `ISNAN`/`ISINF`、Postgres/Redshift/Materialize/RisingWave `IS_NAN`/`IS_INF`（`CAST(... AS DOUBLE PRECISION) = CAST('NaN' ...)` / `IN ('Infinity', '-Infinity')`）。
+  - `MATH-7a..7g`（`4630311`, `e8893f4`, `51591eb`, `363f081`, `eef8690`, `832281d`, `cab5578`）：BigQuery/Oracle `PI`/`DEGREES`/`RADIANS` 与 Teradata `PI`（保留 Teradata 原生 `DEGREES`/`RADIANS`）；DuckDB `BIT_COUNT` + ClickHouse `bitCount`；`SEC`/`CSC` 全 27 非原生方言下沉（原生 BigQuery/Spark/Databricks/Doris）；`SECH`/`CSCH`/`COTH` 下沉（原生 BigQuery，DAX/RisingWave 原生 `COTH`）；`SINH`/`COSH`/`TANH` 在 MySQL/SingleStore/T-SQL/Fabric/Hive 下沉（含防溢出 `TANH` 公式，Doris/StarRocks/Spark2+ 原生）与 PrestoDB `SINH` 单独下沉（Trino/Athena/Dune 原生）。
+  - `MATH-8a/8b`（`8544bb1`, `4ba8603`）：`ASINH`/`ACOSH`/`ATANH` 在 MySQL/StarRocks/SingleStore/T-SQL/Fabric/Oracle/Presto/Trino/Athena/Dune/Hive/Spark2 下沉（Doris/Spark 3+/Databricks 原生；防负数抵消 `SIGN(x)*LN(ABS(x)+SQRT(1E0*x*x+1.0))`、`1E0` 避 T-SQL `INT32` 溢出与 MySQL/T-SQL `DECIMAL` 除法截断，T-SQL/Fabric 自动发 `LOG`）。
+  - **搭档 `oss-sqlglot-2` 合入**：累计 13 次无冲突 `--no-ff` 合入（最新至 `bb672dc` = `OPT-QUAL-2` + `AUD3-6(a)/(b)/(d)`）；搭档当前正推进 `OPT-QUAL-3`（仅改 `sqlglot/optimizer/{qualify_tables,qualify_columns,scope,resolver}.py`），**严守绝不触碰 `sqlglot/optimizer/`**。
+- **用户内存硬规矩（2026-12-02 锁定）**：
+  - 宿主机可用内存紧（~1.6GB），**严禁同时运行两个 Python 测试/检查进程**；
+  - **平时开发与迭代只跑受影响的测试文件/目录**，预提交审查员（`766f0a09`）做零 Python 进程的纯静态 diff 审查；
+  - **单进程全量 `unittest`（`$env:OPENBLAS_NUM_THREADS="1"; .venv\Scripts\python.exe -m unittest`）只在准备提交前跑一次（单 worker）**。
+- **新踩到的重要陷阱**：
+  - `tests/test_dialect_entry_points.py` 会在 `tearDown()` 调用 `Dialect._classes.clear()`，导致 `self.dialect == ""` 在同进程后续测试静默失效，判断 base dialect **必须用 `self._is_base_dialect()`**。
+  - `exp.Paren` 是 `exp.Unary` 子类，外层父节点加括号判断必须排除 `exp.Paren` 防止双重括号。
+  - MySQL/T-SQL/Teradata 中 `1.0 / 3.0` 走 `DECIMAL` 除法会截断精度（MySQL 仅 5 位、Teradata 更短），浮点分数指数须用 `1E0 / 3`；T-SQL `POWER(x, y)` 返回值类型跟随 `x`（`INT` 会整除截断），须 `CAST(x AS FLOAT)`；StarRocks `ATAN` 仅支持单参（不同于 MySQL/Doris/SingleStore）。
+  - ClickHouse `head_ast_gate_baseline.json` 钉住了 `SELECT 10 / 2, 1 | 2 FROM t`，勿改 ClickHouse `exp.BitwiseOr`。
+- **下一批高价值方言候选**：
+  - `MATH-9`（`NEGATIVE`/`RINT`/ClickHouse 与 Presto 位移 `bitShiftLeft`/`bitShiftRight`/`BITWISE_LEFT_SHIFT`/`BITWISE_RIGHT_SHIFT`、Hive `SHIFTLEFT`/`SHIFTRIGHT`、`TRUNC` 语义）、`STR-3f`（SQLite `SPLIT_PART` / `SUBSTRING_INDEX`）、以及随时优先审合 `oss-sqlglot-2` 看板的 `OPT-QUAL-3`。
 
 ---
 

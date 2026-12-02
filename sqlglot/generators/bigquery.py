@@ -457,6 +457,11 @@ class BigQueryGenerator(generator.Generator):
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_UNIX_SECONDS = True
     SUPPORTS_NANVL = False
+    SUPPORTS_PI = False
+    SUPPORTS_DEGREES_RADIANS = False
+    SUPPORTS_SEC_CSC = True
+    SUPPORTS_SECH_CSCH = True
+    SUPPORTS_COTH = True
     DECLARE_DEFAULT_ASSIGNMENT = "DEFAULT"
 
     SAFE_JSON_PATH_KEY_RE = re.compile(r"^[\-\w]*$")

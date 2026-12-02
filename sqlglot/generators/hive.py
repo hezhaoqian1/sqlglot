@@ -258,6 +258,8 @@ class HiveGenerator(generator.Generator):
     SUPPORTS_MEDIAN = False
     SUPPORTS_PMOD = True
     SUPPORTS_COT = False
+    SUPPORTS_HYPERBOLIC_TRIG = False
+    SUPPORTS_INVERSE_HYPERBOLIC_TRIG = False
     HALF_EVEN_ROUND_NAME: str | None = "BROUND"
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"

@@ -136,6 +136,7 @@ class Spark2Generator(HiveGenerator):
     QUERY_HINTS = True
     NVL2_SUPPORTED = True
     CAN_IMPLEMENT_ARRAY_ANY = True
+    SUPPORTS_HYPERBOLIC_TRIG = True
     ALTER_SET_TYPE = "TYPE"
     PARSE_JSON_NAME: str | None = None
     ORDERED_PERCENTILE_MIN_VERSIONS: t.ClassVar[dict[type[exp.Expr], tuple[int, ...]]] = {}

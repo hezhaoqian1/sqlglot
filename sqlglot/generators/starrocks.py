@@ -91,6 +91,7 @@ class StarRocksGenerator(MySQLGenerator):
     SUPPORTS_CEIL_FLOOR_SCALE = True
     SUPPORTS_TWO_ARG_ATAN = False
     SUPPORTS_CBRT = True
+    SUPPORTS_HYPERBOLIC_TRIG = True
 
     # StarRocks doesn't support "IS TRUE/FALSE" syntax.
     IS_BOOL_ALLOWED = False

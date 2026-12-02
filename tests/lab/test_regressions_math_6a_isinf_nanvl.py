@@ -89,17 +89,94 @@ class TestMath6aIsInfAndNanvl(unittest.TestCase):
             ("trino", "SELECT CASE WHEN IS_NAN(x) THEN 0 ELSE x END"),
             ("athena", "SELECT CASE WHEN IS_NAN(x) THEN 0 ELSE x END"),
             ("dune", "SELECT CASE WHEN IS_NAN(x) THEN 0 ELSE x END"),
+            ("clickhouse", "SELECT CASE WHEN isNaN(x) THEN 0 ELSE x END"),
+            ("doris", "SELECT CASE WHEN ISNAN(x) THEN 0 ELSE x END"),
+            (
+                "postgres",
+                "SELECT CASE WHEN CAST(x AS DOUBLE PRECISION) = CAST('NaN' AS DOUBLE PRECISION) THEN 0 ELSE x END",
+            ),
+            (
+                "redshift",
+                "SELECT CASE WHEN CAST(x AS DOUBLE PRECISION) = CAST('NaN' AS DOUBLE PRECISION) THEN 0 ELSE x END",
+            ),
         ):
             with self.subTest(nanvl_tgt=dialect):
                 self.assertEqual(ast.sql(dialect), expected)
 
+    def test_doris_and_postgres_isnan_isinf(self):
+        # Doris native ISNAN / ISINF
+        for src, q in (
+            ("bigquery", "SELECT IS_NAN(x), IS_INF(x)"),
+            ("duckdb", "SELECT ISNAN(x), ISINF(x)"),
+            ("presto", "SELECT IS_NAN(x), IS_INFINITE(x)"),
+            ("clickhouse", "SELECT isNaN(x), isInfinite(x)"),
+        ):
+            with self.subTest(doris_src=src):
+                self.assertEqual(
+                    sqlglot.transpile(q, read=src, write="doris")[0],
+                    "SELECT ISNAN(x), ISINF(x)",
+                )
+
+        # Postgres / Redshift / Materialize / RisingWave IS_NAN & IS_INF lowering
+        pg_nan = "CAST(x AS DOUBLE PRECISION) = CAST('NaN' AS DOUBLE PRECISION)"
+        pg_inf = (
+            "CAST(x AS DOUBLE PRECISION) IN "
+            "(CAST('Infinity' AS DOUBLE PRECISION), CAST('-Infinity' AS DOUBLE PRECISION))"
+        )
+        for tgt in ("postgres", "redshift", "materialize", "risingwave"):
+            with self.subTest(pg_tgt=tgt):
+                self.assertEqual(
+                    sqlglot.transpile("SELECT IS_NAN(x)", read="bigquery", write=tgt)[0],
+                    f"SELECT {pg_nan}",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT IS_INF(x)", read="bigquery", write=tgt)[0],
+                    f"SELECT {pg_inf}",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT NOT IS_NAN(x)", read="bigquery", write=tgt)[0],
+                    f"SELECT NOT ({pg_nan})",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT NOT IS_INF(x)", read="bigquery", write=tgt)[0],
+                    f"SELECT NOT ({pg_inf})",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT IS_NAN(x) IS TRUE", read="bigquery", write=tgt)[0],
+                    f"SELECT ({pg_nan}) IS TRUE",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT (IS_NAN(x))", read="bigquery", write=tgt)[0],
+                    f"SELECT ({pg_nan})",
+                )
+                self.assertEqual(
+                    sqlglot.transpile(
+                        "SELECT * FROM t WHERE IS_NAN(x) AND y > 0", read="bigquery", write=tgt
+                    )[0],
+                    f"SELECT * FROM t WHERE {pg_nan} AND y > 0",
+                )
+
     def test_copy_false_non_mutation_and_malformed(self):
         for src, q in (
             ("presto", "SELECT IS_INFINITE(x)"),
+            ("bigquery", "SELECT IS_NAN(x)"),
+            ("bigquery", "SELECT NOT IS_INF(x)"),
             ("oracle", "SELECT NANVL(x, 0)"),
             ("spark", "SELECT NANVL(a + b, c * 2)"),
         ):
-            for tgt in ("duckdb", "bigquery", "presto", "trino", "oracle", "spark", ""):
+            for tgt in (
+                "duckdb",
+                "bigquery",
+                "presto",
+                "trino",
+                "clickhouse",
+                "doris",
+                "postgres",
+                "redshift",
+                "oracle",
+                "spark",
+                "",
+            ):
                 with self.subTest(src=src, q=q, tgt=tgt):
                     ast = sqlglot.parse_one(q, read=src)
                     before_repr = repr(ast)
@@ -113,11 +190,24 @@ class TestMath6aIsInfAndNanvl(unittest.TestCase):
         # Malformed ASTs must not crash
         for malformed in (
             exp.IsInf(),
+            exp.IsNan(),
             exp.Nanvl(),
             exp.Nanvl(this=exp.column("x")),
             exp.Nanvl(expression=exp.Literal.number(0)),
         ):
-            for tgt in ("duckdb", "bigquery", "presto", "trino", "oracle", "spark", ""):
+            for tgt in (
+                "duckdb",
+                "bigquery",
+                "presto",
+                "trino",
+                "clickhouse",
+                "doris",
+                "postgres",
+                "redshift",
+                "oracle",
+                "spark",
+                "",
+            ):
                 with self.subTest(malformed=repr(malformed), tgt=tgt):
                     self.assertIsInstance(malformed.sql(tgt), str)
 

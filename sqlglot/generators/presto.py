@@ -319,6 +319,8 @@ class PrestoGenerator(generator.Generator):
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_MEDIAN = False
     SUPPORTS_COT = False
+    SUPPORTS_SINH = False
+    SUPPORTS_INVERSE_HYPERBOLIC_TRIG = False
     SUPPORTS_NANVL = False
     ARRAY_SIZE_NAME = "CARDINALITY"
 
