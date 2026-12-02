@@ -979,7 +979,7 @@ class MySQLGenerator(generator.Generator):
         generator.Generator.TIME_PART_SINGULARS.values()
     )
 
-    def _datediff_sql(self, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
+    def _datediff_sql(self, expression: exp.DateDiff | exp.DatetimeDiff | exp.TsOrDsDiff) -> str:
         this = expression.this
         expr = expression.expression
         if isinstance(expression, exp.DateDiff):
@@ -1090,6 +1090,9 @@ class MySQLGenerator(generator.Generator):
 
     @unsupported_args("zone")
     def datediff_sql(self, expression: exp.DateDiff) -> str:
+        return self._datediff_sql(expression)
+
+    def datetimediff_sql(self, expression: exp.DatetimeDiff) -> str:
         return self._datediff_sql(expression)
 
     def tsordsdiff_sql(self, expression: exp.TsOrDsDiff) -> str:
