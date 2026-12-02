@@ -319,6 +319,7 @@ class PrestoGenerator(generator.Generator):
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_MEDIAN = False
     SUPPORTS_COT = False
+    SUPPORTS_NANVL = False
     ARRAY_SIZE_NAME = "CARDINALITY"
 
     PROPERTIES_LOCATION = {
@@ -413,6 +414,7 @@ class PrestoGenerator(generator.Generator):
         exp.If: if_sql(),
         exp.ILike: no_ilike_sql,
         exp.Initcap: _initcap_sql,
+        exp.IsInf: rename_func("IS_INFINITE"),
         exp.Last: _first_last_sql,
         exp.Lateral: _explode_to_unnest_sql,
         exp.Left: left_to_substring_sql,

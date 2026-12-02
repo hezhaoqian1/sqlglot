@@ -657,6 +657,9 @@ class Generator:
     # Whether COT(x) (cotangent) is supported natively
     SUPPORTS_COT = True
 
+    # Whether NANVL(x, y) is supported natively
+    SUPPORTS_NANVL = True
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5947,6 +5950,16 @@ class Generator:
         ) and not isinstance(parent, exp.Paren):
             result = exp.paren(result, copy=False)
         return self.sql(result)
+
+    def nanvl_sql(self, expression: exp.Nanvl) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None or self.SUPPORTS_NANVL or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        return self.sql(
+            exp.case().when(exp.IsNan(this=this.copy()), expr.copy()).else_(this.copy())
+        )
 
     def function_fallback_sql(self, expression: exp.Func) -> str:
         args = []
