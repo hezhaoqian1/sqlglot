@@ -20,6 +20,7 @@ from sqlglot._typing import E
 
 
 _INPUT_ROW_CLAUSES = ("with_", "from_", "laterals", "joins", "where")
+_BLOCKED_ENCLOSING_CLAUSES = ("from_", "laterals", "limit", "offset", "fetch", "sample")
 _SCALAR_AGGREGATES = (exp.Avg, exp.Count, exp.Max, exp.Min, exp.Sum)
 _GENERATOR_ARRAY_ANY_UNSAFE_NULLS = frozenset({"ClickHouseGenerator"})
 _GENERATOR_ARRAY_ANY_NO_SCALAR_NULLS = frozenset({"BigQueryGenerator"})
@@ -29,7 +30,11 @@ _GENERATOR_NAMED_STRUCT_CLASSES = frozenset(
 )
 
 
-def unnest_subqueries(expression: E, dialect: DialectType = None) -> E:
+def unnest_subqueries(
+    expression: E,
+    dialect: DialectType = None,
+    strict_exists_nulls: bool = False,
+) -> E:
     """
     Rewrite sqlglot AST to convert some predicates with subqueries into joins.
 
@@ -45,6 +50,8 @@ def unnest_subqueries(expression: E, dialect: DialectType = None) -> E:
     Args:
         expression (sqlglot.Expr): expression to unnest
         dialect: target dialect, used to avoid emitting unsupported array/struct rewrites
+        strict_exists_nulls: if True, avoid unnesting NOT EXISTS with non-equality
+            correlated predicates even on the default dialect, preventing 3VL NULL divergence
     Returns:
         sqlglot.Expr: unnested expression
     """
@@ -99,6 +106,7 @@ def unnest_subqueries(expression: E, dialect: DialectType = None) -> E:
                     scope.external_columns,
                     next_alias_name,
                     dialect=resolved_dialect,
+                    strict_exists_nulls=strict_exists_nulls,
                 )
         elif scope.scope_type == ScopeType.SUBQUERY:
             unnest(select, parent, next_alias_name)
@@ -113,7 +121,7 @@ def unnest(select, parent_select, next_alias_name):
     enclosing = _enclosing_clause(select, parent_select)
     if (
         enclosing is None
-        or enclosing.arg_key in ("from_", "laterals")
+        or enclosing.arg_key in _BLOCKED_ENCLOSING_CLAUSES
         or (isinstance(enclosing, exp.Join) and not _is_in_join_on(select, enclosing))
     ):
         return
@@ -305,6 +313,8 @@ def unnest(select, parent_select, next_alias_name):
             .group_by(exp.column(value.alias, "_q"), copy=False)
         )
 
+    _promote_preceding_comma_joins(parent_select)
+
     parent_select.join(
         select,
         on=column.eq(join_key),
@@ -314,7 +324,14 @@ def unnest(select, parent_select, next_alias_name):
     )
 
 
-def decorrelate(select, parent_select, external_columns, next_alias_name, dialect=None):
+def decorrelate(
+    select,
+    parent_select,
+    external_columns,
+    next_alias_name,
+    dialect=None,
+    strict_exists_nulls: bool = False,
+):
     where = select.args.get("where")
     parent_from = parent_select.args.get("from_")
 
@@ -330,7 +347,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
     enclosing = _enclosing_clause(select, parent_select)
     if (
         enclosing is None
-        or enclosing.arg_key in ("from_", "laterals")
+        or enclosing.arg_key in _BLOCKED_ENCLOSING_CLAUSES
         or (isinstance(enclosing, exp.Join) and not _is_in_join_on(select, enclosing))
     ):
         return
@@ -504,7 +521,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
     keys = []
     eq_count = 0
     external_ids = set()
-    seen_predicates = {}
+    seen_predicates: dict[int, exp.Expr] = {}
 
     # for all external columns in the where statement, find the relevant predicate
     # keys to convert it into a join
@@ -605,7 +622,8 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
     if is_exists and array_keys:
         parent_node = parent_predicate.parent
         is_allowed_default_not = (
-            _is_default_dialect(dialect)
+            not strict_exists_nulls
+            and _is_default_dialect(dialect)
             and isinstance(parent_node, exp.Not)
             and _is_in_monotonic_filter(parent_node.parent)
         )
@@ -702,13 +720,14 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
             exp.alias_(exp.ArrayAgg(this=array_item), array_alias, quoted=False), copy=False
         )
 
-    alias = exp.column(value.alias, table_alias)
+    alias: exp.Expr = exp.column(value.alias, table_alias)
 
     if isinstance(parent_predicate, exp.Exists):
         alias = exp.column(next(key_aliases[key] for key in group_by), table_alias)
         parent_predicate = _replace(parent_predicate, alias.is_(exp.null()).not_())
     elif isinstance(parent_predicate, exp.All):
         assert isinstance(parent_op, exp.Binary)
+        assert other is not None
         if value.this in group_by:
             predicate = _rebuild_quantified_op(parent_op, other.copy(), alias)
         else:
@@ -725,6 +744,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
         parent_predicate = _replace(parent_op, exp.paren(alias.is_(exp.null()).or_(predicate)))
     elif isinstance(parent_predicate, exp.Any):
         assert isinstance(parent_op, exp.Binary)
+        assert other is not None
         if value.this in group_by:
             predicate = _rebuild_quantified_op(parent_op, other.copy(), alias)
         else:
@@ -739,6 +759,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
             )
         parent_predicate = _replace(parent_op, predicate)
     elif isinstance(parent_predicate, exp.In):
+        assert other is not None
         if value.this in group_by:
             parent_predicate = _replace(
                 parent_predicate, exp.EQ(this=other.copy(), expression=alias)
@@ -797,6 +818,8 @@ def decorrelate(select, parent_select, external_columns, next_alias_name, dialec
         parent_predicate = _replace(
             parent_predicate, exp.paren(exp.and_(parent_predicate.copy(), right, copy=False))
         )
+
+    _promote_preceding_comma_joins(parent_select, stop_index=on_clause_join_index)
 
     group = select.args.get("group")
     parent_select.join(
@@ -1050,6 +1073,16 @@ def _rebuild_quantified_op(parent_op: exp.Binary, lhs: exp.Expr, rhs: exp.Expr) 
     rebuilt.set("this", lhs)
     rebuilt.set("expression", rhs)
     return rebuilt
+
+
+def _promote_preceding_comma_joins(
+    parent_select: exp.Select, stop_index: int | None = None
+) -> None:
+    joins = parent_select.args.get("joins") or []
+    limit = len(joins) if stop_index is None else stop_index
+    for join in joins[:limit]:
+        if is_comma_join(join) and not comma_join_has_tighter_follower(join):
+            join.set("kind", "CROSS")
 
 
 def _visible_source_aliases(

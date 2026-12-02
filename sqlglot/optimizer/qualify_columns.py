@@ -579,10 +579,28 @@ def _expand_alias_refs(
         return
 
     alias_to_expression: dict[str, tuple[exp.Expr, int]] = {}
+    agg_alias_cache: dict[int, bool] = {}
+    window_alias_cache: dict[int, bool] = {}
     grouped_columns: set[tuple[str, str]] = set()
     group_by_all_has_star = False
     projections = {s.alias_or_name for s in expression.selects}
     replaced = False
+
+    def _alias_has_agg(expr: exp.Expr) -> bool:
+        expr_id = id(expr)
+        cached = agg_alias_cache.get(expr_id)
+        if cached is None:
+            cached = bool(find_in_scope(expr, exp.AggFunc))
+            agg_alias_cache[expr_id] = cached
+        return cached
+
+    def _alias_has_window(expr: exp.Expr) -> bool:
+        expr_id = id(expr)
+        cached = window_alias_cache.get(expr_id)
+        if cached is None:
+            cached = bool(find_in_scope(expr, exp.Window))
+            window_alias_cache[expr_id] = cached
+        return cached
 
     def replace_columns(
         node: exp.Expr | None, resolve_table: bool = False, literal_index: bool = False
@@ -613,40 +631,37 @@ def _expand_alias_refs(
             if alias_expr:
                 # An aggregate alias must not be expanded into a GROUP BY or another (non-window) aggregate.
                 # A window alias must not be expanded into WHERE, GROUP BY, HAVING, an aggregate, or another window.
-                skip_replace = bool(
-                    (
-                        find_in_scope(alias_expr, exp.AggFunc)
-                        and (
-                            is_group_by
-                            or (
-                                isinstance(
-                                    column.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc
-                                )
-                                and not isinstance(
-                                    column.find_ancestor(exp.Window, exp.Select), exp.Window
+                if is_group_by:
+                    skip_replace = _alias_has_agg(alias_expr) or _alias_has_window(alias_expr)
+                else:
+                    ancestor = column.find_ancestor(
+                        exp.AggFunc,
+                        exp.Filter,
+                        exp.WithinGroup,
+                        exp.Window,
+                        exp.Select,
+                    )
+                    if isinstance(ancestor, (exp.AggFunc, exp.Filter, exp.WithinGroup, exp.Window)):
+                        if (
+                            not isinstance(ancestor, exp.Window)
+                            and (
+                                isinstance(ancestor, exp.AggFunc)
+                                or isinstance(
+                                    ancestor.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc
                                 )
                             )
-                        )
-                    )
-                    or (
-                        find_in_scope(alias_expr, exp.Window)
-                        and (
-                            is_group_by
-                            or is_having
-                            or isinstance(node, (exp.Where, exp.Window))
-                            or isinstance(
-                                column.find_ancestor(
-                                    exp.AggFunc,
-                                    exp.Filter,
-                                    exp.WithinGroup,
-                                    exp.Window,
-                                    exp.Select,
-                                ),
-                                (exp.AggFunc, exp.Filter, exp.WithinGroup, exp.Window),
+                            and not isinstance(
+                                ancestor.find_ancestor(exp.Window, exp.Select), exp.Window
                             )
-                        )
-                    )
-                )
+                            and _alias_has_agg(alias_expr)
+                        ):
+                            skip_replace = True
+                        elif _alias_has_window(alias_expr):
+                            skip_replace = True
+                    elif (
+                        is_having or isinstance(node, (exp.Where, exp.Window))
+                    ) and _alias_has_window(alias_expr):
+                        skip_replace = True
 
                 # BigQuery's having clause gets confused if an alias matches a source.
                 # SELECT x.a, max(x.b) as x FROM x GROUP BY 1 HAVING x > 1;
@@ -1082,6 +1097,34 @@ def _enclosing_join_on(node: exp.Expr, scope: Scope) -> exp.Join | None:
     return None
 
 
+def _enclosing_join_target(node: exp.Expr, scope: Scope) -> exp.Join | None:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope.expression:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.Join)
+            and cur.arg_key == "this"
+            and parent.find_ancestor(exp.Select) is scope.expression
+        ):
+            return parent
+        cur = parent
+    return None
+
+
+def _is_in_from_target(node: exp.Expr, scope: Scope) -> bool:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope.expression:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.From)
+            and cur.arg_key == "this"
+            and parent.parent is scope.expression
+        ):
+            return True
+        cur = parent
+    return False
+
+
 def _get_source_alias_columns(scope: Scope, table_name: str) -> list[str]:
     node: exp.Expr | Scope | None = (scope.selected_sources.get(table_name) or (None, None))[0]
     if node is None and table_name in scope.lateral_sources:
@@ -1105,10 +1148,21 @@ def _lookup_source_in_scope(
 ) -> tuple[Scope | exp.Table | None, list[str]]:
     cur: Scope | None = scope
     while cur is not None:
-        if table_name in cur.sources:
-            return cur.sources[table_name], _get_source_alias_columns(cur, table_name)
-        if table_name in cur.lateral_sources:
-            return cur.lateral_sources[table_name], _get_source_alias_columns(cur, table_name)
+        is_semi_anti_lateral = bool(
+            cur.is_udtf and cur.parent and table_name in cur.parent.semi_or_anti_join_tables
+        )
+        if not is_semi_anti_lateral:
+            if table_name in cur.lateral_sources:
+                return cur.lateral_sources[table_name], _get_source_alias_columns(cur, table_name)
+            if (
+                table_name in cur.selected_sources
+                or table_name in cur.semi_or_anti_join_tables
+                or (
+                    table_name in cur.sources
+                    and cur.sources[table_name] is not cur.cte_sources.get(table_name)
+                )
+            ):
+                return cur.sources[table_name], _get_source_alias_columns(cur, table_name)
         if not (cur.can_be_correlated or cur.is_udtf):
             break
         if cur.is_cte or cur.is_udtf:
@@ -1433,6 +1487,18 @@ def _iter_outer_visible_sources(
                 parent,
                 set(parent_resolver._get_available_source_columns(join, join_group=join_group)),
             )
+        elif (join := _enclosing_join_target(cur.expression, parent)) is not None:
+            parent_resolver = Resolver(parent, resolver.schema)
+            yield (
+                parent,
+                set(
+                    parent_resolver._get_available_source_columns(
+                        join, join_group=join_group, exclude_join=True
+                    )
+                ),
+            )
+        elif _is_in_from_target(cur.expression, parent):
+            yield parent, set()
         else:
             yield (
                 parent,
@@ -1951,16 +2017,13 @@ def _resolve_outer_column(
             if (join := _enclosing_join_on(scope.expression, outer_resolver.scope)) is not None:
                 source_columns = outer_resolver._get_available_source_columns(join, join_group=True)
             elif (
-                scope.is_subquery
-                and isinstance(
-                    join_ancestor := scope.expression.find_ancestor(exp.Join, exp.Select),
-                    exp.Join,
-                )
-                and join_ancestor.find_ancestor(exp.Select) is outer_resolver.scope.expression
-            ):
+                join := _enclosing_join_target(scope.expression, outer_resolver.scope)
+            ) is not None:
                 source_columns = outer_resolver._get_available_source_columns(
-                    join_ancestor, join_group=True, exclude_join=True
+                    join, join_group=True, exclude_join=True
                 )
+            elif _is_in_from_target(scope.expression, outer_resolver.scope):
+                source_columns = {}
 
             if any(column_name in columns for columns in source_columns.values()):
                 table = outer_resolver.get_table(column, source_columns)
@@ -2070,6 +2133,12 @@ def _has_outer_table_source(column: exp.Column, resolver: Resolver) -> bool:
                 }
             elif (join := _enclosing_join_on(scope.expression, outer_scope)) is not None:
                 source_columns = outer_resolver._get_available_source_columns(join, join_group=True)
+            elif (join := _enclosing_join_target(scope.expression, outer_scope)) is not None:
+                source_columns = outer_resolver._get_available_source_columns(
+                    join, join_group=True, exclude_join=True
+                )
+            elif _is_in_from_target(scope.expression, outer_scope):
+                source_columns = {}
             else:
                 source_columns = outer_resolver._get_all_source_columns()
 
@@ -2233,22 +2302,36 @@ def _qualify_columns(
             elif (
                 resolver.dialect.TABLES_REFERENCEABLE_AS_COLUMNS
                 and len(column.parts) == 1
-                and column_name
-                in (lateral_sources if lateral_sources is not None else scope.selected_sources)
                 and not has_unknown
             ):
-                outer_table, has_outer = (
-                    _resolve_outer_column(column, resolver)
-                    if resolver.dialect.OUTER_COLUMNS_SHADOW_TABLE_ALIASES
-                    else (None, False)
-                )
-                if outer_table:
-                    column.set("table", outer_table)
-                elif has_outer:
-                    _mark_shadowed_outer(column, resolver.dialect)
+                if lateral_sources is not None:
+                    table_col_sources: t.Collection[str] = lateral_sources
+                elif (join := _enclosing_join_on(column, scope)) is not None:
+                    table_col_sources = resolver._get_available_source_columns(
+                        join, join_group=True
+                    )
+                elif (join := _enclosing_join_target(column, scope)) is not None:
+                    table_col_sources = resolver._get_available_source_columns(
+                        join, join_group=True, exclude_join=True
+                    )
+                elif _is_in_from_target(column, scope):
+                    table_col_sources = ()
                 else:
-                    # BigQuery and Postgres allow tables to be referenced as columns, treating them as structs/records
-                    scope.replace(column, exp.TableColumn(this=column.this))
+                    table_col_sources = scope.selected_sources
+
+                if column_name in table_col_sources:
+                    outer_table, has_outer = (
+                        _resolve_outer_column(column, resolver)
+                        if resolver.dialect.OUTER_COLUMNS_SHADOW_TABLE_ALIASES
+                        else (None, False)
+                    )
+                    if outer_table:
+                        column.set("table", outer_table)
+                    elif has_outer:
+                        _mark_shadowed_outer(column, resolver.dialect)
+                    else:
+                        # BigQuery and Postgres allow tables to be referenced as columns, treating them as structs/records
+                        scope.replace(column, exp.TableColumn(this=column.this))
 
     _qualify_tvf_columns(scope, resolver, udtf_column_sources)
 

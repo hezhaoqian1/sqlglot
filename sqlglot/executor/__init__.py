@@ -73,7 +73,9 @@ def execute(
         raise ExecuteError("Tables must support the same table args as schema")
 
     now = time.time()
-    expression = optimize(sql, schema, leave_tables_isolated=True, dialect=dialect)
+    expression = optimize(
+        sql, schema, leave_tables_isolated=True, dialect=dialect, strict_exists_nulls=True
+    )
 
     logger.debug("Optimization finished: %f", time.time() - now)
     logger.debug("Optimized SQL: %s", expression.sql(pretty=True))

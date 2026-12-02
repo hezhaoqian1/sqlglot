@@ -470,7 +470,7 @@ class TypeAnnotator:
                             }
                         )
                         if i < len(alias_column_names):
-                            if isinstance(expression, exp.Lateral):
+                            if isinstance(expression, exp.Lateral) or expression.alias:
                                 result[alias_column_names[i]] = elem_type
                             else:
                                 result.setdefault(alias_column_names[i], elem_type)
@@ -641,7 +641,22 @@ class TypeAnnotator:
                 source = None
                 source_scope: Scope | None = scope
                 while source_scope and not source:
-                    source = source_scope.sources.get(expr.table)
+                    if (
+                        source_scope.is_udtf
+                        and source_scope.parent
+                        and expr.table in source_scope.parent.semi_or_anti_join_tables
+                    ):
+                        source = None
+                    else:
+                        source = source_scope.sources.get(expr.table)
+                        if (
+                            source is not None
+                            and source is source_scope.cte_sources.get(expr.table)
+                            and expr.table not in source_scope.selected_sources
+                            and expr.table not in source_scope.lateral_sources
+                            and expr.table not in source_scope.semi_or_anti_join_tables
+                        ):
+                            source = None
                     if not source:
                         if source_scope.is_cte or source_scope.is_udtf:
                             while source_scope and (source_scope.is_cte or source_scope.is_udtf):
