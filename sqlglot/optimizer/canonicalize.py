@@ -151,6 +151,16 @@ def coerce_type(node: exp.Expr, promote_to_inferred_datetime_type: bool) -> exp.
 
 _FLOAT_LITERAL_DIALECTS = frozenset({"BigQuery", "ClickHouse", "SQLite"})
 _SCIENTIFIC_EXACT_DIALECTS = frozenset({"Postgres", "Oracle"})
+# Dialects where unparameterized VARCHAR/NVARCHAR/VARBINARY default to a fixed truncation length
+# (T-SQL / Fabric default to length 30 in CAST/CONVERT).
+_DEFAULT_VAR_LENGTH_DIALECTS = frozenset({"TSQL"})
+_DEFAULT_VAR_LENGTH_TYPES = frozenset(
+    {
+        exp.DType.VARCHAR,
+        exp.DType.NVARCHAR,
+        exp.DType.VARBINARY,
+    }
+)
 # Scalar types whose unparameterized form implies dialect-specific default precision/scale/length
 # (e.g. DuckDB DECIMAL -> DECIMAL(18, 3), Postgres/MySQL/Snowflake/T-SQL CHAR -> CHAR(1)).
 _DEFAULT_PARAMETERIZED_TYPES = frozenset(
@@ -164,6 +174,12 @@ _DEFAULT_PARAMETERIZED_TYPES = frozenset(
         exp.DType.BINARY,
     }
 )
+
+
+def _has_default_var_length(dialect: Dialect) -> bool:
+    if type(dialect) is Dialect:
+        return False
+    return bool({cls.__name__ for cls in type(dialect).__mro__} & _DEFAULT_VAR_LENGTH_DIALECTS)
 
 
 def _exact_decimal_literal_mode(dialect: Dialect) -> tuple[bool, bool]:
@@ -259,10 +275,18 @@ def remove_redundant_casts(
         and expression.to == expression.this.type
         and not (is_positional_ordinal_slot(expression) and is_positional_literal(expression.this))
     ):
-        # An unparameterized CAST to a default-parameterized type (e.g. CAST(x AS DECIMAL) or
-        # CAST(x AS CHAR)) imposes a dialect default precision/scale/length; only strip it when
-        # the inner expression is already an identical unparameterized CAST.
-        if not expression.to.expressions and expression.to.this in _DEFAULT_PARAMETERIZED_TYPES:
+        # An unparameterized CAST to a default-parameterized type (e.g. CAST(x AS DECIMAL),
+        # CAST(x AS CHAR), or T-SQL/Fabric CAST(x AS VARCHAR/NVARCHAR/VARBINARY)) imposes a
+        # dialect default precision/scale/length; only strip it when the inner expression is
+        # already an identical unparameterized CAST.
+        if not expression.to.expressions and (
+            expression.to.this in _DEFAULT_PARAMETERIZED_TYPES
+            or (
+                expression.to.this in _DEFAULT_VAR_LENGTH_TYPES
+                and dialect is not None
+                and _has_default_var_length(Dialect.get_or_raise(dialect))
+            )
+        ):
             inner = expression.this.unnest()
             if not (isinstance(inner, exp.Cast) and inner.to == expression.to):
                 return expression
