@@ -1868,3 +1868,15 @@ class SQLiteGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
 
         return self.sql(exp.case().when(exp.false(), expr.copy()).else_(this.copy()))
+
+    def tablealias_sql(self, expression: exp.TableAlias) -> str:
+        parent = expression.parent
+        columns = expression.columns
+        if isinstance(parent, exp.Values) and columns:
+            default_aliases = self.dialect.generate_values_aliases(parent)
+            if len(columns) == len(default_aliases) and all(
+                isinstance(col, exp.Identifier) and col.name == default.name
+                for col, default in zip(columns, default_aliases)
+            ):
+                return self.sql(expression, "this") or self._next_name()
+        return super().tablealias_sql(expression)
