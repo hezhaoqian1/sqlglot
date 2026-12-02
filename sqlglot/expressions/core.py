@@ -49,6 +49,12 @@ UNITTEST: bool = "unittest" in sys.modules or "pytest" in sys.modules
 _IMMUTABLE_META_TYPES: frozenset[type] = frozenset((int, str, bool, float, type(None)))
 
 
+def _copy_meta_values(meta: dict[str, t.Any], immutable: frozenset[type]) -> None:
+    for mk, mv in meta.items():
+        if type(mv) not in immutable:
+            meta[mk] = deepcopy(mv)
+
+
 @trait
 class Expr:
     """
@@ -91,6 +97,8 @@ class Expr:
     is_subquery: t.ClassVar[bool] = False
     is_cast: t.ClassVar[bool] = False
     is_data_type: t.ClassVar[bool] = False
+    _fast_copy: t.ClassVar[bool] = True
+    _fast_primitive_copy: t.ClassVar[bool] = False
 
     args: dict[str, t.Any]
     parent: Expr | None
@@ -108,6 +116,9 @@ class Expr:
         # to be the lowercase version of the class' name.
         cls.key = cls.__name__.lower()
         cls.required_args = {k for k, v in cls.arg_types.items() if v}
+        fast_copy = cls.__init__ is Expr.__init__ and cls.__new__ is Expr.__new__
+        cls._fast_copy = fast_copy
+        cls._fast_primitive_copy = fast_copy and cls.is_primitive
         # This is so that docstrings are not inherited in pdoc
         setattr(cls, "__doc__", getattr(cls, "__doc__", None) or "")
 
@@ -1032,57 +1043,260 @@ class Expression(Expr):
         return self.copy()
 
     def copy(self: E) -> E:
-        root = self.__class__()
-        stack: list[tuple[Expr, Expr]] = [(self, root)]
+        cls = self.__class__
         immutable = _IMMUTABLE_META_TYPES
 
+        if cls._fast_primitive_copy:
+            self_args = self.args
+            for av in self_args.values():
+                if type(av) not in immutable:
+                    break
+            else:
+                root = cls.__new__(cls)
+                root.args = self_args.copy()
+                root.parent = None
+                root.arg_key = None
+                root.index = None
+                comments = self.comments
+                root.comments = comments.copy() if comments is not None else None
+                dtype = self._type
+                root._type = dtype.copy() if dtype is not None else None
+                node_meta = self._meta
+                if node_meta is None:
+                    root._meta = None
+                else:
+                    meta = node_meta.copy()
+                    for mv in meta.values():
+                        if type(mv) not in immutable:
+                            _copy_meta_values(meta, immutable)
+                            break
+                    root._meta = meta
+                root._hash = self._hash
+                return root
+
+        if cls._fast_copy:
+            root = cls.__new__(cls)
+            root.parent = None
+            root.arg_key = None
+            root.index = None
+        else:
+            root = cls()
+
+        stack: list[Expr] = [self, root]
+
         while stack:
-            node, copy = stack.pop()
+            copy = stack.pop()
+            node = stack.pop()
 
             comments = node.comments
-            if comments is not None:
-                copy.comments = comments.copy()
+            copy.comments = comments.copy() if comments is not None else None
 
             dtype = node._type
-            if dtype is not None:
-                copy._type = dtype.copy()
+            copy._type = dtype.copy() if dtype is not None else None
 
             node_meta = node._meta
-            if node_meta is not None:
+            if node_meta is None:
+                copy._meta = None
+            else:
                 # Positions and flags are immutable, so only other values need a deep copy
                 meta = node_meta.copy()
-                for k, v in meta.items():
-                    if type(v) not in immutable:
-                        meta[k] = deepcopy(v)
+                for mv in meta.values():
+                    if type(mv) not in immutable:
+                        _copy_meta_values(meta, immutable)
+                        break
                 copy._meta = meta
 
-            h = node._hash
-            if h is not None:
-                copy._hash = h
+            copy._hash = node._hash
 
+            node_args = node.args
             if node.is_primitive:
-                copy.args = node.args.copy()
-                continue
+                for av in node_args.values():
+                    if type(av) not in immutable:
+                        break
+                else:
+                    copy.args = node_args.copy()
+                    continue
 
-            copy_args = copy.args
-            for k, vs in node.args.items():
-                if isinstance(vs, Expr):
-                    child = vs.__class__()
+            copy_args: dict[str, t.Any] = {}
+            copy.args = copy_args
+            for k, vs in node_args.items():
+                ccls = vs.__class__
+                if ccls is Identifier:
+                    cargs = vs.args
+                    if (
+                        len(cargs) == 2
+                        and type(cargs.get("this")) is str
+                        and type(cargs.get("quoted")) is bool
+                    ) or (len(cargs) == 1 and type(cargs.get("this")) is str):
+                        child: Expr = Identifier.__new__(Identifier)
+                        child.args = cargs.copy()
+                        child.parent = copy
+                        child.arg_key = k
+                        child.index = None
+                        c_comm = vs.comments
+                        child.comments = c_comm.copy() if c_comm is not None else None
+                        c_dt = vs._type
+                        child._type = c_dt.copy() if c_dt is not None else None
+                        c_meta = vs._meta
+                        if c_meta is None:
+                            child._meta = None
+                        else:
+                            cm = c_meta.copy()
+                            for mv in cm.values():
+                                if type(mv) not in immutable:
+                                    _copy_meta_values(cm, immutable)
+                                    break
+                            child._meta = cm
+                        child._hash = vs._hash
+                        copy_args[k] = child
+                        continue
+                    child = Identifier.__new__(Identifier)
                     child.parent = copy
                     child.arg_key = k
+                    child.index = None
                     copy_args[k] = child
-                    stack.append((vs, child))
-                elif type(vs) is list:
+                    stack.append(vs)
+                    stack.append(child)
+                elif ccls is Literal:
+                    cargs = vs.args
+                    if (
+                        len(cargs) == 2
+                        and type(cargs.get("this")) is str
+                        and type(cargs.get("is_string")) is bool
+                    ):
+                        child = Literal.__new__(Literal)
+                        child.args = cargs.copy()
+                        child.parent = copy
+                        child.arg_key = k
+                        child.index = None
+                        c_comm = vs.comments
+                        child.comments = c_comm.copy() if c_comm is not None else None
+                        c_dt = vs._type
+                        child._type = c_dt.copy() if c_dt is not None else None
+                        c_meta = vs._meta
+                        if c_meta is None:
+                            child._meta = None
+                        else:
+                            cm = c_meta.copy()
+                            for mv in cm.values():
+                                if type(mv) not in immutable:
+                                    _copy_meta_values(cm, immutable)
+                                    break
+                            child._meta = cm
+                        child._hash = vs._hash
+                        copy_args[k] = child
+                        continue
+                    child = Literal.__new__(Literal)
+                    child.parent = copy
+                    child.arg_key = k
+                    child.index = None
+                    copy_args[k] = child
+                    stack.append(vs)
+                    stack.append(child)
+                elif ccls is list:
                     new_list = vs.copy()
                     copy_args[k] = new_list
                     for i, v in enumerate(new_list):
-                        if isinstance(v, Expr):
-                            child = v.__class__()
+                        vcls = v.__class__
+                        if vcls is Literal:
+                            cargs = v.args
+                            if (
+                                len(cargs) == 2
+                                and type(cargs.get("this")) is str
+                                and type(cargs.get("is_string")) is bool
+                            ):
+                                child = Literal.__new__(Literal)
+                                child.args = cargs.copy()
+                                child.parent = copy
+                                child.arg_key = k
+                                child.index = i
+                                c_comm = v.comments
+                                child.comments = c_comm.copy() if c_comm is not None else None
+                                c_dt = v._type
+                                child._type = c_dt.copy() if c_dt is not None else None
+                                c_meta = v._meta
+                                if c_meta is None:
+                                    child._meta = None
+                                else:
+                                    cm = c_meta.copy()
+                                    for mv in cm.values():
+                                        if type(mv) not in immutable:
+                                            _copy_meta_values(cm, immutable)
+                                            break
+                                    child._meta = cm
+                                child._hash = v._hash
+                                new_list[i] = child
+                                continue
+                            child = Literal.__new__(Literal)
                             child.parent = copy
                             child.arg_key = k
                             child.index = i
                             new_list[i] = child
-                            stack.append((v, child))
+                            stack.append(v)
+                            stack.append(child)
+                        elif vcls is Identifier:
+                            cargs = v.args
+                            if (
+                                len(cargs) == 2
+                                and type(cargs.get("this")) is str
+                                and type(cargs.get("quoted")) is bool
+                            ) or (len(cargs) == 1 and type(cargs.get("this")) is str):
+                                child = Identifier.__new__(Identifier)
+                                child.args = cargs.copy()
+                                child.parent = copy
+                                child.arg_key = k
+                                child.index = i
+                                c_comm = v.comments
+                                child.comments = c_comm.copy() if c_comm is not None else None
+                                c_dt = v._type
+                                child._type = c_dt.copy() if c_dt is not None else None
+                                c_meta = v._meta
+                                if c_meta is None:
+                                    child._meta = None
+                                else:
+                                    cm = c_meta.copy()
+                                    for mv in cm.values():
+                                        if type(mv) not in immutable:
+                                            _copy_meta_values(cm, immutable)
+                                            break
+                                    child._meta = cm
+                                child._hash = v._hash
+                                new_list[i] = child
+                                continue
+                            child = Identifier.__new__(Identifier)
+                            child.parent = copy
+                            child.arg_key = k
+                            child.index = i
+                            new_list[i] = child
+                            stack.append(v)
+                            stack.append(child)
+                        elif isinstance(v, Expr):
+                            if vcls._fast_copy:
+                                child = vcls.__new__(vcls)
+                                child.parent = copy
+                                child.arg_key = k
+                                child.index = i
+                            else:
+                                child = vcls()
+                                child.parent = copy
+                                child.arg_key = k
+                                child.index = i
+                            new_list[i] = child
+                            stack.append(v)
+                            stack.append(child)
+                elif isinstance(vs, Expr):
+                    if ccls._fast_copy:
+                        child = ccls.__new__(ccls)
+                        child.parent = copy
+                        child.arg_key = k
+                        child.index = None
+                    else:
+                        child = ccls()
+                        child.parent = copy
+                        child.arg_key = k
+                    copy_args[k] = child
+                    stack.append(vs)
+                    stack.append(child)
                 else:
                     copy_args[k] = vs
 
