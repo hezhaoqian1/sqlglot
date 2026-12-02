@@ -666,6 +666,9 @@ class Generator:
     # Whether COTH(x) (hyperbolic cotangent) is supported natively
     SUPPORTS_COTH = False
 
+    # Whether SINH(x), COSH(x), and TANH(x) are supported natively
+    SUPPORTS_HYPERBOLIC_TRIG = True
+
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
@@ -5988,6 +5991,79 @@ class Generator:
 
     def coth_sql(self, expression: exp.Coth) -> str:
         return self._reciprocal_trig_sql(expression, exp.Tanh, self.SUPPORTS_COTH)
+
+    def _hyperbolic_sin_cos_sql(
+        self,
+        expression: exp.Sinh | exp.Cosh,
+        op_cls: type[exp.Sub] | type[exp.Add],
+    ) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        neg_arg: exp.Expr = this.copy()
+        if isinstance(neg_arg, (exp.Binary, exp.Not, exp.Predicate, exp.Unary)) and not isinstance(
+            neg_arg, exp.Paren
+        ):
+            neg_arg = exp.paren(neg_arg, copy=False)
+
+        result: exp.Expr = exp.Div(
+            this=exp.paren(
+                op_cls(
+                    this=exp.Exp(this=this.copy()),
+                    expression=exp.Exp(this=exp.Neg(this=neg_arg)),
+                ),
+                copy=False,
+            ),
+            expression=exp.Literal.number("2.0"),
+            typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def sinh_sql(self, expression: exp.Sinh) -> str:
+        return self._hyperbolic_sin_cos_sql(expression, exp.Sub)
+
+    def cosh_sql(self, expression: exp.Cosh) -> str:
+        return self._hyperbolic_sin_cos_sql(expression, exp.Add)
+
+    def tanh_sql(self, expression: exp.Tanh) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_HYPERBOLIC_TRIG or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        exp_term = exp.Exp(
+            this=exp.Mul(
+                this=exp.Literal.number(-2.0),
+                expression=exp.Abs(this=this.copy()),
+            )
+        )
+        result: exp.Expr = exp.Div(
+            this=exp.Mul(
+                this=exp.Sign(this=this.copy()),
+                expression=exp.paren(
+                    exp.Sub(this=exp.Literal.number("1.0"), expression=exp_term),
+                    copy=False,
+                ),
+            ),
+            expression=exp.paren(
+                exp.Add(this=exp.Literal.number("1.0"), expression=exp_term.copy()),
+                copy=False,
+            ),
+            typed=True,
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
 
     def nanvl_sql(self, expression: exp.Nanvl) -> str:
         this = expression.this
