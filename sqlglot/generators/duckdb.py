@@ -1742,6 +1742,7 @@ class DuckDBGenerator(generator.Generator):
     SUPPORTS_DECODE_CASE = False
     SUPPORTS_DROP_ALTER_ICEBERG_PROPERTY = False
     SUPPORTS_NANVL = False
+    HALF_EVEN_ROUND_NAME: str | None = "ROUND_EVEN"
 
     # USING SAMPLE goes after QUALIFY and before ORDER BY / LIMIT
     # https://duckdb.org/docs/preview/sql/query_syntax/sample

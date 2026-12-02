@@ -74,9 +74,14 @@ class TestMath2cRoundThirdArg(unittest.TestCase):
                     )[0]
                     self.assertEqual(out, "SELECT BROUND(2.25, 1)")
 
+            with self.subTest(src=src, q=q, tgt="doris"):
+                out = sqlglot.transpile(
+                    q, read=src, write="doris", unsupported_level=ErrorLevel.RAISE
+                )[0]
+                self.assertEqual(out, "SELECT ROUND_BANKERS(2.25, 1)")
+
             for tgt in (
                 "mysql",
-                "doris",
                 "starrocks",
                 "oracle",
                 "presto",

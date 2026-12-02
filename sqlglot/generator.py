@@ -678,6 +678,9 @@ class Generator:
     # Whether NEGATIVE(x) is supported natively (e.g. Hive, Spark, Doris, StarRocks)
     SUPPORTS_NEGATIVE_FUNC = False
 
+    # Whether RINT(x) is supported natively (e.g. Hive, Spark, Databricks)
+    SUPPORTS_RINT = False
+
     # Whether bitwise |, &, <<, >> share equal left-to-right precedence (e.g. DuckDB, SQLite)
     FLAT_BITWISE_PRECEDENCE = False
 
@@ -6295,6 +6298,39 @@ class Generator:
         ):
             result = exp.paren(result, copy=False)
         return self.sql(result)
+
+    def rint_sql(self, expression: exp.Rint) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_RINT or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        if self.HALF_EVEN_ROUND_NAME:
+            return self.func(self.HALF_EVEN_ROUND_NAME, this, exp.Literal.number(0))
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Binary, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+
+        floor_x = exp.Floor(this=this.copy())
+        frac = exp.Sub(this=arg, expression=floor_x.copy())
+        half_floor = exp.Floor(
+            this=exp.Div(this=arg.copy(), expression=exp.Literal.number("2.0"), typed=True)
+        )
+        is_even = exp.EQ(
+            this=exp.Mul(this=half_floor, expression=exp.Literal.number(2)),
+            expression=floor_x.copy(),
+        )
+        floor_plus_one = exp.Add(this=floor_x.copy(), expression=exp.Literal.number(1))
+        return self.sql(
+            exp.case()
+            .when(exp.LT(this=frac, expression=exp.Literal.number("0.5")), floor_x.copy())
+            .when(
+                exp.GT(this=frac.copy(), expression=exp.Literal.number("0.5")),
+                floor_plus_one.copy(),
+            )
+            .when(is_even, floor_x)
+            .else_(floor_plus_one)
+        )
 
     def pi_sql(self, expression: exp.Pi) -> str:
         if self.SUPPORTS_PI or self._is_base_dialect():
