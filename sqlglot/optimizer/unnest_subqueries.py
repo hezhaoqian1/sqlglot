@@ -4,6 +4,7 @@ from sqlglot import exp
 from sqlglot.helper import name_sequence
 from sqlglot.optimizer.scope import Scope, ScopeType, find_in_scope, traverse_scope
 from sqlglot.optimizer.helpers import (
+    external_table_column_names,
     has_unqualified_correlated_column,
     is_auto_grouping_element,
     is_implicit_group_by_all,
@@ -72,7 +73,7 @@ def unnest_subqueries(expression: E) -> E:
                 # An ungrouped aggregate can produce a row even when the joined input is empty.
                 continue
 
-        if has_unqualified_correlated_column(scope):
+        if has_unqualified_correlated_column(scope) or external_table_column_names(scope):
             continue
 
         if scope.external_columns:
@@ -382,7 +383,7 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
                 return
             has_grouping_key = any(
                 not projection_has_aggregate(projection, windows)
-                and find_in_scope(projection, exp.Column)
+                and find_in_scope(projection, exp.Column, exp.TableColumn)
                 for projection in select.selects
             )
         else:
@@ -496,8 +497,10 @@ def decorrelate(select, parent_select, external_columns, next_alias_name):
         # The key is projected by the subquery and the other side is moved out of it, so
         # neither can reference columns from the opposite scope
         other_key = predicate.right if key is predicate.left else predicate.left
-        if any(id(c) in external_ids for c in key.find_all(exp.Column)) or any(
-            id(c) not in external_ids for c in other_key.find_all(exp.Column)
+        if (
+            any(id(c) in external_ids for c in key.find_all(exp.Column))
+            or any(id(c) not in external_ids for c in other_key.find_all(exp.Column))
+            or other_key.find(exp.TableColumn)
         ):
             return
 

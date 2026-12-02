@@ -720,12 +720,19 @@ def _expand_alias_refs(
                     if resolve_table:
                         # Qualify any unqualified columns inside the spliced alias expression.
                         for inner in walk_in_scope(column):
-                            if (
-                                isinstance(inner, exp.Column)
-                                and not inner.table
-                                and (inner_table := resolver.get_table(inner))
-                            ):
-                                inner.set("table", inner_table)
+                            if isinstance(inner, exp.Column) and not inner.table:
+                                if inner_table := resolver.get_table(inner):
+                                    inner.set("table", inner_table)
+                                elif _qualify_table_column(inner, scope, resolver, dialect):
+                                    replaced = True
+            elif (
+                not column.table
+                and not column.meta_get(SHADOWED_OUTER_META)
+                and resolve_table
+                and (not alias_expr or skip_replace or prefer_column)
+                and _qualify_table_column(column, scope, resolver, dialect)
+            ):
+                replaced = True
 
     for i, projection in enumerate(expression.selects):
         replace_columns(projection)
@@ -1977,6 +1984,71 @@ def _qualify_tvf_columns(
                     outer_table = None
                 if outer_table:
                     col.set("table", outer_table)
+
+
+def _has_outer_table_source(column: exp.Column, resolver: Resolver) -> bool:
+    column_name = column.name
+    scope = resolver.scope
+    for outer_resolver in resolver.outer_resolvers():
+        outer_scope = outer_resolver.scope
+        if scope.is_subquery:
+            if outer_scope.is_udtf:
+                parent_semi_anti = (
+                    outer_scope.parent.semi_or_anti_join_tables if outer_scope.parent else ()
+                )
+                source_columns: dict[str, t.Sequence[str]] = {
+                    n: outer_resolver.get_source_columns(n)
+                    for n in outer_scope.lateral_sources
+                    if n not in parent_semi_anti
+                }
+            elif (join := _enclosing_join_on(scope.expression, outer_scope)) is not None:
+                source_columns = outer_resolver._get_available_source_columns(join, join_group=True)
+            else:
+                source_columns = outer_resolver._get_all_source_columns()
+
+            if any(not cols or "*" in cols for cols in source_columns.values()):
+                return False
+
+            is_table_alias = column_name in source_columns
+            is_visible_col = any(column_name in cols for cols in source_columns.values())
+            if is_visible_col:
+                if is_table_alias:
+                    return bool(resolver.dialect.TABLE_ALIASES_SHADOW_COLUMN_NAMES)
+                return False
+            if is_table_alias:
+                return True
+        scope = outer_scope
+    return False
+
+
+def _qualify_table_column(
+    column: exp.Column, scope: Scope, resolver: Resolver, dialect: Dialect
+) -> bool:
+    if (
+        not dialect.TABLES_REFERENCEABLE_AS_COLUMNS
+        or len(column.parts) != 1
+        or resolver.has_unknown_sources
+        or (isinstance(column.parent, exp.Alias) and column.parent.arg_key == "rename")
+        or is_lambda_param(column, scope.expression)
+    ):
+        return False
+    if column.name not in scope.selected_sources and not (
+        scope.can_be_correlated and _has_outer_table_source(column, resolver)
+    ):
+        return False
+    outer_table, has_outer = (
+        _resolve_outer_column(column, resolver)
+        if scope.can_be_correlated and dialect.OUTER_COLUMNS_SHADOW_TABLE_ALIASES
+        else (None, False)
+    )
+    if outer_table:
+        column.set("table", outer_table)
+        return True
+    if has_outer:
+        _mark_shadowed_outer(column, dialect)
+        return False
+    column.replace(exp.TableColumn(this=column.this))
+    return True
 
 
 def _get_outer_column_table(column: exp.Column, resolver: Resolver) -> exp.Identifier | None:

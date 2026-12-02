@@ -7,6 +7,7 @@ from sqlglot._typing import E
 from sqlglot.helper import tsort
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
+    external_table_column_names,
     has_unqualified_column,
     is_comma_join,
 )
@@ -164,11 +165,21 @@ def normalize(expression: E) -> E:
 
 
 def _in_scope_table_names(expression: exp.Expr, exclude: str = "") -> set[str]:
-    tables = {c.table for c in find_all_in_scope(expression, exp.Column) if c.table}
-    for subquery in find_all_in_scope(expression, *exp.UNWRAPPED_QUERIES):
+    tables: set[str] = set()
+    subqueries: list[exp.Expr] = []
+    for node in find_all_in_scope(expression, exp.Column, exp.TableColumn, *exp.UNWRAPPED_QUERIES):
+        if isinstance(node, exp.Column):
+            if node.table:
+                tables.add(node.table)
+        elif isinstance(node, exp.TableColumn):
+            tables.add(node.name)
+        else:
+            subqueries.append(node)
+    for subquery in subqueries:
         subquery_scope = build_scope(subquery)
         if subquery_scope:
             tables.update(c.table for c in subquery_scope.external_columns if c.table)
+            tables.update(external_table_column_names(subquery_scope, assume_correlated=True))
     tables.discard(exclude)
     return tables
 
