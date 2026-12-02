@@ -34,14 +34,26 @@ class TestRegressionsMath8InverseHyperbolic(unittest.TestCase):
                     "SELECT ASINH(x), ACOSH(y), ATANH(z)",
                 )
 
-    def test_mysql_starrocks_singlestore_oracle_lower_with_ln(self):
+    def test_non_native_ln_dialects_lower_inverse_hyperbolic(self):
         expected = (
             "SELECT SIGN(x) * LN(ABS(x) + SQRT(1E0 * x * x + 1.0)), "
             "LN(y + SQRT(1E0 * y * y - 1.0)), "
             "0.5 * LN((1E0 + z) / (1E0 - z))"
         )
+        targets = (
+            "mysql",
+            "starrocks",
+            "singlestore",
+            "oracle",
+            "presto",
+            "trino",
+            "athena",
+            "dune",
+            "hive",
+            "spark2",
+        )
         for source in ("snowflake", "bigquery", "duckdb", "postgres", "spark"):
-            for target in ("mysql", "starrocks", "singlestore", "oracle"):
+            for target in targets:
                 with self.subTest(source=source, target=target):
                     self.assertEqual(
                         sqlglot.transpile(
@@ -119,6 +131,14 @@ class TestRegressionsMath8InverseHyperbolic(unittest.TestCase):
                     sqlglot.transpile(sql, read="oracle", write="oracle")[0],
                     expected,
                 )
+                self.assertEqual(
+                    sqlglot.transpile(sql, read="trino", write="trino")[0],
+                    expected,
+                )
+                self.assertEqual(
+                    sqlglot.transpile(sql, read="hive", write="hive")[0],
+                    expected,
+                )
 
     def test_non_mutation_under_copy_false(self):
         expr = sqlglot.parse_one("SELECT ASINH(x) + ACOSH(y) + ATANH(z)", read="snowflake")
@@ -135,6 +155,22 @@ class TestRegressionsMath8InverseHyperbolic(unittest.TestCase):
             "0.5 * LOG((1E0 + z) / (1E0 - z))",
         )
         self.assertEqual(expr.sql("doris", copy=False), "SELECT ASINH(x) + ACOSH(y) + ATANH(z)")
+        self.assertEqual(expr.sql("spark", copy=False), "SELECT ASINH(x) + ACOSH(y) + ATANH(z)")
+        self.assertEqual(
+            expr.sql("databricks", copy=False), "SELECT ASINH(x) + ACOSH(y) + ATANH(z)"
+        )
+        self.assertEqual(
+            expr.sql("trino", copy=False),
+            "SELECT SIGN(x) * LN(ABS(x) + SQRT(1E0 * x * x + 1.0)) + "
+            "LN(y + SQRT(1E0 * y * y - 1.0)) + "
+            "0.5 * LN((1E0 + z) / (1E0 - z))",
+        )
+        self.assertEqual(
+            expr.sql("spark2", copy=False),
+            "SELECT SIGN(x) * LN(ABS(x) + SQRT(1E0 * x * x + 1.0)) + "
+            "LN(y + SQRT(1E0 * y * y - 1.0)) + "
+            "0.5 * LN((1E0 + z) / (1E0 - z))",
+        )
         self.assertEqual(expr.sql("snowflake", copy=False), "SELECT ASINH(x) + ACOSH(y) + ATANH(z)")
         self.assertEqual(expr.sql("", copy=False), "SELECT ASINH(x) + ACOSH(y) + ATANH(z)")
 
