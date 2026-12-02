@@ -169,9 +169,6 @@ class Spark2Generator(HiveGenerator):
             ),
             exp.ArrayToString: rename_func("ARRAY_JOIN"),
             exp.ArraySlice: array_slice_to_slice_sql,
-            exp.AtTimeZone: lambda self, e: self.func(
-                "FROM_UTC_TIMESTAMP", e.this, e.args.get("zone")
-            ),
             exp.BitwiseLeftShift: rename_func("SHIFTLEFT"),
             exp.BitwiseRightShift: rename_func("SHIFTRIGHT"),
             exp.Create: preprocess(
@@ -380,3 +377,28 @@ class Spark2Generator(HiveGenerator):
             replacement if replacement is not None else exp.Literal.string(""),
             position,
         )
+
+    def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
+        this = expression.this
+        zone = expression.args.get("zone")
+        inner: exp.Expr | None = this
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+
+        if (
+            not expression.args.get("session_zone")
+            and inner is not None
+            and not isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
+            and (
+                inner.is_type(
+                    exp.DType.TIMESTAMP,
+                    exp.DType.TIMESTAMPNTZ,
+                    exp.DType.DATETIME,
+                    exp.DType.DATE,
+                )
+                or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime, exp.Localtimestamp))
+            )
+        ):
+            return self.func("TO_UTC_TIMESTAMP", this, zone)
+
+        return self.func("FROM_UTC_TIMESTAMP", this, zone)

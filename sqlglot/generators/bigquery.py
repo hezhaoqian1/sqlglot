@@ -1118,23 +1118,33 @@ class BigQueryGenerator(generator.Generator):
         # Only the TIMESTAMP one should use the below conversion, when AT TIME ZONE is included.
         if not isinstance(parent, exp.Cast) or not parent.is_type("text"):
             this = expression.this
-            inner = (this.unnest() or this) if this is not None else None
+            inner: exp.Expr | None = this
+            while isinstance(inner, exp.Paren):
+                inner = inner.this
+            is_current_ts = isinstance(inner, (exp.CurrentTimestamp, exp.CurrentTimestampLTZ))
             if this is not None and expression.args.get("session_zone"):
                 # DATETIME(<ts>, <zone>) only accepts a TIMESTAMP and BigQuery reads a DATETIME
                 # cast to TIMESTAMP as UTC, so this assumes the source session time zone is UTC
-                if inner is None or not inner.is_type(
-                    exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ
+                if not is_current_ts and (
+                    inner is None
+                    or not inner.is_type(exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ)
                 ):
                     this = exp.cast(this.copy(), exp.DType.TIMESTAMPTZ)
-            elif inner is not None and (
-                inner.is_type(
-                    exp.DType.TIMESTAMP,
-                    exp.DType.TIMESTAMPNTZ,
-                    exp.DType.DATETIME,
-                    exp.DType.DATE,
+            elif (
+                inner is not None
+                and not is_current_ts
+                and (
+                    inner.is_type(
+                        exp.DType.TIMESTAMP,
+                        exp.DType.TIMESTAMPNTZ,
+                        exp.DType.DATETIME,
+                        exp.DType.DATE,
+                    )
+                    or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime, exp.Localtimestamp))
                 )
-                or isinstance(inner, (exp.CurrentDate, exp.CurrentDatetime))
             ):
+                if isinstance(inner, exp.AtTimeZone):
+                    this = exp.cast(this.copy(), exp.DType.DATETIME)
                 return self.func("TIMESTAMP", this, expression.args.get("zone"))
 
             return self.func("TIMESTAMP", self.func("DATETIME", this, expression.args.get("zone")))
