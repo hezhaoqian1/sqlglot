@@ -2322,7 +2322,7 @@ class Gen:
         self._binary(e, " <= ")
 
     def mod_sql(self, e: exp.Mod) -> None:
-        self._binary(e, " % ")
+        self._binary(e, " %T " if e.args.get("truncating") else " % ")
 
     def mul_sql(self, e: exp.Mul) -> None:
         self._binary(e, " * ")
@@ -2445,7 +2445,6 @@ _GEN_BINARY_OPS: dict[str, str] = {
     "intdiv": " DIV ",
     "lt": " < ",
     "lte": " <= ",
-    "mod": " % ",
     "mul": " * ",
     "neq": " <> ",
     "or": " OR ",

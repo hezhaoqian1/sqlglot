@@ -725,19 +725,45 @@ class SQLiteGenerator(generator.Generator):
                 )
             func = "DATE"
 
-        modifier = modifier.unnest()
-        if (
-            unit
-            and not isinstance(modifier, exp.Literal)
-            and not (isinstance(modifier, exp.Neg) and modifier.this.is_number)
-        ):
+        comments: list[str] = []
+        while isinstance(modifier, exp.Paren):
+            if modifier.comments:
+                comments.extend(modifier.comments)
+            if modifier.this is None:
+                break
+            modifier = modifier.this
+
+        is_neg_num_literal = (
+            isinstance(modifier, exp.Neg)
+            and isinstance(modifier.this, exp.Literal)
+            and modifier.this.is_number
+        )
+        if unit and not isinstance(modifier, exp.Literal) and not is_neg_num_literal:
+            lhs = (
+                modifier.copy()
+                if isinstance(modifier, exp.Paren)
+                else exp.paren(modifier.copy(), copy=False)
+            )
             modifier_expr: exp.Expr = exp.DPipe(
-                this=exp.paren(modifier, copy=False),
+                this=lhs,
                 expression=exp.Literal.string(f" {unit.name}"),
             )
+            if comments:
+                modifier_expr.comments = comments
         else:
-            value = modifier.name if modifier.is_string else self.sql(modifier)
+            if modifier.comments:
+                comments.extend(modifier.comments)
+            if isinstance(modifier, exp.Literal):
+                value = modifier.name
+            elif is_neg_num_literal:
+                if modifier.this.comments:
+                    comments.extend(modifier.this.comments)
+                value = f"-{modifier.this.name}"
+            else:
+                value = self.sql(modifier, comment=False)
             modifier_expr = exp.Literal.string(f"{value} {unit.name}" if unit else value)
+            if comments:
+                modifier_expr.comments = comments
         return func, base, modifier_expr, floor
 
     def _date_delta_sql(
@@ -957,8 +983,13 @@ class SQLiteGenerator(generator.Generator):
                 if k <= 15
                 else exp.Pow(this=exp.Literal.number("10.0"), expression=exp.Literal.number(k))
             )
+            div_lhs = (
+                exp.paren(this.copy(), copy=False)
+                if isinstance(this, (exp.Binary, exp.Not))
+                else this.copy()
+            )
             scaled: exp.Expr = exp.Mul(
-                this=exp.Round(this=exp.Div(this=this.copy(), expression=factor.copy())),
+                this=exp.Round(this=exp.Div(this=div_lhs, expression=factor.copy())),
                 expression=factor,
             )
             if isinstance(expression.parent, (exp.Binary, exp.Unary)):
@@ -976,6 +1007,11 @@ class SQLiteGenerator(generator.Generator):
             if isinstance(decimals, exp.Binary)
             else decimals.copy()
         )
+        div_lhs = (
+            exp.paren(this.copy(), copy=False)
+            if isinstance(this, (exp.Binary, exp.Not))
+            else this.copy()
+        )
         return self.sql(
             exp.case()
             .when(
@@ -987,7 +1023,7 @@ class SQLiteGenerator(generator.Generator):
             .when(
                 exp.LT(this=cond_lhs, expression=exp.Literal.number(0)),
                 exp.Mul(
-                    this=exp.Round(this=exp.Div(this=this.copy(), expression=factor.copy())),
+                    this=exp.Round(this=exp.Div(this=div_lhs, expression=factor.copy())),
                     expression=factor,
                 ),
             )
@@ -1673,7 +1709,9 @@ class SQLiteGenerator(generator.Generator):
         if this is None or expr is None:
             return super().mod_sql(expression)
 
-        if self._is_non_integer_expr(this) or self._is_non_integer_expr(expr):
+        if not expression.args.get("truncating") and (
+            self._is_non_integer_expr(this) or self._is_non_integer_expr(expr)
+        ):
             return self.func(
                 "MOD",
                 (this.unnest() or this) if isinstance(this, exp.Paren) else this,

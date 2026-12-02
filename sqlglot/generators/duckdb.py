@@ -5823,7 +5823,9 @@ class DuckDBGenerator(generator.Generator):
         if this is None or divisor is None:
             return self.binary(expression, "//")
 
-        if self._is_non_integer_expr(this) or self._is_non_integer_expr(divisor):
+        if not expression.args.get("typed") and (
+            self._is_non_integer_expr(this) or self._is_non_integer_expr(divisor)
+        ):
             return self._truncated_div_sql(this, divisor)
 
         lhs = self.sql(exp._wrap(this.copy(), exp.Binary))
