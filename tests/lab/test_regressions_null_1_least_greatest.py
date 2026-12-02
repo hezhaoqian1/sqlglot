@@ -247,6 +247,59 @@ class TestNull1LeastGreatestSemantics(unittest.TestCase):
                     with self.subTest(cls=cls.__name__, tgt=tgt):
                         self.assertIsInstance(malformed.sql(tgt), str)
 
+    def test_null_1b_hive_spark_exasol_and_duckdb_guards(self):
+        # Hive (HIVE-12082) and Exasol propagate NULLs; Spark2 / Spark / Databricks ignore NULLs
+        for dialect in ("hive", "exasol"):
+            with self.subTest(dialect=dialect, expected=False):
+                self.assertFalse(
+                    sqlglot.Dialect.get_or_raise(dialect).__class__.LEAST_GREATEST_IGNORES_NULLS
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT LEAST(a, b)", read=dialect, write="postgres")[0],
+                    "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE LEAST(a, b) END",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT LEAST(a, b)", read="postgres", write=dialect)[0],
+                    "SELECT LEAST(COALESCE(a, b), COALESCE(b, a))",
+                )
+
+        for dialect in ("spark2", "spark", "databricks"):
+            with self.subTest(dialect=dialect, expected=True):
+                self.assertTrue(
+                    sqlglot.Dialect.get_or_raise(dialect).__class__.LEAST_GREATEST_IGNORES_NULLS
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT LEAST(a, b)", read="hive", write=dialect)[0],
+                    "SELECT CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE LEAST(a, b) END",
+                )
+                self.assertEqual(
+                    sqlglot.transpile("SELECT LEAST(a, b)", read=dialect, write="hive")[0],
+                    "SELECT LEAST(COALESCE(a, b), COALESCE(b, a))",
+                )
+
+        # DuckDB: 1-arg unwrap, Predicate wrapping (BETWEEN / IN), and malformed AST non-crash
+        self.assertEqual(
+            sqlglot.transpile("SELECT LEAST(a)", read="mysql", write="duckdb")[0],
+            "SELECT LEAST(a)",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT LEAST(a BETWEEN 1 AND 2, b)", read="mysql", write="duckdb")[
+                0
+            ],
+            "SELECT CASE WHEN (a BETWEEN 1 AND 2) IS NULL OR b IS NULL THEN NULL ELSE LEAST(a BETWEEN 1 AND 2, b) END",
+        )
+        self.assertEqual(
+            sqlglot.transpile("SELECT LEAST(a IN (1, 2), b)", read="mysql", write="duckdb")[0],
+            "SELECT CASE WHEN (a IN (1, 2)) IS NULL OR b IS NULL THEN NULL ELSE LEAST(a IN (1, 2), b) END",
+        )
+        for cls in (exp.Greatest, exp.Least):
+            for malformed in (
+                cls(ignore_nulls=False),
+                cls(expressions=[exp.column("b")], ignore_nulls=False),
+                cls(this=exp.column("a"), expressions=[None], ignore_nulls=False),
+            ):
+                self.assertIsInstance(malformed.sql("duckdb"), str)
+
 
 if __name__ == "__main__":
     unittest.main()

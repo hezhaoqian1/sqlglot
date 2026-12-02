@@ -21,6 +21,7 @@ class Exasol(Dialect):
     NULL_ORDERING = "nulls_are_last"
     # https://docs.exasol.com/db/latest/sql_references/literals.htm#StringLiterals
     CONCAT_COALESCE = True
+    LEAST_GREATEST_IGNORES_NULLS = False
     LOG_REQUIRES_BASE = True
 
     TIME_MAPPING = {
