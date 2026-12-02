@@ -98,7 +98,7 @@ class CopyBudget:
             size = sum(1 for _ in self.expression.walk())
             self.remaining = max(self.max_copy_factor * size, self.min_copy_budget)
 
-        references = Counter(c.name for c in outer_scope.columns if c.table == alias)
+        references = Counter(c.name for c in _source_columns_for_alias(outer_scope, alias))
         inner_select = inner_scope.expression
         exposed_names = _exposed_projection_names(inner_scope, source)
         inner_order = inner_select.args.get("order")
@@ -256,6 +256,17 @@ def merge_ctes(
                         table,
                     )
                 )
+        for name, table in outer_scope.references:
+            if name in outer_scope.semi_or_anti_join_tables:
+                semi_scope = outer_scope.sources.get(name)
+                if isinstance(semi_scope, Scope) and semi_scope.is_cte:
+                    cte_selections[id(semi_scope)].append(
+                        (
+                            outer_scope,
+                            semi_scope,
+                            table,
+                        )
+                    )
 
     merged = False
     singular_cte_selections = [v[0] for k, v in cte_selections.items() if len(v) == 1]
@@ -270,7 +281,7 @@ def merge_ctes(
             _rename_inner_sources(outer_scope, inner_scope, alias, scope_lookup)
             merged_order = _prepare_order(outer_scope, inner_scope, alias, table)
             _merge_from(outer_scope, inner_scope, table, alias)
-            _merge_expressions(outer_scope, inner_scope, alias, table)
+            _merge_expressions(outer_scope, inner_scope, alias, table, from_or_join)
             if merged_order is not None:
                 outer_scope.expression.set("order", merged_order)
             _merge_joins(outer_scope, inner_scope, from_or_join)
@@ -312,7 +323,7 @@ def merge_derived_tables(
                 _rename_inner_sources(outer_scope, inner_scope, alias, scope_lookup)
                 merged_order = _prepare_order(outer_scope, inner_scope, alias, subquery)
                 _merge_from(outer_scope, inner_scope, subquery, alias)
-                _merge_expressions(outer_scope, inner_scope, alias, subquery)
+                _merge_expressions(outer_scope, inner_scope, alias, subquery, from_or_join)
                 if merged_order is not None:
                     outer_scope.expression.set("order", merged_order)
                 _merge_joins(outer_scope, inner_scope, from_or_join)
@@ -406,7 +417,7 @@ def _mergeable(
                 exp.Select,
             )
             is not outer
-            for column in outer_scope.source_columns(inner_name)
+            for column in _source_columns_for_alias(outer_scope, inner_name)
         )
 
     def _positional_literal_unmergeable(positional_literal_aliases: set[str]) -> bool:
@@ -424,7 +435,7 @@ def _mergeable(
         top_level_ids = {id(e.unnest()) for e in outer_group.expressions} if outer_group else set()
         grouped: set[str] = set()
 
-        for col in outer_scope.source_columns(inner_name):
+        for col in _source_columns_for_alias(outer_scope, inner_name):
             if col.name not in positional_literal_aliases or not is_positional_ordinal_slot(col):
                 continue
             ancestor = col.find_ancestor(exp.Group, exp.Ordered, exp.Distinct, exp.Select)
@@ -572,7 +583,7 @@ def _mergeable(
         if not _is_null_extended():
             return False
 
-        referenced = {c.name for c in outer_scope.columns if c.table == inner_name}
+        referenced = {c.name for c in _source_columns_for_alias(outer_scope, inner_name)}
         return any(
             name in referenced and not _is_null_propagating(projection)
             for name, projection in projections.items()
@@ -648,7 +659,7 @@ def _mergeable(
         # Unexpanded NATURAL / USING joins in the outer query depend on the subquery's exact output
         # column names; merging exposes underlying table columns or changes aliased join keys.
         or any(join.method == "NATURAL" or join.args.get("using") for join in outer_scope.joins)
-        or (leave_tables_isolated and len(outer_scope.selected_sources) > 1)
+        or (leave_tables_isolated and len(outer_scope.references) > 1)
         or (
             (inner_joins := inner_select.args.get("joins"))
             and (
@@ -719,7 +730,7 @@ def _mergeable(
 
     if volatile_aliases:
         seen: set[str] = set()
-        for column in outer_scope.source_columns(inner_name):
+        for column in _source_columns_for_alias(outer_scope, inner_name):
             name = column.name
             if name in volatile_aliases:
                 if name in seen or column.find_ancestor(exp.Lambda, exp.Select) is not outer:
@@ -733,8 +744,7 @@ def _mergeable(
         ):
             return False
 
-    external_sources = {column.table for column in inner_scope.external_columns}
-    external_sources.update(external_table_column_names(inner_scope))
+    external_sources = _external_source_names(inner_scope)
     if external_sources:
         # Ancestor sources cannot be renamed here, so skip merges that would capture them.
         if external_sources.intersection(
@@ -742,7 +752,7 @@ def _mergeable(
         ):
             return False
 
-        outer_columns = outer_scope.source_columns(inner_name)
+        outer_columns = _source_columns_for_alias(outer_scope, inner_name)
         for name, projection in projections.items():
             sources = external_sources.intersection(
                 node.table if isinstance(node, exp.Column) else node.name
@@ -809,7 +819,7 @@ def _mergeable(
         inner_idx_by_name = {
             s.alias_or_name: idx for idx, s in enumerate(inner_select.selects) if s.alias_or_name
         }
-        outer_ref_names = {c.name for c in outer_scope.source_columns(inner_name)}
+        outer_ref_names = {c.name for c in _source_columns_for_alias(outer_scope, inner_name)}
 
         # Subqueries inside ORDER BY can correlate to inner aliases; block if any bare column
         # inside a nested query matches an unpreserved inner alias or outer alias.
@@ -942,8 +952,9 @@ def _table_column_binds_to_inner_scope(
     table_col: exp.TableColumn, owner_scope: Scope, inner_scope: Scope
 ) -> bool:
     name = table_col.name
+    is_semi = name in inner_scope.semi_or_anti_join_tables
     if owner_scope is inner_scope:
-        return name != enclosing_semi_join(table_col, inner_scope)
+        return (name == enclosing_semi_join(table_col, inner_scope)) == is_semi
 
     if not owner_scope.can_be_correlated:
         return False
@@ -974,7 +985,7 @@ def _table_column_binds_to_inner_scope(
                 if name in parent.lateral_sources and name not in grandparent_semi_anti:
                     return parent.parent is inner_scope
             elif parent is inner_scope:
-                return name != enclosing_semi_join(cur.expression, inner_scope)
+                return (name == enclosing_semi_join(cur.expression, inner_scope)) == is_semi
             elif any(
                 ref_name == name and ref_name not in parent.semi_or_anti_join_tables
                 for ref_name, _ in parent.references
@@ -989,18 +1000,43 @@ def _table_column_binds_to_inner_scope(
     return False
 
 
+def _external_source_names(scope: Scope) -> set[str]:
+    names = {column.table for column in scope.external_columns}
+    names.update(external_table_column_names(scope))
+    if semi_anti := scope.semi_or_anti_join_tables:
+        names.update(
+            column.table
+            for column in scope.columns
+            if column.table in semi_anti and enclosing_semi_join(column, scope) != column.table
+        )
+    return names
+
+
+def _source_columns_for_alias(scope: Scope, alias: str) -> list[exp.Column]:
+    cols = scope.source_columns(alias)
+    if alias not in scope.semi_or_anti_join_tables:
+        return cols
+    return [col for col in cols if enclosing_semi_join(col, scope) == alias]
+
+
 def _rename_inner_sources(
     outer_scope: Scope, inner_scope: Scope, alias: str, scope_lookup: dict[int, Scope]
 ) -> None:
     """
     Renames any sources in the inner query that conflict with names in the outer query.
     """
-    inner_taken = set(inner_scope.selected_sources)
+    inner_sources: dict[str, exp.Selectable] = {}
+    for name, node in inner_scope.references:
+        if name in inner_scope.sources and name not in inner_sources:
+            inner_sources[name] = node
+    inner_semi_anti = set(inner_scope.semi_or_anti_join_tables)
+    inner_taken = set(inner_sources)
     outer_taken = {name for name, _ in outer_scope.references if name != alias}
-    outer_taken.update(column.table for column in outer_scope.external_columns)
-    outer_taken.update(external_table_column_names(outer_scope))
+    outer_taken.update(_external_source_names(outer_scope))
     outer_taken.update(
-        _nested_source_names(outer_scope, outer_scope.source_columns(alias), scope_lookup)
+        _nested_source_names(
+            outer_scope, _source_columns_for_alias(outer_scope, alias), scope_lookup
+        )
     )
 
     conflicts = outer_taken.intersection(inner_taken)
@@ -1008,8 +1044,7 @@ def _rename_inner_sources(
         return
 
     taken = outer_taken.union(name for name, _ in inner_scope.references)
-    taken.update(column.table for column in inner_scope.external_columns)
-    taken.update(external_table_column_names(inner_scope))
+    taken.update(_external_source_names(inner_scope))
     table_columns = [
         column
         for scope in inner_scope.traverse()
@@ -1017,22 +1052,28 @@ def _rename_inner_sources(
         if column.name in conflicts
         and _table_column_binds_to_inner_scope(column, scope, inner_scope)
     ]
+    conflict_columns = [
+        column
+        for column in inner_scope.columns
+        if column.table in conflicts
+        and (
+            column.table not in inner_semi_anti
+            or enclosing_semi_join(column, inner_scope) == column.table
+        )
+    ]
     taken.update(
         _nested_source_names(
             inner_scope,
-            chain(
-                (column for column in inner_scope.columns if column.table in conflicts),
-                table_columns,
-            ),
+            chain(conflict_columns, table_columns),
             scope_lookup,
         )
     )
 
-    for conflict in conflicts:
+    for conflict in [name for name in inner_sources if name in conflicts]:
         new_name = find_new_name(taken, conflict)
         taken.add(new_name)
 
-        source, _ = inner_scope.selected_sources[conflict]
+        source = inner_sources[conflict]
         alias_holder = source.parent if isinstance(source.parent, exp.Subquery) else source
         table_alias = alias_holder.args.get("alias") or exp.TableAlias()
         table_alias.set("this", exp.to_identifier(new_name))
@@ -1043,14 +1084,17 @@ def _rename_inner_sources(
                 if table.alias_or_name == conflict:
                     table.set("this", exp.to_identifier(new_name))
 
-        for column in inner_scope.source_columns(conflict):
-            column.set("table", exp.to_identifier(new_name))
+        for column in conflict_columns:
+            if column.table == conflict:
+                column.set("table", exp.to_identifier(new_name))
 
         for table_column in table_columns:
             if table_column.name == conflict:
                 table_column.set("this", exp.to_identifier(new_name))
 
         inner_scope.rename_source(conflict, new_name)
+
+    inner_scope.clear_cache()
 
 
 def _has_nested_from_joins(select: exp.Select) -> bool:
@@ -1143,11 +1187,22 @@ def _exposed_projection_names(
     return names
 
 
+def _is_in_join_on(node: exp.Expr, join: exp.Join, stop: exp.Expr) -> bool:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not stop:
+        parent = cur.parent
+        if parent is join:
+            return cur.arg_key == "on"
+        cur = parent
+    return False
+
+
 def _merge_expressions(
     outer_scope: Scope,
     inner_scope: Scope,
     alias: str,
     source: exp.Selectable | None = None,
+    from_or_join: FromOrJoin | None = None,
 ) -> None:
     """
     Merge projections of inner query into outer query.
@@ -1157,11 +1212,21 @@ def _merge_expressions(
         inner_scope (sqlglot.optimizer.scope.Scope)
         alias (str)
         source (exp.Selectable | None)
+        from_or_join (FromOrJoin | None)
     """
-    # Collect all columns that reference the alias of the inner query
+    # Collect all columns that reference the alias of the inner query.
+    # For SEMI/ANTI joins, _merge_from has already replaced the join target so filter by
+    # the join's ON clause rather than outer_scope.semi_or_anti_join_tables.
+    semi_anti_join = (
+        from_or_join
+        if isinstance(from_or_join, exp.Join) and from_or_join.is_semi_or_anti_join
+        else None
+    )
     outer_columns = defaultdict(list)
     for column in outer_scope.columns:
-        if column.table == alias:
+        if column.table == alias and (
+            semi_anti_join is None or _is_in_join_on(column, semi_anti_join, outer_scope.expression)
+        ):
             outer_columns[column.name].append(column)
 
     group = outer_scope.expression.args.get("group")
@@ -1229,8 +1294,8 @@ def _must_wrap(expression: exp.Expr, column: exp.Column) -> bool:
     parent = column.parent
 
     if isinstance(parent, exp.Paren) or not (
-        isinstance(parent, (exp.Unary, exp.Binary, exp.Between))
-        or (isinstance(parent, exp.In) and column.arg_key == "this")
+        isinstance(parent, (exp.Unary, exp.Binary, exp.Between, exp.AtTimeZone, exp.FromTimeZone))
+        or (isinstance(parent, (exp.In, exp.Bracket)) and column.arg_key == "this")
     ):
         return False
 
@@ -1241,6 +1306,11 @@ def _must_wrap(expression: exp.Expr, column: exp.Column) -> bool:
     # = and <> are safe under AND / OR, but e.g. Postgres binds IN and BETWEEN tighter than them
     if isinstance(expression, (exp.EQ, exp.NEQ)):
         return not isinstance(parent, exp.Connector)
+
+    # Binary Funcs such as JSONExtract (`->`) and Collate render as infix operators in
+    # SQL dialects and alter precedence if substituted unwrapped.
+    if isinstance(expression, (exp.Binary, exp.AtTimeZone, exp.FromTimeZone)):
+        return True
 
     return not isinstance(expression, SAFE_TO_REPLACE_UNWRAPPED)
 
@@ -1325,6 +1395,7 @@ def _should_merge_order(outer_scope: Scope) -> bool:
     return not (
         any(outer.args.get(arg) for arg in ("group", "distinct", "having", "order"))
         or len(outer_scope.selected_sources) != 1
+        or bool(outer_scope.semi_or_anti_join_tables)
         or any(projection_has_aggregate(expression, windows) for expression in outer.expressions)
         or (qualify is not None and projection_has_aggregate(qualify, windows))
     )

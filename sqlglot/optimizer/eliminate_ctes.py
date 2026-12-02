@@ -54,11 +54,26 @@ def eliminate_ctes(expression: E, journal: Journal | None = None) -> E:
                             record(journal, with_node.parent, "with_")
                         with_node.pop()
 
-                    # Drop this CTE's direct references, including tables passed to functions.
-                    for _, source in itertools.chain(
-                        scope.selected_sources.values(), scope.table_argument_sources()
-                    ):
-                        if isinstance(source, Scope):
-                            ref_count[id(source)] -= 1
+                    # Drop references from this CTE and its non-CTE descendants (nested CTEs are
+                    # visited separately in the reversed traversal).
+                    stack = [scope]
+                    while stack:
+                        cur = stack.pop()
+                        for _, source in itertools.chain(
+                            cur.selected_sources.values(), cur.table_argument_sources()
+                        ):
+                            if isinstance(source, Scope):
+                                ref_count[id(source)] -= 1
+                        for name in cur.semi_or_anti_join_tables:
+                            semi_source = cur.sources.get(name)
+                            if isinstance(semi_source, Scope):
+                                ref_count[id(semi_source)] -= 1
+                        stack.extend(
+                            itertools.chain(
+                                cur.set_operation_scopes,
+                                cur.table_scopes,
+                                cur.subquery_scopes,
+                            )
+                        )
 
     return expression
