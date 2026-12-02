@@ -559,14 +559,15 @@ class Scope:
                 )
                 for column in scope.external_columns
             ]
-            for udtf_scope in self.udtf_scopes:
-                for column in udtf_scope.external_columns:
-                    table = column.text("catalog") or column.text("db") or column.text("table")
-                    if not table or (
-                        table in udtf_scope.lateral_sources
-                        and table not in self.semi_or_anti_join_tables
-                    ):
-                        external_columns.append(column)
+            if self.udtf_scopes:
+                for udtf_scope in self.udtf_scopes:
+                    for column in udtf_scope.external_columns:
+                        table = column.text("catalog") or column.text("db") or column.text("table")
+                        if not table or (
+                            table in udtf_scope.lateral_sources
+                            and table not in self.semi_or_anti_join_tables
+                        ):
+                            external_columns.append(column)
 
             expr = self.expression
             named_selects = set(expr.named_selects) if isinstance(expr, exp.Query) else set()
@@ -707,29 +708,36 @@ class Scope:
             # Correlated CTEs cannot see this scope's own FROM/JOIN sources, and UDTFs/LATERALs
             # can only see their preceding non-semi `lateral_sources`, so any other external
             # columns propagate directly out past this scope's local sources.
-            bypass_external_columns = [
-                column
-                for cte_scope in self.cte_scopes
-                if cte_scope.can_be_correlated
-                for column in cte_scope.external_columns
-            ]
-            for udtf_scope in self.udtf_scopes:
-                if udtf_scope.can_be_correlated:
-                    for column in udtf_scope.external_columns:
-                        table = column.text("catalog") or column.text("db") or column.text("table")
-                        if table and (
-                            table not in udtf_scope.lateral_sources
-                            or table in self.semi_or_anti_join_tables
-                        ):
-                            bypass_external_columns.append(column)
+            bypass_external_columns: list[exp.Column] | None = None
+            if self.cte_scopes:
+                for cte_scope in self.cte_scopes:
+                    if cte_scope.can_be_correlated and (ext := cte_scope.external_columns):
+                        if bypass_external_columns is None:
+                            bypass_external_columns = list(ext)
+                        else:
+                            bypass_external_columns.extend(ext)
+            if self.udtf_scopes:
+                for udtf_scope in self.udtf_scopes:
+                    if udtf_scope.can_be_correlated:
+                        for column in udtf_scope.external_columns:
+                            table = (
+                                column.text("catalog") or column.text("db") or column.text("table")
+                            )
+                            if table and (
+                                table not in udtf_scope.lateral_sources
+                                or table in self.semi_or_anti_join_tables
+                            ):
+                                if bypass_external_columns is None:
+                                    bypass_external_columns = [column]
+                                else:
+                                    bypass_external_columns.append(column)
             if isinstance(self.expression, exp.SetOperation):
                 left, right = self.set_operation_scopes
                 self._external_columns = (
-                    left.external_columns
-                    + right.external_columns
-                    + self.columns
-                    + bypass_external_columns
+                    left.external_columns + right.external_columns + self.columns
                 )
+                if bypass_external_columns:
+                    self._external_columns.extend(bypass_external_columns)
             else:
                 local_source_names = {name for name, _ in self.references}
                 self._external_columns = [
@@ -1208,15 +1216,18 @@ def _extend_join_targets(expressions: list[exp.Expr], joins: t.Sequence[exp.Join
 
 def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     sources: dict[str, exp.Table | Scope] = {}
+    semi_anti_sources: set[str] | None = None
 
     # Traverse FROMs, JOINs, and LATERALs in the order they are defined
     expressions: list[exp.Expr] = []
     from_ = scope.expression.args.get("from_")
     if from_:
         expressions.append(from_.this)
-        _extend_join_targets(expressions, from_.args.get("joins"))
+        if from_joins := from_.args.get("joins"):
+            _extend_join_targets(expressions, from_joins)
 
-    _extend_join_targets(expressions, scope.expression.args.get("joins"))
+    if scope_joins := scope.expression.args.get("joins"):
+        _extend_join_targets(expressions, scope_joins)
 
     if isinstance(scope.expression, (exp.Table, exp.Subquery)):
         # A Subquery-rooted scope, e.g., the FROM clause of a DML statement, a DDL source or
@@ -1224,11 +1235,13 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
         # derived table
         expressions.append(scope.expression)
 
-    expressions.extend(scope.expression.args.get("laterals") or [])
+    if laterals := scope.expression.args.get("laterals"):
+        expressions.extend(laterals)
 
     pending = deque(expressions)
     while pending:
         expression = pending.popleft()
+        is_semi_anti = _is_semi_or_anti_join_rhs(expression)
         if isinstance(expression, exp.Final):
             expression = expression.this
         if isinstance(expression, exp.Table):
@@ -1238,19 +1251,32 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             if table_name in scope.sources and not expression.db:
                 # This is a reference to a parent source (e.g. a CTE), not an actual table. If
                 # it is pivoted, we also register the pivot's alias as a new table source.
-                sources[source_name] = scope.sources[table_name]
+                source_key = source_name
+                sources[source_key] = scope.sources[table_name]
                 pivots = expression.args.get("pivots")
                 if pivots:
-                    sources[pivots[-1].alias] = expression
+                    pivot_key = pivots[-1].alias
+                    sources[pivot_key] = expression
+                    if is_semi_anti:
+                        if semi_anti_sources is None:
+                            semi_anti_sources = set()
+                        semi_anti_sources.add(pivot_key)
             elif source_name in sources:
-                sources[find_new_name(sources, table_name)] = expression
+                source_key = find_new_name(sources, table_name)
+                sources[source_key] = expression
             else:
-                sources[source_name] = expression
+                source_key = source_name
+                sources[source_key] = expression
+
+            if is_semi_anti:
+                if semi_anti_sources is None:
+                    semi_anti_sources = set()
+                semi_anti_sources.add(source_key)
 
             # Make sure to not include the joins twice
-            if expression is not scope.expression:
+            if expression is not scope.expression and (joins := expression.args.get("joins")):
                 nested_joins: list[exp.Expr] = []
-                _extend_join_targets(nested_joins, expression.args.get("joins"))
+                _extend_join_targets(nested_joins, joins)
                 pending.extendleft(reversed(nested_joins))
 
             continue
@@ -1262,23 +1288,27 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
         node: exp.Expr = expression
 
         if isinstance(expression, exp.UDTF):
-            lateral_sources = sources
+            lateral_sources = (
+                {k: v for k, v in sources.items() if k not in semi_anti_sources}
+                if semi_anti_sources
+                else sources
+            )
             scope_type = ScopeType.UDTF
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
             lateral_sources = None
             scope_type = ScopeType.DERIVED_TABLE
             scopes = scope.derived_table_scopes
-            if node is not scope.expression:
+            if node is not scope.expression and (joins := node.args.get("joins")):
                 # The scope expression's own joins were already added above
                 nested_joins = []
-                _extend_join_targets(nested_joins, node.args.get("joins"))
+                _extend_join_targets(nested_joins, joins)
                 pending.extendleft(reversed(nested_joins))
         else:
             # Makes sure we check for possible sources in nested table constructs in textual order
             nested: list[exp.Expr] = [node.this]
-            if node is not scope.expression:
-                _extend_join_targets(nested, node.args.get("joins"))
+            if node is not scope.expression and (joins := node.args.get("joins")):
+                _extend_join_targets(nested, joins)
             pending.extendleft(reversed(nested))
             continue
 
@@ -1301,9 +1331,12 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             # Until then, this means that only a single, unaliased derived table is allowed (rather,
             # the latest one wins).
             alias = _get_source_alias(node)
-            sources[find_new_name(sources, alias) if alias and alias in sources else alias] = (
-                child_scope
-            )
+            source_key = find_new_name(sources, alias) if alias and alias in sources else alias
+            sources[source_key] = child_scope
+            if is_semi_anti:
+                if semi_anti_sources is None:
+                    semi_anti_sources = set()
+                semi_anti_sources.add(source_key)
             scopes.append(child_scope)
             scope.table_scopes.append(child_scope)
 
