@@ -190,6 +190,7 @@ class SQLiteGenerator(generator.Generator):
     SUPPORTS_MEDIAN = False
     SUPPORTS_CBRT = False
     SUPPORTS_COT = False
+    FLAT_BITWISE_PRECEDENCE = True
     JSON_KEY_VALUE_PAIR_SEP = ","
     PARSE_JSON_NAME: str | None = None
 

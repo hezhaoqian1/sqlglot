@@ -514,6 +514,7 @@ class PostgresGenerator(generator.Generator):
     ARRAY_CONCAT_IS_VAR_LEN = False
     SUPPORTS_MEDIAN = False
     SUPPORTS_NANVL = False
+    FLAT_BITWISE_PRECEDENCE = True
     ARRAY_SIZE_DIM_REQUIRED: bool | None = True
     SUPPORTS_BETWEEN_FLAGS = True
     SUPPORTS_JSONB = True
@@ -584,7 +585,6 @@ class PostgresGenerator(generator.Generator):
         exp.ArrayPrepend: array_append_sql("ARRAY_PREPEND", swap_params=True),
         exp.BitwiseAndAgg: rename_func("BIT_AND"),
         exp.BitwiseOrAgg: rename_func("BIT_OR"),
-        exp.BitwiseXor: lambda self, e: self.binary(e, "#"),
         exp.BitwiseXorAgg: rename_func("BIT_XOR"),
         exp.ColumnDef: transforms.preprocess([_auto_increment_to_serial, _serial_to_generated]),
         exp.ConvertToCharset: lambda self, e: self.func(
@@ -1076,8 +1076,19 @@ class PostgresGenerator(generator.Generator):
         return f"+ {operand}" if operand.startswith("~") else f"+{operand}"
 
     def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
-        operand = self.sql(expression, "this")
+        this = expression.this
+        if isinstance(this, (exp.Binary, exp.Predicate, exp.Not)):
+            return f"~{self.sql(exp.paren(this.copy(), copy=False))}"
+        operand = self.sql(this)
         return f"~ {operand}" if operand.startswith("+") else f"~{operand}"
+
+    def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+        return self._bitwise_binary_sql(
+            expression,
+            "#",
+            left_wrap=(exp.BitwiseOr,),
+            right_wrap=(exp.BitwiseOr,),
+        )
 
     def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
         this = expression.this
