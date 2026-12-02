@@ -365,6 +365,7 @@ class ClickHouseParser(parser.Parser):
         "L2Distance": exp.EuclideanDistance.from_arg_list,
         "MAP": parser.build_var_map,
         "MATCH": exp.RegexpLike.from_arg_list,
+        "NEGATE": exp.Negative.from_arg_list,
         "NOTLIKE": build_like(exp.Like, not_like=True),
         "PARSEDATETIME": _build_datetime_format(exp.ParseDatetime),
         **dict.fromkeys(

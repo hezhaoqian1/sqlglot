@@ -675,6 +675,9 @@ class Generator:
     # Whether ASINH(x), ACOSH(x), and ATANH(x) are supported natively
     SUPPORTS_INVERSE_HYPERBOLIC_TRIG = True
 
+    # Whether NEGATIVE(x) is supported natively (e.g. Hive, Spark, Doris, StarRocks)
+    SUPPORTS_NEGATIVE_FUNC = False
+
     # Whether bitwise |, &, <<, >> share equal left-to-right precedence (e.g. DuckDB, SQLite)
     FLAT_BITWISE_PRECEDENCE = False
 
@@ -6262,6 +6265,36 @@ class Generator:
         return self.sql(
             exp.case().when(exp.IsNan(this=this.copy()), expr.copy()).else_(this.copy())
         )
+
+    def negative_sql(self, expression: exp.Negative) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_NEGATIVE_FUNC or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(
+            arg,
+            (
+                exp.Binary,
+                exp.Predicate,
+                exp.Not,
+                exp.Neg,
+                exp.Pos,
+                exp.BitwiseNot,
+                exp.Negative,
+            ),
+        ):
+            arg = exp.paren(arg, copy=False)
+
+        result: exp.Expr = exp.Neg(this=arg)
+        parent = expression.parent
+        if (
+            isinstance(parent, (exp.Neg, exp.Pos, exp.BitwiseNot))
+            or (isinstance(parent, exp.Sub) and parent.expression is expression)
+            or (isinstance(parent, exp.Pow) and exp.Pow in self.MOD_PAREN_PARENT_TYPES)
+        ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
 
     def pi_sql(self, expression: exp.Pi) -> str:
         if self.SUPPORTS_PI or self._is_base_dialect():
