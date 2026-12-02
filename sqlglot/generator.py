@@ -619,6 +619,10 @@ class Generator:
     # Whether a projection can explode into multiple rows, e.g. by unnesting an array.
     SUPPORTS_EXPLODING_PROJECTIONS = True
 
+    # How native LEFT/RIGHT handle negative lengths:
+    # None = pass through, "empty" = return '', "error" = raise runtime error.
+    LEFT_RIGHT_NEGATIVE_MODE: str | None = None
+
     # Whether ARRAY_CONCAT can be generated with varlen args or if it should be reduced to 2-arg version
     ARRAY_CONCAT_IS_VAR_LEN = True
 
@@ -5183,6 +5187,86 @@ class Generator:
 
     def least_sql(self, expression: exp.Least) -> str:
         return self._greatest_least_sql(expression)
+
+    def _left_right_length(self, expression: exp.Left | exp.Right) -> exp.Expr | None:
+        this = expression.this
+        length = expression.expression
+        if this is None or length is None or self.LEFT_RIGHT_NEGATIVE_MODE is None:
+            return length
+
+        neg_empty = expression.args.get("negative_length_returns_empty")
+        if neg_empty is None:
+            return length
+
+        sign = 1
+        cur: exp.Expr | None = length
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        int_val: int | None = (
+            sign * int(cur.to_py()) if isinstance(cur, exp.Literal) and cur.is_int else None
+        )
+
+        if int_val is not None and int_val >= 0:
+            return length
+
+        len_cmp = (
+            exp.paren(length.copy(), copy=False)
+            if isinstance(length, exp.Predicate)
+            else length.copy()
+        )
+
+        if neg_empty is True:
+            if self.LEFT_RIGHT_NEGATIVE_MODE != "error":
+                return length
+            if int_val is not None:
+                return exp.Literal.number(0)
+            return exp.case().when(len_cmp < 0, exp.Literal.number(0)).else_(length.copy())
+
+        if self.LEFT_RIGHT_NEGATIVE_MODE not in ("error", "empty"):
+            return length
+
+        len_expr = exp.Length(this=this.copy())
+        if int_val is not None:
+            drop = exp.Literal.number(-int_val)
+            return (
+                exp.case()
+                .when(len_expr <= drop, exp.Literal.number(0))
+                .else_(len_expr.copy() - drop.copy())
+            )
+
+        neg_n = exp.Neg(
+            this=exp.paren(length.copy(), copy=False)
+            if isinstance(length, (exp.Binary, exp.Not, exp.Predicate, exp.Neg))
+            else length.copy()
+        )
+        return (
+            exp.case()
+            .when(
+                len_cmp < 0,
+                exp.case()
+                .when(len_expr <= neg_n, exp.Literal.number(0))
+                .else_(len_expr.copy() - exp.paren(neg_n.copy(), copy=False)),
+            )
+            .else_(length.copy())
+        )
+
+    def _generate_left_right_sql(self, expression: exp.Left | exp.Right) -> str:
+        length = self._left_right_length(expression)
+        if length is expression.expression:
+            return self.function_fallback_sql(expression)
+        return self.func(expression.sql_name(), expression.this, length)
+
+    def left_sql(self, expression: exp.Left) -> str:
+        return self._generate_left_right_sql(expression)
+
+    def right_sql(self, expression: exp.Right) -> str:
+        return self._generate_left_right_sql(expression)
 
     def havingmax_sql(self, expression: exp.HavingMax) -> str:
         this_sql = self.sql(expression, "this")
