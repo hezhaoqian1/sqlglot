@@ -1182,14 +1182,14 @@ class TypeAnnotator:
                 result_type is None
                 and all_literals_zero
                 and not coerce_numeric
-                and self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+                and any(cls.__name__ == "Snowflake" for cls in type(self.dialect).__mro__)
                 and isinstance(non_literal_type, exp.DataType)
                 and non_literal_type.expressions
                 and not non_literal_type.args.get("nested")
                 and non_literal_type.this in exp.DataType.REAL_TYPES
             ):
-                # Integer literal 0 fits in any DECIMAL(p, s) without changing precision or scale
-                # (e.g. Snowflake ZEROIFNULL(x::DECIMAL(10, 2)) -> IF(x IS NULL, 0, x)).
+                # In Snowflake, ZEROIFNULL(x::DECIMAL(10, 2)) -> IFF(x IS NULL, 0, x) preserves
+                # precision/scale; other dialects (e.g. DuckDB) widen DECIMAL(p, s) with INT32 0.
                 result_type = non_literal_type
 
             if result_type is None:

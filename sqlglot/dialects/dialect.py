@@ -1465,8 +1465,10 @@ def rename_func(name: str) -> t.Callable[[Generator, exp.Expr], str]:
 
 
 def mod_func_sql(self: Generator, expression: exp.Mod) -> str:
-    self.nullif_zero_divisor(expression)
-    return self.func("MOD", expression.this, expression.expression)
+    expr = expression.expression
+    if expr is not None and not self.dialect.SAFE_DIVISION and expression.args.get("safe"):
+        expr = exp.Nullif(this=expr.copy(), expression=exp.Literal.number(0))
+    return self.func("MOD", expression.this, expr)
 
 
 def guard_safe_zero_based_bracket(
@@ -1479,17 +1481,21 @@ def guard_safe_zero_based_bracket(
         and expression.args.get("safe") is True
         and key is not None
     ):
-        this = expression.this
-        if this and not this.type and not expression.args.get("json_access"):
+        typed_this = expression.this
+        if typed_this and not typed_this.type and not expression.args.get("json_access"):
             from sqlglot.optimizer.annotate_types import annotate_types
 
-            annotate_types(this, dialect=self.dialect)
+            typed_this = annotate_types(typed_this.copy(), dialect=self.dialect)
 
         min_index = (
             0
             if expression.args.get("json_access")
             or len(expression.expressions) != 1
-            or (this and this.type and not this.is_type(exp.DType.UNKNOWN, exp.DType.ARRAY))
+            or (
+                typed_this
+                and typed_this.type
+                and not typed_this.is_type(exp.DType.UNKNOWN, exp.DType.ARRAY)
+            )
             else 1
         )
         if not (isinstance(key, exp.Literal) and key.is_int and int(key.to_py()) >= min_index):

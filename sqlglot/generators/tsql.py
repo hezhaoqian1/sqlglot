@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import typing as t
 from functools import reduce
 
 from sqlglot import exp, generator, transforms
@@ -33,6 +34,8 @@ DATE_PART_UNMAPPING = {
 }
 
 BIT_TYPES = {exp.EQ, exp.NEQ, exp.Is, exp.In, exp.Select, exp.Alias}
+
+_Q = t.TypeVar("_Q", bound=exp.Query)
 
 SET_OP_MODIFIERS = ("limit", "offset", "order", "for_", "options")
 
@@ -327,18 +330,18 @@ class TSQLGenerator(generator.Generator):
         return self.datetrunc_sql(expression)
 
     def select_sql(self, expression: exp.Select) -> str:
-        self._prepare_limit_offset(expression)
+        parent = expression.parent
+        prepared = self._prepare_limit_offset(expression)
 
         # Handles transpiling a query like the following to T-SQL:
         #   SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY UNION ALL SELECT 2 AS x
-        if isinstance(expression.parent, exp.SetOperation) and isinstance(
-            expression.args.get("limit"), exp.Fetch
+        if isinstance(parent, exp.SetOperation) and isinstance(
+            prepared.args.get("limit"), exp.Fetch
         ):
-            return self.sql(
-                exp.select("*").from_(expression.subquery("_l_0", copy=False), copy=False)
-            )
+            sub = prepared.copy() if prepared is expression else prepared
+            return self.sql(exp.select("*").from_(sub.subquery("_l_0", copy=False), copy=False))
 
-        return super().select_sql(expression)
+        return super().select_sql(prepared)
 
     def set_operations(self, expression: exp.SetOperation) -> str:
         transformed = transforms.unnest_generate_date_array_using_recursive_cte(expression)
@@ -374,21 +377,47 @@ class TSQLGenerator(generator.Generator):
             or (isinstance(limit, exp.Limit) and not offset)
             or (not order and (offset or isinstance(limit, exp.Fetch)))
         ):
+            cloned = expression.copy()
             select = self._move_ctes_to_top_level(
-                exp.subquery(expression, "_l_0", copy=False).select("*", copy=False)
+                exp.subquery(cloned, "_l_0", copy=False).select("*", copy=False)
             )
             for arg in SET_OP_MODIFIERS:
-                value = expression.args.get(arg)
+                value = cloned.args.get(arg)
                 if value:
-                    expression.set(arg, None)
+                    cloned.set(arg, None)
                     select.set(arg, value)
 
             return self.sql(select)
 
-        self._prepare_limit_offset(expression)
-        return super().set_operations(expression)
+        prepared = self._prepare_limit_offset(expression)
+        return super().set_operations(prepared)
 
-    def _prepare_limit_offset(self, expression: exp.Query) -> None:
+    def _prepare_limit_offset(self, expression: _Q) -> _Q:
+        limit = expression.args.get("limit")
+        offset = expression.args.get("offset")
+
+        needs_fetch_opts = isinstance(limit, exp.Fetch) and bool(limit.args.get("limit_options"))
+        needs_zero_offset = isinstance(limit, exp.Fetch) and not offset
+        has_offset = bool(offset) or needs_zero_offset
+        needs_order = has_offset and not expression.args.get("order")
+        needs_limit_to_fetch = (
+            has_offset and isinstance(limit, exp.Limit) and not limit.is_limit_all
+        )
+        needs_top_pop_copy = (
+            isinstance(limit, exp.Limit)
+            and self.LIMIT_IS_TOP
+            and isinstance(expression, exp.Select)
+        )
+        if not (
+            needs_fetch_opts
+            or needs_zero_offset
+            or needs_order
+            or needs_limit_to_fetch
+            or needs_top_pop_copy
+        ):
+            return expression
+
+        expression = expression.copy()
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
 
@@ -423,6 +452,8 @@ class TSQLGenerator(generator.Generator):
                         ),
                     )
                 )
+
+        return expression
 
     def convert_sql(self, expression: exp.Convert) -> str:
         name = "TRY_CONVERT" if expression.args.get("safe") else "CONVERT"

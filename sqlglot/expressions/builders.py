@@ -1166,6 +1166,7 @@ def apply_index_offset(
     *,
     allow_unknown_index: bool = False,
     allow_unknown_index_for_array: bool = False,
+    copy: bool = False,
 ) -> list[E]:
     if not offset or len(expressions) != 1:
         return expressions
@@ -1175,20 +1176,24 @@ def apply_index_offset(
     from sqlglot.optimizer.annotate_types import annotate_types
     from sqlglot.optimizer.simplify import simplify
 
-    if not this.type:
-        annotate_types(this, dialect=dialect)
+    typed_this = (
+        this if this.type else annotate_types(this.copy() if copy else this, dialect=dialect)
+    )
 
-    this_type = t.cast(DataType, this.type).this
+    this_type = t.cast(DataType, typed_this.type).this
     if this_type not in (
         DType.UNKNOWN,
         DType.ARRAY,
     ):
         return expressions
 
-    if not expression.type:
-        annotate_types(expression, dialect=dialect)
+    typed_expr = (
+        expression
+        if expression.type
+        else annotate_types(expression.copy() if copy else expression, dialect=dialect)
+    )
 
-    expr_type = t.cast(DataType, expression.type).this
+    expr_type = t.cast(DataType, typed_expr.type).this
     if expr_type in DataType.INTEGER_TYPES or (
         expr_type == DType.UNKNOWN
         and (allow_unknown_index or (allow_unknown_index_for_array and this_type == DType.ARRAY))

@@ -2125,16 +2125,20 @@ class Parser:
     _FAST_LITERAL_BYPASSED_METHODS: t.ClassVar[frozenset[str]] = frozenset(
         {
             "expression",
-            "_parse_atom",
-            "_parse_primary",
+            "_parse_alias",
             "_parse_assignment",
             "_parse_disjunction",
             "_parse_conjunction",
+            "_parse_equality",
             "_parse_comparison",
+            "_parse_range",
             "_parse_bitwise",
             "_parse_term",
             "_parse_factor",
             "_parse_unary",
+            "_parse_type",
+            "_parse_atom",
+            "_parse_primary",
         }
     )
     _ALLOW_FAST_LITERAL: t.ClassVar[bool] = True

@@ -1051,7 +1051,7 @@ class SQLiteGenerator(generator.Generator):
 
         return sql
 
-    def datediff_sql(self, expression: exp.DateDiff) -> str:
+    def _datediff_sql(self, expression: exp.DateDiff | exp.DatetimeDiff | exp.TimestampDiff) -> str:
         raw_unit = expression.args.get("unit")
         boundary = expression.args.get("date_part_boundary") is True
         dow: int | None = None
@@ -1060,7 +1060,8 @@ class SQLiteGenerator(generator.Generator):
             dow = week_unit_to_dow(raw_unit)
             unit = "WEEK" if boundary and dow is not None else self.weekstart_name(raw_unit)
         else:
-            unit = raw_unit.name.upper() if raw_unit else "DAY"
+            raw_name = raw_unit.name.upper() if raw_unit else "DAY"
+            unit = self.TIME_PART_SINGULARS.get(raw_name, raw_name)
             if unit in ("WEEK", "ISOWEEK"):
                 dow = 1
                 unit = "WEEK"
@@ -1140,22 +1141,27 @@ class SQLiteGenerator(generator.Generator):
                     )
                 )
 
+        is_exact_diff = isinstance(expression, (exp.TimestampDiff, exp.DatetimeDiff))
+
+        def _unwrap_dt(arg: exp.Expr) -> exp.Expr:
+            inner = arg.unnest()
+            if type(inner) is exp.Cast and inner.is_type(*DATETIME_TYPES) and inner.this:
+                return inner.this
+            return arg
+
         if (
             not boundary
-            and unit == "QUARTER"
             and expression.this
             and expression.expression
             and self.dialect.version >= (3, 46)
+            and (unit == "QUARTER" or (is_exact_diff and unit in ("MONTH", "YEAR")))
         ):
             end_expr, start_expr = expression.this, expression.expression
 
             def _subsec_dt(arg: exp.Expr, *mods: exp.Expr) -> exp.Expr:
-                inner = arg.unnest()
-                if type(inner) is exp.Cast and inner.is_type(*DATETIME_TYPES) and inner.this:
-                    arg = inner.this
                 return exp.Anonymous(
                     this="DATETIME",
-                    expressions=[arg.copy(), *mods, exp.Literal.string("subsec")],
+                    expressions=[_unwrap_dt(arg).copy(), *mods, exp.Literal.string("subsec")],
                 )
 
             def _months_diff(hi: exp.Expr, lo: exp.Expr) -> exp.Expr:
@@ -1191,16 +1197,82 @@ class SQLiteGenerator(generator.Generator):
                 )
                 .else_(exp.Literal.number(0))
             )
+            months_expr = exp.paren(raw_months - adj, copy=False)
+            if unit == "MONTH":
+                return self.sql(months_expr)
+            divisor = 3 if unit == "QUARTER" else 12
             return self.sql(
                 exp.paren(
                     exp.Div(
-                        this=exp.paren(raw_months - adj, copy=False),
-                        expression=exp.Literal.number(3),
+                        this=months_expr,
+                        expression=exp.Literal.number(divisor),
                         typed=True,
                     ),
                     copy=False,
                 )
             )
+
+        subsec_units = ("MILLISECOND", "MICROSECOND", "NANOSECOND")
+        if (
+            is_exact_diff
+            and expression.this
+            and expression.expression
+            and self.dialect.version >= (3, 42)
+            and (
+                unit in subsec_units
+                or (not boundary and unit in ("WEEK", "DAY", "HOUR", "MINUTE", "SECOND"))
+            )
+        ):
+            end_u = exp.Anonymous(
+                this="UNIXEPOCH",
+                expressions=[_unwrap_dt(expression.this).copy(), exp.Literal.string("subsec")],
+            )
+            start_u = exp.Anonymous(
+                this="UNIXEPOCH",
+                expressions=[
+                    _unwrap_dt(expression.expression).copy(),
+                    exp.Literal.string("subsec"),
+                ],
+            )
+            diff_ms: exp.Expr = exp.cast(
+                exp.Round(
+                    this=exp.Mul(
+                        this=exp.paren(end_u - start_u, copy=False),
+                        expression=exp.Literal.number("1000.0"),
+                    )
+                ),
+                exp.DType.INT,
+            )
+            divisors = {
+                "WEEK": 604800000,
+                "DAY": 86400000,
+                "HOUR": 3600000,
+                "MINUTE": 60000,
+                "SECOND": 1000,
+            }
+            multipliers = {
+                "MICROSECOND": 1000,
+                "NANOSECOND": 1000000,
+            }
+            if unit in divisors:
+                return self.sql(
+                    exp.paren(
+                        exp.Div(
+                            this=diff_ms,
+                            expression=exp.Literal.number(divisors[unit]),
+                            typed=True,
+                        ),
+                        copy=False,
+                    )
+                )
+            if unit in multipliers:
+                return self.sql(
+                    exp.paren(
+                        diff_ms * exp.Literal.number(multipliers[unit]),
+                        copy=False,
+                    )
+                )
+            return self.sql(diff_ms)
 
         if unit == "WEEK" and boundary and dow is not None:
             modifiers: tuple[exp.Expr, ...] = (
@@ -1240,6 +1312,15 @@ class SQLiteGenerator(generator.Generator):
             self.unsupported(f"DATEDIFF unsupported for '{unit}'.")
 
         return f"CAST({sql} AS INTEGER)"
+
+    def datediff_sql(self, expression: exp.DateDiff) -> str:
+        return self._datediff_sql(expression)
+
+    def datetimediff_sql(self, expression: exp.DatetimeDiff) -> str:
+        return self._datediff_sql(expression)
+
+    def timestampdiff_sql(self, expression: exp.TimestampDiff) -> str:
+        return self._datediff_sql(expression)
 
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
         node = expression.parent if isinstance(expression.parent, exp.Filter) else expression

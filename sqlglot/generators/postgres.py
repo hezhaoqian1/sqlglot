@@ -55,6 +55,7 @@ from sqlglot.helper import ensure_list, to_int
 _REGEXP_FULL_MATCH_METACHARS = frozenset(r"\|*+?{}()[].^$%_")
 
 DATE_DIFF_FACTOR = {
+    "NANOSECOND": " * 1000000000",
     "MICROSECOND": " * 1000000",
     "MILLISECOND": " * 1000",
     "SECOND": "",
@@ -116,7 +117,12 @@ def _day_month_year_sql(self: PostgresGenerator, expression: exp.Day | exp.Month
     return self.sql(exp.Extract(this=exp.var(expression.sql_name()), expression=this))
 
 
-def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
+def _date_diff_sql(
+    self: PostgresGenerator,
+    expression: exp.DateDiff | exp.DatetimeDiff | exp.TimestampDiff | exp.TsOrDsDiff,
+    *,
+    truncate: bool = False,
+) -> str:
     raw_unit = expression.args.get("unit")
     dow: int | None = None
 
@@ -128,7 +134,8 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
             else self.weekstart_name(raw_unit)
         )
     else:
-        unit = expression.text("unit").upper() or "DAY"
+        raw_name = expression.text("unit").upper() or "DAY"
+        unit = self.TIME_PART_SINGULARS.get(raw_name, raw_name)
         if unit in ("WEEK", "ISOWEEK"):
             dow = 1
             unit = "WEEK"
@@ -168,16 +175,21 @@ def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrD
             start = self.func("DATE_TRUNC", exp.Literal.string(unit), start)
 
     if factor is not None:
-        return f"CAST(EXTRACT(epoch FROM {end} - {start}){factor} AS BIGINT)"
+        epoch_expr = f"EXTRACT(epoch FROM {end} - {start}){factor}"
+        if truncate:
+            epoch_expr = f"TRUNC({epoch_expr})"
+        return f"CAST({epoch_expr} AS BIGINT)"
 
     age = f"AGE({end}, {start})"
 
     if unit == "WEEK":
-        unit = f"EXTRACT(days FROM ({end} - {start})) / 7"
+        week_expr = f"EXTRACT(days FROM ({end} - {start})) / 7"
+        unit = f"TRUNC({week_expr})" if truncate else week_expr
     elif unit == "MONTH":
         unit = f"EXTRACT(year FROM {age}) * 12 + EXTRACT(month FROM {age})"
     elif unit == "QUARTER":
-        unit = f"EXTRACT(year FROM {age}) * 4 + EXTRACT(month FROM {age}) / 3"
+        q_rem = f"EXTRACT(month FROM {age}) / 3"
+        unit = f"EXTRACT(year FROM {age}) * 4 + {'TRUNC(' + q_rem + ')' if truncate else q_rem}"
     elif unit == "YEAR":
         unit = f"EXTRACT(year FROM {age})"
     else:
@@ -1603,3 +1615,9 @@ class PostgresGenerator(generator.Generator):
             )
 
         return super().attimezone_sql(expression)
+
+    def datetimediff_sql(self, expression: exp.DatetimeDiff) -> str:
+        return _date_diff_sql(self, expression, truncate=True)
+
+    def timestampdiff_sql(self, expression: exp.TimestampDiff) -> str:
+        return _date_diff_sql(self, expression, truncate=True)
