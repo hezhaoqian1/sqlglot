@@ -151,6 +151,7 @@ class PrestoParser(parser.Parser):
         "FROM_UTF8": lambda args: exp.Decode(
             this=seq_get(args, 0), replace=seq_get(args, 1), charset=exp.Literal.string("utf-8")
         ),
+        "IS_INFINITE": exp.IsInf.from_arg_list,
         "JSON_FORMAT": lambda args: exp.JSONFormat(
             this=seq_get(args, 0), options=seq_get(args, 1), is_json=True
         ),

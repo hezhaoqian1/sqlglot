@@ -211,6 +211,7 @@ class ClickHouseGenerator(generator.Generator):
     VARIANCE_NAME = "varSamp"
     HALF_EVEN_ROUND_NAME: str | None = "roundBankers"
     SUPPORTS_CEIL_FLOOR_SCALE = True
+    SUPPORTS_COT = False
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True
@@ -984,3 +985,7 @@ class ClickHouseGenerator(generator.Generator):
             return self.func("positiveModulo", this, divisor)
 
         return super().pmod_sql(expression)
+
+    @unsupported_args("padside")
+    def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+        return self.func("bitXor", expression.this, expression.expression)
