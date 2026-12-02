@@ -404,6 +404,13 @@ class TypeAnnotator:
             elif isinstance(source, Scope):
                 selected = scope.selected_sources.get(source_name)
                 ref_node = selected[0] if selected else None
+                if ref_node is None and source_name in scope.lateral_sources:
+                    cur = scope
+                    while cur.parent and source_name in cur.lateral_sources:
+                        cur = cur.parent
+                        if parent_selected := cur.selected_sources.get(source_name):
+                            ref_node = parent_selected[0]
+                            break
                 selects = self._get_source_scope_selects(source, ref_node=ref_node)
 
             self._scope_source_selects[key] = selects
@@ -425,24 +432,71 @@ class TypeAnnotator:
                 expression = expression.this.unnest()
 
         if isinstance(expression, exp.UDTF):
+            if isinstance(expression, exp.Lateral) and isinstance(expression.this, exp.Subquery):
+                if source.subquery_scopes:
+                    return self._get_source_scope_selects(
+                        source.subquery_scopes[0], ref_node=ref_node or expression
+                    )
+                return {}
+
+            unnest = (
+                expression
+                if isinstance(expression, exp.Unnest)
+                else expression.this
+                if isinstance(expression, exp.Lateral) and isinstance(expression.this, exp.Unnest)
+                else None
+            )
+
+            alias_column_names = expression.alias_column_names or (
+                unnest.alias_column_names if unnest else []
+            )
+
+            if unnest is not None:
+                result: dict[str, exp.DataType | exp.DType] = {}
+                for i, child in enumerate(unnest.expressions):
+                    elem_type: exp.DataType | None = (
+                        seq_get(child.type.expressions, 0)
+                        if child.type and child.is_type(exp.DType.ARRAY)
+                        else None
+                    )
+                    if elem_type is None:
+                        continue
+                    if i == 0 and elem_type.is_type(exp.DType.STRUCT):
+                        result.update(
+                            {
+                                col_def.name: t.cast(t.Union[exp.DataType, exp.DType], col_def.kind)
+                                for col_def in elem_type.expressions
+                                if isinstance(col_def, exp.ColumnDef) and col_def.kind
+                            }
+                        )
+                        if i < len(alias_column_names):
+                            if isinstance(expression, exp.Lateral):
+                                result[alias_column_names[i]] = elem_type
+                            else:
+                                result.setdefault(alias_column_names[i], elem_type)
+                    elif i < len(alias_column_names):
+                        result[alias_column_names[i]] = elem_type
+
+                offset = unnest.args.get("offset")
+                if isinstance(offset, exp.Identifier):
+                    result[offset.name] = exp.DType.BIGINT
+                elif offset is True and len(alias_column_names) > len(unnest.expressions):
+                    result[alias_column_names[len(unnest.expressions)]] = exp.DType.BIGINT
+
+                return result
+
             values: list[exp.Expression] = []
 
             if isinstance(expression, exp.Lateral):
                 if isinstance(expression.this, exp.Explode):
                     values = [expression.this]
-            elif isinstance(expression, exp.Unnest):
-                values = [expression]
             elif not isinstance(expression, exp.TableFromRows):
                 values = expression.expressions[0].expressions
 
             if not values:
                 return {}
 
-            alias_column_names = expression.alias_column_names
-
-            element_type = (
-                values[0].type if isinstance(expression, (exp.Lateral, exp.Unnest)) else None
-            )
+            element_type = values[0].type if isinstance(expression, exp.Lateral) else None
             if element_type and element_type.is_type(exp.DType.STRUCT):
                 result = {
                     col_def.name: t.cast(t.Union[exp.DataType, exp.DType], col_def.kind)
@@ -468,17 +522,14 @@ class TypeAnnotator:
                     if column.type
                 }
 
-            if isinstance(expression, exp.Unnest) and isinstance(
-                offset := expression.args.get("offset"), exp.Identifier
-            ):
-                result[offset.name] = exp.DType.BIGINT
-
             return result
 
         if ref_node is None and isinstance(expression.parent, exp.Subquery):
             ref_node = expression.parent
         ref_columns = (
-            ref_node.alias_column_names if isinstance(ref_node, (exp.Table, exp.Subquery)) else []
+            ref_node.alias_column_names
+            if isinstance(ref_node, (exp.Table, exp.Subquery, exp.Lateral))
+            else []
         )
         outer_columns = source.outer_columns
         alias_columns: list[str] = []
@@ -592,7 +643,13 @@ class TypeAnnotator:
                 while source_scope and not source:
                     source = source_scope.sources.get(expr.table)
                     if not source:
-                        source_scope = source_scope.parent
+                        if source_scope.is_cte or source_scope.is_udtf:
+                            while source_scope and (source_scope.is_cte or source_scope.is_udtf):
+                                source_scope = source_scope.parent
+                            if source_scope:
+                                source_scope = source_scope.parent
+                        else:
+                            source_scope = source_scope.parent
 
                 if isinstance(source, exp.Table):
                     source_id = id(source)
@@ -632,8 +689,20 @@ class TypeAnnotator:
                     )
                     if col_type:
                         self._set_type(expr, col_type)
-                    elif isinstance(source.expression, exp.Unnest):
+                    elif (
+                        isinstance(source.expression, exp.Unnest)
+                        and not source.expression.alias_column_names
+                    ):
                         self._set_type(expr, source.expression.type)
+                    elif (
+                        isinstance(source.expression, exp.Lateral)
+                        and isinstance(source.expression.this, exp.Unnest)
+                        and not (
+                            source.expression.alias_column_names
+                            or source.expression.this.alias_column_names
+                        )
+                    ):
+                        self._set_type(expr, source.expression.this.type)
                     else:
                         self._set_type(expr, exp.DType.UNKNOWN)
                 elif (
