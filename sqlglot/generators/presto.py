@@ -816,7 +816,7 @@ class PrestoGenerator(generator.Generator):
         return self.func(
             "ARRAY_JOIN",
             self.func("ARRAY_AGG", this),
-            expression.args.get("separator"),
+            expression.args.get("separator") or exp.Literal.string(","),
         )
 
     def unnest_sql(self, expression: exp.Unnest) -> str:
