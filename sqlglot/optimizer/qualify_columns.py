@@ -108,9 +108,10 @@ def qualify_columns(
 
         _separate_pseudocolumns(scope, pseudocolumns)
 
-        for node in scope.walk():
-            if isinstance(node, exp.Column) and node.meta_get(SHADOWED_OUTER_META):
-                node.meta.pop(SHADOWED_OUTER_META, None)
+        scope._ensure_collected()
+        for column in scope._raw_columns:
+            if column.meta_get(SHADOWED_OUTER_META):
+                column.meta.pop(SHADOWED_OUTER_META, None)
 
         resolver = Resolver(scope, schema)
 
@@ -303,7 +304,7 @@ def _expand_using(
             if column_name not in columns:
                 columns[column_name] = source_name
 
-    joins = list(scope.find_all(exp.Join))
+    joins = scope.joins
     if not joins:
         return {}, []
 
