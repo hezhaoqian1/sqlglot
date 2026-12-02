@@ -660,6 +660,12 @@ class Generator:
     # Whether NANVL(x, y) is supported natively
     SUPPORTS_NANVL = True
 
+    # Whether PI() is supported natively
+    SUPPORTS_PI = True
+
+    # Whether DEGREES(x) and RADIANS(x) are supported natively
+    SUPPORTS_DEGREES_RADIANS = True
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5960,6 +5966,40 @@ class Generator:
         return self.sql(
             exp.case().when(exp.IsNan(this=this.copy()), expr.copy()).else_(this.copy())
         )
+
+    def pi_sql(self, expression: exp.Pi) -> str:
+        if self.SUPPORTS_PI or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.Acos(this=exp.Literal.number(-1)))
+
+    def _angle_conversion_sql(self, expression: exp.Degrees | exp.Radians, to_degrees: bool) -> str:
+        this = expression.this
+        if this is None or self.SUPPORTS_DEGREES_RADIANS or self._is_base_dialect():
+            return self.function_fallback_sql(expression)
+
+        lhs: exp.Expr = this.copy()
+        if isinstance(lhs, (exp.Binary, exp.Not, exp.Predicate)):
+            lhs = exp.paren(lhs, copy=False)
+
+        num: exp.Expr = exp.Literal.number("180.0") if to_degrees else exp.Pi()
+        den: exp.Expr = exp.Pi() if to_degrees else exp.Literal.number("180.0")
+        result: exp.Expr = exp.Mul(
+            this=lhs,
+            expression=exp.paren(exp.Div(this=num, expression=den, typed=True), copy=False),
+        )
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def degrees_sql(self, expression: exp.Degrees) -> str:
+        return self._angle_conversion_sql(expression, to_degrees=True)
+
+    def radians_sql(self, expression: exp.Radians) -> str:
+        return self._angle_conversion_sql(expression, to_degrees=False)
 
     def function_fallback_sql(self, expression: exp.Func) -> str:
         args = []
