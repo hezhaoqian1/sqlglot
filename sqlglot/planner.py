@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import math
 import typing as t
 
@@ -176,8 +177,19 @@ class Step:
         # intermediate computations of agg funcs eg x + 1 in SUM(x + 1)
         operands: dict[exp.Expr, str] = {}
         aggregations: dict[exp.Expr, None] = {}
+        group: exp.Group | None = expression.args.get("group")
+        having: exp.Having | None = expression.args.get("having")
+        used_agg_names: set[str] = {f"_g{i}" for i in range(len(group.expressions) if group else 0)}
+        agg_col_ids: set[int] = set()
         next_operand_name = name_sequence("_a_")
         next_agg_name = name_sequence("_agg_")
+
+        def alloc_agg_name(next_name: t.Callable[[], str]) -> str:
+            agg_name = next_name()
+            while agg_name in used_agg_names:
+                agg_name = next_name()
+            used_agg_names.add(agg_name)
+            return agg_name
 
         def extract_agg_operands(expression: exp.Expr) -> bool:
             agg_funcs = tuple(find_all_in_scope(expression, exp.AggFunc))
@@ -212,8 +224,9 @@ class Step:
 
             next_name = name_sequence(prefix) if prefix else next_agg_name
             for agg in roots:
-                agg_name = next_name()
+                agg_name = alloc_agg_name(next_name)
                 col = exp.column(agg_name, table_name, quoted=True)
+                agg_col_ids.add(id(col))
                 if agg is expression:
                     expression = col
                 else:
@@ -231,8 +244,19 @@ class Step:
             if not agg_roots:
                 projections.append(e)
             elif len(agg_roots) == 1 and agg_roots[0] is e.unalias():
-                projections.append(exp.column(e.alias_or_name, step.name, quoted=True))
-                extract_agg_operands(e)
+                out_name = e.alias_or_name
+                if out_name and out_name not in used_agg_names:
+                    used_agg_names.add(out_name)
+                    col = exp.column(out_name, step.name, quoted=True)
+                    agg_col_ids.add(id(col))
+                    projections.append(col)
+                    extract_agg_operands(e)
+                else:
+                    agg_name = alloc_agg_name(next_agg_name)
+                    col = exp.column(agg_name, step.name, quoted=True)
+                    agg_col_ids.add(id(col))
+                    projections.append(exp.alias_(col, out_name, quoted=True) if out_name else col)
+                    extract_agg_operands(exp.alias_(e.unalias(), agg_name, quoted=True))
             else:
                 projections.append(extract_aggs(e, step.name, agg_roots=agg_roots))
 
@@ -240,9 +264,6 @@ class Step:
 
         if where is not None:
             step.condition = where.this
-
-        group: exp.Group | None = expression.args.get("group")
-        having: exp.Having | None = expression.args.get("having")
 
         intermediate: dict[exp.Expr, str] = {}
         bare_names: dict[str, str | None] = {}
@@ -252,7 +273,11 @@ class Step:
         ) -> exp.Expr:
             replaced: set[int] = set()
 
-            for node in walk_in_scope(target, prune=lambda n: id(n) in replaced):
+            for node in walk_in_scope(
+                target, prune=lambda n: id(n) in replaced or id(n) in agg_col_ids
+            ):
+                if id(node) in agg_col_ids:
+                    continue
                 name = intermediate.get(node) or (
                     bare_names.get(node.name)
                     if allow_bare_name and isinstance(node, exp.Column) and not node.table
@@ -316,14 +341,40 @@ class Step:
             aggregate = None
 
         # Plan DISTINCT before ORDER BY, since Aggregate sorts by its own group key
+        distinct_output_exprs: dict[str, exp.Expr] = {}
         if isinstance(expression, exp.Select) and expression.args.get("distinct"):
             distinct = Aggregate()
             distinct.source = step.name
             distinct.name = step.name
-            distinct.group = {
-                e.alias_or_name: e.unalias() for e in projections or expression.expressions
-            }
-            projections = [exp.column(name, step.name, quoted=True) for name in distinct.group]
+            distinct_exprs = projections or expression.expressions
+            output_name_counts = Counter(e.alias_or_name for e in distinct_exprs)
+            reserved_distinct_names = {name for name in output_name_counts if name}
+            next_distinct_name = name_sequence("_d")
+            distinct.group = {}
+            distinct_projections: list[exp.Expr] = []
+            for e in distinct_exprs:
+                out_name = e.alias_or_name
+                unaliased = e.unalias()
+                if out_name:
+                    distinct_output_exprs[out_name] = unaliased
+                if (
+                    out_name
+                    and output_name_counts[out_name] == 1
+                    and out_name not in distinct.group
+                ):
+                    key = out_name
+                else:
+                    key = next_distinct_name()
+                    while key in reserved_distinct_names or key in distinct.group:
+                        key = next_distinct_name()
+                distinct.group[key] = unaliased
+                col = exp.column(key, step.name, quoted=True)
+                distinct_projections.append(
+                    col
+                    if key == out_name or not out_name
+                    else exp.alias_(col, out_name, quoted=True)
+                )
+            projections = distinct_projections
             distinct.add_dependency(step)
             step = distinct
         else:
@@ -341,6 +392,12 @@ class Step:
                 set_ops_and_aggs(aggregate)
 
             if distinct is not None:
+                used_distinct_names = (
+                    set(distinct.group)
+                    | set(distinct_output_exprs)
+                    | {agg.alias_or_name for agg in distinct.aggregations}
+                )
+                next_distinct_order_name = name_sequence("_o_")
                 for i, ordered in enumerate(order.expressions):
                     key = ordered.this
                     group_name = next((n for n, e in distinct.group.items() if e == key), None)
@@ -349,16 +406,22 @@ class Step:
                         continue
 
                     # a bare column is a reference to an output name
-                    if isinstance(key, exp.Column) and not key.table and key.name in distinct.group:
+                    if (
+                        isinstance(key, exp.Column)
+                        and not key.table
+                        and key.name in distinct_output_exprs
+                    ):
                         continue
 
                     key = key.copy()
                     for node in [
                         n
-                        for n in key.walk()
-                        if isinstance(n, exp.Column) and not n.table and n.name in distinct.group
+                        for n in walk_in_scope(key)
+                        if isinstance(n, exp.Column)
+                        and not n.table
+                        and n.name in distinct_output_exprs
                     ]:
-                        node.replace(distinct.group[node.name].copy())
+                        node.replace(distinct_output_exprs[node.name].copy())
 
                     # the key has no single value once DISTINCT collapses rows; follow
                     # duckdb/sqlite and take an arbitrary one
@@ -366,10 +429,14 @@ class Step:
                         distinct.operands += (alias(key, f"_a_{i}"),)
                         key = exp.column(f"_a_{i}", quoted=True)
 
+                    order_agg_name = next_distinct_order_name()
+                    while order_agg_name in used_distinct_names:
+                        order_agg_name = next_distinct_order_name()
+                    used_distinct_names.add(order_agg_name)
                     distinct.aggregations.append(
-                        exp.alias_(exp.First(this=key), f"_o_{i}", quoted=True)
+                        exp.alias_(exp.First(this=key), order_agg_name, quoted=True)
                     )
-                    ordered.this.replace(exp.column(f"_o_{i}", step.name, quoted=True))
+                    ordered.this.replace(exp.column(order_agg_name, step.name, quoted=True))
 
             sort = Sort()
             sort.name = step.name
