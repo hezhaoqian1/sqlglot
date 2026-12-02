@@ -171,6 +171,7 @@ class SQLiteGenerator(generator.Generator):
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_NANVL = False
     SET_OP_PARENTHESIZED_OPERANDS = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
@@ -1835,3 +1836,35 @@ class SQLiteGenerator(generator.Generator):
             )
 
         return super().mod_sql(expression)
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        arg: exp.Expr = this.copy()
+        if isinstance(arg, (exp.Connector, exp.Predicate, exp.Not)):
+            arg = exp.paren(arg, copy=False)
+        return self.sql(exp.case().when(arg.is_(exp.null()), exp.null()).else_(exp.false()))
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.In(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expressions=[
+                exp.Literal.number("1E999"),
+                exp.Neg(this=exp.Literal.number("1E999")),
+            ],
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def nanvl_sql(self, expression: exp.Nanvl) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        return self.sql(exp.case().when(exp.false(), expr.copy()).else_(this.copy()))

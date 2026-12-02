@@ -387,6 +387,7 @@ class SnowflakeGenerator(generator.Generator):
     SUPPORTS_MULTI_ARG_CHR = False
     SUPPORTS_ROUND_TRUNCATE_ARG = True
     SUPPORTS_CEIL_FLOOR_SCALE = True
+    SUPPORTS_NANVL = False
     DATE_TRUNC_SUPPORTS_ZONE = False
     MERGE_ALL_BY_NAME = True
     SINGLE_STRING_INTERVAL = True
@@ -1491,3 +1492,28 @@ class SnowflakeGenerator(generator.Generator):
                 negative_decimals_are_zero=expression.args.get("negative_decimals_are_zero"),
             )
         )
+
+    def isnan_sql(self, expression: exp.IsNan) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.EQ(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expression=exp.cast(exp.Literal.string("NaN"), exp.DType.DOUBLE, copy=False),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.In(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expressions=[
+                exp.cast(exp.Literal.string("inf"), exp.DType.DOUBLE, copy=False),
+                exp.cast(exp.Literal.string("-inf"), exp.DType.DOUBLE, copy=False),
+            ],
+        )
+        return self.sql(self._wrap_predicate(expression, result))

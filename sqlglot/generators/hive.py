@@ -688,3 +688,17 @@ class HiveGenerator(generator.Generator):
 
     def sub_sql(self, expression: exp.Sub) -> str:
         return date_arith_binary_sql(self, expression, "-", allow_date_diff=False)
+
+    def isinf_sql(self, expression: exp.IsInf) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.In(
+            this=exp.cast(this.copy(), exp.DType.DOUBLE, copy=False),
+            expressions=[
+                exp.cast(exp.Literal.string("Infinity"), exp.DType.DOUBLE, copy=False),
+                exp.cast(exp.Literal.string("-Infinity"), exp.DType.DOUBLE, copy=False),
+            ],
+        )
+        return self.sql(self._wrap_predicate(expression, result))

@@ -6262,6 +6262,14 @@ class Generator:
             result = exp.paren(result, copy=False)
         return self.sql(result)
 
+    def _wrap_predicate(self, expression: exp.Expr, result: exp.Expr) -> exp.Expr:
+        parent = expression.parent
+        if isinstance(parent, (exp.Unary, exp.Binary, exp.Predicate)) and not isinstance(
+            parent, (exp.Paren, exp.And, exp.Or)
+        ):
+            return exp.paren(result, copy=False)
+        return result
+
     def nanvl_sql(self, expression: exp.Nanvl) -> str:
         this = expression.this
         expr = expression.expression
