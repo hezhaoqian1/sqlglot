@@ -5,6 +5,7 @@ from functools import reduce
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     any_value_to_max_sql,
+    date_arith_binary_sql,
     date_delta_sql,
     datestrtodate_sql,
     generatedasidentitycolumnconstraint_sql,
@@ -1070,3 +1071,9 @@ class TSQLGenerator(generator.Generator):
                 negative_decimals_are_zero=expression.args.get("negative_decimals_are_zero"),
             )
         )
+
+    def add_sql(self, expression: exp.Add) -> str:
+        return date_arith_binary_sql(self, expression, "+")
+
+    def sub_sql(self, expression: exp.Sub) -> str:
+        return date_arith_binary_sql(self, expression, "-")
