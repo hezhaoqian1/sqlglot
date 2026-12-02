@@ -8,6 +8,7 @@ from sqlglot.parsers.dax import DAXParser
 
 class DAX(Dialect):
     DPIPE_IS_STRING_CONCAT = False
+    LOG_BASE_FIRST = False
 
     Generator = DAXGenerator
 

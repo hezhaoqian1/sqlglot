@@ -257,6 +257,7 @@ class HiveGenerator(generator.Generator):
     PAD_FILL_PATTERN_IS_REQUIRED = True
     SUPPORTS_MEDIAN = False
     SUPPORTS_PMOD = True
+    HALF_EVEN_ROUND_NAME: str | None = "BROUND"
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
     ALTER_SET_TYPE = ""

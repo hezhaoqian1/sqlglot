@@ -209,6 +209,8 @@ class ClickHouseGenerator(generator.Generator):
     SET_OP_LIMITS = True
     ARRAY_SIZE_NAME = "LENGTH"
     VARIANCE_NAME = "varSamp"
+    HALF_EVEN_ROUND_NAME: str | None = "roundBankers"
+    SUPPORTS_CEIL_FLOOR_SCALE = True
     WRAP_DERIVED_VALUES = False
     AUTO_REFRESH_BARE_INTERVALS = True
     SUPPORTS_PREWHERE = True

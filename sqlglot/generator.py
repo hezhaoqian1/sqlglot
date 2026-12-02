@@ -639,6 +639,15 @@ class Generator:
     # Whether PMOD(dividend, divisor) with floored sign-of-divisor semantics is supported natively
     SUPPORTS_PMOD = False
 
+    # Native function name for half-to-even (banker's) rounding, e.g. BROUND or roundBankers
+    HALF_EVEN_ROUND_NAME: str | None = None
+
+    # Whether ROUND() natively accepts a 3rd rounding/truncation mode argument
+    SUPPORTS_ROUND_TRUNCATE_ARG = False
+
+    # Whether FLOOR(x, scale) / CEIL(x, scale) natively accepts a 2nd scale argument
+    SUPPORTS_CEIL_FLOOR_SCALE = False
+
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
 
@@ -5692,11 +5701,46 @@ class Generator:
                     false=decimals.copy(),
                 )
 
+        truncate = expression.args.get("truncate")
+        func_name = self.function_name(expression)
+        if (
+            truncate is not None
+            and not self.SUPPORTS_ROUND_TRUNCATE_ARG
+            and not self._is_base_dialect()
+        ):
+            unwrapped: exp.Expr | None = truncate
+            has_neg = False
+            while True:
+                if isinstance(unwrapped, exp.Paren):
+                    unwrapped = unwrapped.this
+                elif isinstance(unwrapped, exp.Neg):
+                    has_neg = True
+                    unwrapped = unwrapped.this
+                else:
+                    break
+            mode = (
+                unwrapped.name.upper()
+                if unwrapped is not None and not has_neg and unwrapped.is_string
+                else None
+            )
+            if mode in ("ROUND_HALF_EVEN", "HALF_TO_EVEN") and self.HALF_EVEN_ROUND_NAME:
+                func_name = self.HALF_EVEN_ROUND_NAME
+            else:
+                is_default_mode = mode in (
+                    "ROUND_HALF_AWAY_FROM_ZERO",
+                    "HALF_AWAY_FROM_ZERO",
+                ) or (unwrapped is not None and unwrapped.is_int and int(unwrapped.to_py()) == 0)
+                if not is_default_mode:
+                    self.unsupported(
+                        f"{self.dialect.__class__.__name__} ROUND does not support custom rounding or truncation modes."
+                    )
+            truncate = None
+
         return self.func(
-            self.function_name(expression),
+            func_name,
             expression.this,
             decimals,
-            expression.args.get("truncate"),
+            truncate,
         )
 
     def use_sql(self, expression: exp.Use) -> str:
@@ -5767,12 +5811,73 @@ class Generator:
 
         return "".join(sqls)
 
+    def _is_base_dialect(self) -> bool:
+        cls = type(self.dialect)
+        return cls.__name__ == "Dialect" and cls.__module__ == "sqlglot.dialects.dialect"
+
+    def _ceil_floor_power_base(self) -> exp.Expr:
+        return exp.Literal.number("10.0")
+
     def ceil_floor(self, expression: exp.Ceil | exp.Floor) -> str:
         to_clause = self.sql(expression, "to")
         if to_clause:
             return f"{expression.sql_name()}({self.sql(expression, 'this')} TO {to_clause})"
 
-        return self.function_fallback_sql(expression)
+        decimals = expression.args.get("decimals")
+        this = expression.this
+        if (
+            decimals is None
+            or this is None
+            or self.SUPPORTS_CEIL_FLOOR_SCALE
+            or self._is_base_dialect()
+        ):
+            return self.function_fallback_sql(expression)
+
+        sign = 1
+        cur: exp.Expr | None = decimals
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+
+        scale_int: int | None = None
+        if cur is not None and cur.is_int:
+            scale_int = sign * int(cur.to_py())
+
+        if scale_int == 0:
+            return self.sql(type(expression)(this=this.copy()))
+
+        wrap = (exp.Binary, exp.Not, exp.Predicate)
+        lhs = exp.paren(this.copy(), copy=False) if isinstance(this, wrap) else this.copy()
+
+        if scale_int is not None and 1 <= abs(scale_int) <= 18:
+            factor: exp.Expr = exp.Literal.number(f"{10 ** abs(scale_int)}.0")
+            if scale_int > 0:
+                rounded: exp.Expr = type(expression)(this=exp.Mul(this=lhs, expression=factor))
+                result: exp.Expr = exp.Div(this=rounded, expression=factor.copy(), typed=True)
+            else:
+                rounded = type(expression)(this=exp.Div(this=lhs, expression=factor, typed=True))
+                result = exp.Mul(this=rounded, expression=factor.copy())
+        else:
+            exp_arg = (
+                exp.paren(decimals.copy(), copy=False)
+                if isinstance(decimals, wrap)
+                else decimals.copy()
+            )
+            factor_expr = exp.Pow(this=self._ceil_floor_power_base(), expression=exp_arg)
+            rounded = type(expression)(this=exp.Mul(this=lhs, expression=factor_expr))
+            result = exp.Div(this=rounded, expression=factor_expr.copy(), typed=True)
+
+        if isinstance(
+            expression.parent,
+            (exp.Mul, exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.Unary),
+        ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
 
     def function_fallback_sql(self, expression: exp.Func) -> str:
         args = []

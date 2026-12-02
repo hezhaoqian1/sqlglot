@@ -428,6 +428,7 @@ class BigQueryGenerator(generator.Generator):
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
     SUPPORTS_MULTI_ARG_CHR = False
+    SUPPORTS_ROUND_TRUNCATE_ARG = True
     INTERVAL_ALLOWS_PLURAL_FORM = False
     JOIN_HINTS = False
     QUERY_HINTS = False

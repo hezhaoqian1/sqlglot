@@ -154,6 +154,7 @@ class TSQLGenerator(generator.Generator):
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
     SUPPORTS_MULTI_ARG_CHR = False
+    SUPPORTS_ROUND_TRUNCATE_ARG = True
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -229,12 +230,15 @@ class TSQLGenerator(generator.Generator):
     }
 
     TRANSFORMS = {
-        **{k: v for k, v in generator.Generator.TRANSFORMS.items() if k != exp.ReturnsProperty},
+        **{
+            k: v
+            for k, v in generator.Generator.TRANSFORMS.items()
+            if k not in (exp.Ceil, exp.ReturnsProperty)
+        },
         exp.AnyValue: any_value_to_max_sql,
         exp.Atan2: rename_func("ATN2"),
         exp.ArrayToString: rename_func("STRING_AGG"),
         exp.AutoIncrementColumnConstraint: lambda *_: "IDENTITY",
-        exp.Ceil: rename_func("CEILING"),
         exp.Chr: lambda self, e: self.chr_sql(e, "CHAR"),
         exp.DateAdd: date_delta_sql("DATEADD"),
         exp.DatetimeAdd: date_delta_sql("DATEADD"),
@@ -1109,3 +1113,15 @@ class TSQLGenerator(generator.Generator):
 
     def sub_sql(self, expression: exp.Sub) -> str:
         return date_arith_binary_sql(self, expression, "-")
+
+    def _ceil_floor_power_base(self) -> exp.Expr:
+        return exp.cast(exp.Literal.number(10), exp.DType.DOUBLE)
+
+    def ceil_sql(self, expression: exp.Ceil) -> str:
+        if (
+            expression.args.get("decimals") is not None
+            and expression.this is not None
+            and not expression.args.get("to")
+        ):
+            return self.ceil_floor(expression)
+        return self.func("CEILING", expression.this)
