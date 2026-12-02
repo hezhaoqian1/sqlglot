@@ -6,6 +6,7 @@ from collections import deque
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
+    binary_from_function,
     build_array_lambda_func,
     build_date_delta,
     build_formatted_time,
@@ -324,6 +325,7 @@ class ClickHouseParser(parser.Parser):
         "ARRAYSORT": _build_array_sort("arraySort", asc=True),
         "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
         "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
+        "BITXOR": binary_from_function(exp.BitwiseXor),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,
         "COUNTIF": _build_count_if,

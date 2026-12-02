@@ -352,6 +352,34 @@ class SQLiteGenerator(generator.Generator):
         # Keep 53 bits so even the largest draw is exactly representable and strictly below 1 after division.
         return f"(CAST({random} & 9007199254740991 AS REAL) / 9007199254740992)"
 
+    @unsupported_args("padside")
+    def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+        this = expression.this
+        rhs = expression.expression
+        if this is None or rhs is None:
+            return self.binary(expression, "^")
+
+        lhs: exp.Expr = this.copy()
+        if isinstance(lhs, (exp.Binary, exp.Not, exp.Predicate)):
+            lhs = exp.paren(lhs, copy=False)
+
+        right: exp.Expr = rhs.copy()
+        if isinstance(right, (exp.Binary, exp.Not, exp.Predicate)):
+            right = exp.paren(right, copy=False)
+
+        result: exp.Expr = exp.BitwiseAnd(
+            this=exp.paren(exp.BitwiseOr(this=lhs, expression=right), copy=False),
+            expression=exp.BitwiseNot(
+                this=exp.paren(exp.BitwiseAnd(this=lhs.copy(), expression=right.copy()), copy=False)
+            ),
+        )
+        parent = expression.parent
+        if isinstance(parent, (exp.Unary, exp.Binary)) and not isinstance(
+            parent, (exp.Paren, exp.Predicate, exp.Connector)
+        ):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
     def bitwiseandagg_sql(self, expression: exp.BitwiseAndAgg) -> str:
         self.unsupported("BITWISE_AND aggregation is not supported in SQLite")
         return self.function_fallback_sql(expression)

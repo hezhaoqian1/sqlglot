@@ -984,3 +984,7 @@ class ClickHouseGenerator(generator.Generator):
             return self.func("positiveModulo", this, divisor)
 
         return super().pmod_sql(expression)
+
+    @unsupported_args("padside")
+    def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+        return self.func("bitXor", expression.this, expression.expression)
