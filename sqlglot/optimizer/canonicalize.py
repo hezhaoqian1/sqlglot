@@ -112,13 +112,17 @@ def add_text_to_concat(node: exp.Expr) -> exp.Expr:
 def replace_date_funcs(node: exp.Expr, dialect: DialectType) -> exp.Expr:
     if (
         isinstance(node, (exp.Date, exp.TsOrDsToDate))
+        and node.this is not None
         and not node.expressions
         and not node.args.get("zone")
+        and not node.args.get("format")
+        and not node.args.get("safe")
+        and not node.args.get("default_date")
         and node.this.is_string
         and is_iso_date(node.this.name)
     ):
         return exp.cast(node.this, to=exp.DType.DATE)
-    if isinstance(node, exp.Timestamp) and not node.args.get("zone"):
+    if isinstance(node, exp.Timestamp) and node.this is not None and not node.args.get("zone"):
         if not node.type:
             from sqlglot.optimizer.annotate_types import annotate_types
 
@@ -147,6 +151,19 @@ def coerce_type(node: exp.Expr, promote_to_inferred_datetime_type: bool) -> exp.
 
 _FLOAT_LITERAL_DIALECTS = frozenset({"BigQuery", "ClickHouse", "SQLite"})
 _SCIENTIFIC_EXACT_DIALECTS = frozenset({"Postgres", "Oracle"})
+# Scalar types whose unparameterized form implies dialect-specific default precision/scale/length
+# (e.g. DuckDB DECIMAL -> DECIMAL(18, 3), Postgres/MySQL/Snowflake/T-SQL CHAR -> CHAR(1)).
+_DEFAULT_PARAMETERIZED_TYPES = frozenset(
+    {
+        exp.DType.DECIMAL,
+        exp.DType.BIGDECIMAL,
+        exp.DType.UDECIMAL,
+        exp.DType.CHAR,
+        exp.DType.NCHAR,
+        exp.DType.BPCHAR,
+        exp.DType.BINARY,
+    }
+)
 
 
 def _exact_decimal_literal_mode(dialect: Dialect) -> tuple[bool, bool]:
@@ -234,10 +251,22 @@ def remove_redundant_casts(
 ) -> exp.Expr:
     if (
         isinstance(expression, exp.Cast)
+        and expression.this is not None
+        and not expression.args.get("format")
+        and not expression.args.get("action")
+        and not expression.args.get("default")
         and expression.this.type
         and expression.to == expression.this.type
         and not (is_positional_ordinal_slot(expression) and is_positional_literal(expression.this))
     ):
+        # An unparameterized CAST to a default-parameterized type (e.g. CAST(x AS DECIMAL) or
+        # CAST(x AS CHAR)) imposes a dialect default precision/scale/length; only strip it when
+        # the inner expression is already an identical unparameterized CAST.
+        if not expression.to.expressions and expression.to.this in _DEFAULT_PARAMETERIZED_TYPES:
+            inner = expression.this.unnest()
+            if not (isinstance(inner, exp.Cast) and inner.to == expression.to):
+                return expression
+
         # Fixed-point decimal literals (e.g. 0.1) are annotated as DOUBLE by default, but concrete
         # exact-decimal dialects parse them as DECIMAL; stripping CAST(0.1 AS DOUBLE) changes
         # IEEE-754 float semantics to exact decimal arithmetic.
@@ -255,6 +284,12 @@ def remove_redundant_casts(
 
     if (
         isinstance(expression, (exp.Date, exp.TsOrDsToDate))
+        and expression.this is not None
+        and not expression.expressions
+        and not expression.args.get("zone")
+        and not expression.args.get("format")
+        and not expression.args.get("safe")
+        and not expression.args.get("default_date")
         and expression.this.type
         and expression.this.type.this == exp.DType.DATE
         and not expression.this.type.expressions
