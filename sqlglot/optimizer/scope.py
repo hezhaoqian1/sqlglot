@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import logging
 import typing as t
-from collections import defaultdict
+from collections import defaultdict, deque
 from enum import Enum, auto
 
 from sqlglot import exp
@@ -555,11 +555,18 @@ class Scope:
                 column
                 for scope in itertools.chain(
                     self.subquery_scopes,
-                    self.udtf_scopes,
                     (dts for dts in self.derived_table_scopes if dts.can_be_correlated),
                 )
                 for column in scope.external_columns
             ]
+            for udtf_scope in self.udtf_scopes:
+                for column in udtf_scope.external_columns:
+                    table = column.text("catalog") or column.text("db") or column.text("table")
+                    if not table or (
+                        table in udtf_scope.lateral_sources
+                        and table not in self.semi_or_anti_join_tables
+                    ):
+                        external_columns.append(column)
 
             expr = self.expression
             named_selects = set(expr.named_selects) if isinstance(expr, exp.Query) else set()
@@ -697,10 +704,31 @@ class Scope:
             list[exp.Column]: Column instances that don't reference sources in the current scope.
         """
         if self._external_columns is None:
+            # Correlated CTEs cannot see this scope's own FROM/JOIN sources, and UDTFs/LATERALs
+            # can only see their preceding non-semi `lateral_sources`, so any other external
+            # columns propagate directly out past this scope's local sources.
+            bypass_external_columns = [
+                column
+                for cte_scope in self.cte_scopes
+                if cte_scope.can_be_correlated
+                for column in cte_scope.external_columns
+            ]
+            for udtf_scope in self.udtf_scopes:
+                if udtf_scope.can_be_correlated:
+                    for column in udtf_scope.external_columns:
+                        table = column.text("catalog") or column.text("db") or column.text("table")
+                        if table and (
+                            table not in udtf_scope.lateral_sources
+                            or table in self.semi_or_anti_join_tables
+                        ):
+                            bypass_external_columns.append(column)
             if isinstance(self.expression, exp.SetOperation):
                 left, right = self.set_operation_scopes
                 self._external_columns = (
-                    left.external_columns + right.external_columns + self.columns
+                    left.external_columns
+                    + right.external_columns
+                    + self.columns
+                    + bypass_external_columns
                 )
             else:
                 local_source_names = {name for name, _ in self.references}
@@ -710,6 +738,8 @@ class Scope:
                     if c.text("table") not in local_source_names
                     and c.text("table") not in self.semi_or_anti_join_tables
                 ]
+                if bypass_external_columns:
+                    self._external_columns.extend(bypass_external_columns)
 
         return self._external_columns
 
@@ -1196,7 +1226,9 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
     expressions.extend(scope.expression.args.get("laterals") or [])
 
-    for expression in expressions:
+    pending = deque(expressions)
+    while pending:
+        expression = pending.popleft()
         if isinstance(expression, exp.Final):
             expression = expression.this
         if isinstance(expression, exp.Table):
@@ -1217,7 +1249,9 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
             # Make sure to not include the joins twice
             if expression is not scope.expression:
-                _extend_join_targets(expressions, expression.args.get("joins"))
+                nested_joins: list[exp.Expr] = []
+                _extend_join_targets(nested_joins, expression.args.get("joins"))
+                pending.extendleft(reversed(nested_joins))
 
             continue
 
@@ -1237,12 +1271,15 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             scopes = scope.derived_table_scopes
             if node is not scope.expression:
                 # The scope expression's own joins were already added above
-                _extend_join_targets(expressions, node.args.get("joins"))
+                nested_joins = []
+                _extend_join_targets(nested_joins, node.args.get("joins"))
+                pending.extendleft(reversed(nested_joins))
         else:
-            # Makes sure we check for possible sources in nested table constructs
-            expressions.append(node.this)
+            # Makes sure we check for possible sources in nested table constructs in textual order
+            nested: list[exp.Expr] = [node.this]
             if node is not scope.expression:
-                _extend_join_targets(expressions, node.args.get("joins"))
+                _extend_join_targets(nested, node.args.get("joins"))
+            pending.extendleft(reversed(nested))
             continue
 
         child_scope: Scope | None = None

@@ -612,14 +612,37 @@ def _expand_alias_refs(
 
             if alias_expr:
                 # An aggregate alias must not be expanded into a GROUP BY or another (non-window) aggregate.
+                # A window alias must not be expanded into WHERE, GROUP BY, HAVING, an aggregate, or another window.
                 skip_replace = bool(
-                    find_in_scope(alias_expr, exp.AggFunc)
-                    and (
-                        is_group_by
-                        or (
-                            column.find_ancestor(exp.AggFunc)
-                            and not isinstance(
-                                column.find_ancestor(exp.Window, exp.Select), exp.Window
+                    (
+                        find_in_scope(alias_expr, exp.AggFunc)
+                        and (
+                            is_group_by
+                            or (
+                                isinstance(
+                                    column.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc
+                                )
+                                and not isinstance(
+                                    column.find_ancestor(exp.Window, exp.Select), exp.Window
+                                )
+                            )
+                        )
+                    )
+                    or (
+                        find_in_scope(alias_expr, exp.Window)
+                        and (
+                            is_group_by
+                            or is_having
+                            or isinstance(node, (exp.Where, exp.Window))
+                            or isinstance(
+                                column.find_ancestor(
+                                    exp.AggFunc,
+                                    exp.Filter,
+                                    exp.WithinGroup,
+                                    exp.Window,
+                                    exp.Select,
+                                ),
+                                (exp.AggFunc, exp.Filter, exp.WithinGroup, exp.Window),
                             )
                         )
                     )
@@ -764,6 +787,9 @@ def _expand_alias_refs(
 
     replace_columns(expression.args.get("where"))
     replace_columns(expression.args.get("group"), literal_index=True)
+
+    for window in expression.args.get("windows") or ():
+        replace_columns(window)
 
     if (
         (having := expression.args.get("having"))
@@ -1058,6 +1084,13 @@ def _enclosing_join_on(node: exp.Expr, scope: Scope) -> exp.Join | None:
 
 def _get_source_alias_columns(scope: Scope, table_name: str) -> list[str]:
     node: exp.Expr | Scope | None = (scope.selected_sources.get(table_name) or (None, None))[0]
+    if node is None and table_name in scope.lateral_sources:
+        cur = scope
+        while cur.parent and table_name in cur.lateral_sources:
+            cur = cur.parent
+            if parent_selected := cur.selected_sources.get(table_name):
+                node = parent_selected[0]
+                break
     if node is None:
         node = scope.sources.get(table_name)
     if isinstance(node, Scope):
@@ -1075,9 +1108,15 @@ def _lookup_source_in_scope(
         if table_name in cur.sources:
             return cur.sources[table_name], _get_source_alias_columns(cur, table_name)
         if table_name in cur.lateral_sources:
-            alias_cols = _get_source_alias_columns(cur.parent, table_name) if cur.parent else []
-            return cur.lateral_sources[table_name], alias_cols
-        cur = cur.parent if (cur.can_be_correlated or cur.is_udtf) else None
+            return cur.lateral_sources[table_name], _get_source_alias_columns(cur, table_name)
+        if not (cur.can_be_correlated or cur.is_udtf):
+            break
+        if cur.is_cte or cur.is_udtf:
+            while cur is not None and (cur.is_cte or cur.is_udtf):
+                cur = cur.parent
+            cur = cur.parent if cur is not None else None
+        else:
+            cur = cur.parent
     return None, []
 
 
@@ -1374,8 +1413,11 @@ def _iter_outer_visible_sources(
         semi_anti = scope.parent.semi_or_anti_join_tables
         yield scope.parent, {name for name in scope.lateral_sources if name not in semi_anti}
         cur = scope.parent if scope.can_be_correlated else None
-    while cur and cur.can_be_correlated and cur.parent:
-        parent = cur.parent
+    while cur and cur.can_be_correlated and (parent := cur.parent):
+        if cur.is_cte:
+            while cur and cur.is_cte:
+                cur = cur.parent if cur.can_be_correlated else None
+            continue
         if parent.is_udtf:
             host = parent.parent
             if host:
@@ -1384,7 +1426,7 @@ def _iter_outer_visible_sources(
             cur = host if parent.can_be_correlated else None
             continue
 
-        join = _enclosing_join_on(cur.expression, parent) if cur.is_subquery else None
+        join = _enclosing_join_on(cur.expression, parent)
         if join is not None:
             parent_resolver = Resolver(parent, resolver.schema)
             yield (
@@ -1870,7 +1912,26 @@ def _get_shadowing_sources(
     shadowing: set[str] = set()
     while column_scope is not None and column_scope is not scope:
         shadowing.update(_scope_source_names(column_scope))
-        column_scope = column_scope.parent
+        if column_scope.is_cte or column_scope.is_udtf:
+            while (
+                column_scope is not None
+                and column_scope is not scope
+                and (column_scope.is_cte or column_scope.is_udtf)
+            ):
+                if column_scope.is_udtf:
+                    parent_semi_anti = (
+                        column_scope.parent.semi_or_anti_join_tables if column_scope.parent else ()
+                    )
+                    shadowing.update(
+                        name
+                        for name in column_scope.lateral_sources
+                        if name and name not in parent_semi_anti
+                    )
+                column_scope = column_scope.parent
+            if column_scope is not None and column_scope is not scope:
+                column_scope = column_scope.parent
+        else:
+            column_scope = column_scope.parent
     return shadowing
 
 
@@ -1886,14 +1947,20 @@ def _resolve_outer_column(
 
     for outer_resolver in resolver.outer_resolvers():
         source_columns = outer_resolver._get_all_source_columns()
-        # A LATERAL's scope already holds the preceding sources it can reference.
-        if scope.is_subquery:
-            join = scope.expression.find_ancestor(exp.Join, exp.Select)
-            if (
-                isinstance(join, exp.Join)
-                and join.find_ancestor(exp.Select) is outer_resolver.scope.expression
-            ):
+        if scope.is_subquery or scope.is_cte or scope.is_udtf:
+            if (join := _enclosing_join_on(scope.expression, outer_resolver.scope)) is not None:
                 source_columns = outer_resolver._get_available_source_columns(join, join_group=True)
+            elif (
+                scope.is_subquery
+                and isinstance(
+                    join_ancestor := scope.expression.find_ancestor(exp.Join, exp.Select),
+                    exp.Join,
+                )
+                and join_ancestor.find_ancestor(exp.Select) is outer_resolver.scope.expression
+            ):
+                source_columns = outer_resolver._get_available_source_columns(
+                    join_ancestor, join_group=True, exclude_join=True
+                )
 
             if any(column_name in columns for columns in source_columns.values()):
                 table = outer_resolver.get_table(column, source_columns)
@@ -1991,7 +2058,7 @@ def _has_outer_table_source(column: exp.Column, resolver: Resolver) -> bool:
     scope = resolver.scope
     for outer_resolver in resolver.outer_resolvers():
         outer_scope = outer_resolver.scope
-        if scope.is_subquery:
+        if scope.is_subquery or scope.is_cte or scope.is_udtf:
             if outer_scope.is_udtf:
                 parent_semi_anti = (
                     outer_scope.parent.semi_or_anti_join_tables if outer_scope.parent else ()

@@ -86,8 +86,15 @@ class Resolver:
                     break
 
         if not table_name and tvf_table is not None and self.scope.lateral_sources:
+            parent_semi_anti = (
+                self.scope.parent.semi_or_anti_join_tables
+                if self.scope.is_udtf and self.scope.parent
+                else ()
+            )
             lateral_columns = {
-                name: self.get_source_columns(name) for name in self.scope.lateral_sources
+                name: self.get_source_columns(name)
+                for name in self.scope.lateral_sources
+                if name not in parent_semi_anti
             }
             table_name = self._get_table_name_from_sources(column_name, lateral_columns)
 
@@ -117,28 +124,59 @@ class Resolver:
         if not table_name:
             return None
 
-        if table_name not in self.scope.selected_sources:
+        node = self._get_source_node(table_name)
+        if not isinstance(node, exp.Expr):
             return exp.to_identifier(table_name)
-
-        node: exp.Expr = self.scope.selected_sources[table_name][0]
 
         if isinstance(node, exp.Query):
             while node and node.alias != table_name and node.parent:
                 node = node.parent
 
         node_alias = node.args.get("alias")
-        if node_alias:
+        if node_alias and node_alias.this:
             return exp.to_identifier(node_alias.this)
 
         return exp.to_identifier(table_name)
+
+    def _get_source_node(self, name: str) -> exp.Expr | Scope | None:
+        selected = self.scope.selected_sources.get(name)
+        if selected is not None:
+            return selected[0]
+
+        if name in self.scope.lateral_sources:
+            cur = self.scope
+            while cur.parent and name in cur.lateral_sources:
+                cur = cur.parent
+                if parent_selected := cur.selected_sources.get(name):
+                    return parent_selected[0]
+            if isinstance(lat_source := self.scope.lateral_sources.get(name), exp.Expr):
+                return lat_source
+
+        if name in self.scope.semi_or_anti_join_tables:
+            # SEMI/ANTI sources are not selected, but their column alias lists still apply.
+            if self._source_nodes is None:
+                self._source_nodes = dict(self.scope.references)
+            return self._source_nodes.get(name)
+
+        return None
 
     def outer_resolvers(self) -> list[Resolver]:
         """Resolvers for the outer scopes a correlated subquery can reference, innermost first."""
         if self._outer_resolvers is None:
             self._outer_resolvers = []
-            scope = self.scope
-            while scope.can_be_correlated and scope.parent:
-                scope = scope.parent
+            scope: Scope | None = self.scope
+            while scope and scope.can_be_correlated and scope.parent:
+                # A CTE cannot see its owning query's FROM/JOIN sources, and a UDTF/LATERAL
+                # already carries its preceding sibling sources in `lateral_sources` (it cannot
+                # see itself or later siblings in its parent). Skip straight to the outer scope.
+                while scope.is_cte or scope.is_udtf:
+                    scope = scope.parent
+                    if not (scope and scope.can_be_correlated and scope.parent):
+                        return self._outer_resolvers
+                parent = scope.parent
+                if not parent:
+                    break
+                scope = parent
                 self._outer_resolvers.append(Resolver(scope, self.schema))
         return self._outer_resolvers
 
@@ -227,10 +265,11 @@ class Resolver:
         """Resolve the source columns for a given source `name`."""
         cache_key = (name, only_visible)
         if cache_key not in self._get_source_columns_cache:
-            if name not in self.scope.sources:
+            source = self.scope.sources.get(name)
+            if source is None:
+                source = self.scope.lateral_sources.get(name)
+            if source is None:
                 raise OptimizeError(f"Unknown table: {name}")
-
-            source = self.scope.sources[name]
 
             # A pivoted CTE reference is stored as an exp.Table in the scope sources (see
             # _traverse_tables in scope.py), but the underlying CTE Scope still holds the
@@ -299,12 +338,7 @@ class Resolver:
                 else:
                     columns = selectable.named_selects
 
-            node, _ = self.scope.selected_sources.get(name) or (None, None)
-            if node is None and name in self.scope.semi_or_anti_join_tables:
-                # SEMI/ANTI sources are not selected, but their column alias lists still apply.
-                if self._source_nodes is None:
-                    self._source_nodes = dict(self.scope.references)
-                node = self._source_nodes.get(name)
+            node = self._get_source_node(name)
 
             if isinstance(node, Scope):
                 column_aliases = node.expression.alias_column_names
@@ -327,10 +361,20 @@ class Resolver:
 
     def _get_all_source_columns(self) -> dict[str, Sequence[str]]:
         if self._source_columns is None:
+            parent_semi_anti = (
+                self.scope.parent.semi_or_anti_join_tables
+                if self.scope.is_udtf and self.scope.parent
+                else ()
+            )
             self._source_columns = {
                 source_name: self.get_source_columns(source_name)
-                for source_name, source in itertools.chain(
-                    self.scope.selected_sources.items(), self.scope.lateral_sources.items()
+                for source_name, _ in itertools.chain(
+                    self.scope.selected_sources.items(),
+                    (
+                        item
+                        for item in self.scope.lateral_sources.items()
+                        if item[0] not in parent_semi_anti
+                    ),
                 )
             }
         return self._source_columns
@@ -375,6 +419,24 @@ class Resolver:
             return None
 
         join_ancestor = column.find_ancestor(exp.Join, exp.Select)
+        if (
+            isinstance(join_ancestor, exp.Join)
+            and join_ancestor.find_ancestor(exp.Select) is not self.scope.expression
+        ) or (
+            not isinstance(join_ancestor, exp.Join) and join_ancestor is not self.scope.expression
+        ):
+            cur: exp.Expr | None = join_ancestor
+            join_ancestor = None
+            while cur is not None and cur is not self.scope.expression:
+                parent = cur.parent
+                if (
+                    isinstance(parent, exp.Join)
+                    and cur.arg_key == "on"
+                    and parent.find_ancestor(exp.Select) is self.scope.expression
+                ):
+                    join_ancestor = parent
+                    break
+                cur = parent
 
         if isinstance(join_ancestor, exp.Join):
             join_name = join_ancestor.alias_or_name
