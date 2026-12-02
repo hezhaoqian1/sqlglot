@@ -6,7 +6,7 @@ from sqlglot import exp, planner, tokens
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ExecuteError
 from sqlglot.executor.context import Context
-from sqlglot.executor.env import ENV
+from sqlglot.executor.env import ENV, sortable
 from sqlglot.executor.table import RowReader, Table
 from sqlglot.generators.python import PythonGenerator
 from sqlglot.optimizer.scope import build_scope
@@ -45,26 +45,48 @@ class PythonExecutor:
         while queue:
             node = queue.pop()
             try:
-                context = self.context(
-                    {
-                        name: table
-                        for dep in node.dependencies
-                        for name, table in contexts[dep].tables.items()
-                    }
-                )
-
-                if isinstance(node, planner.Scan):
-                    contexts[node] = self.scan(node, context)
-                elif isinstance(node, planner.Aggregate):
-                    contexts[node] = self.aggregate(node, context)
-                elif isinstance(node, planner.Join):
-                    contexts[node] = self.join(node, context)
-                elif isinstance(node, planner.Sort):
-                    contexts[node] = self.sort(node, context)
-                elif isinstance(node, planner.SetOperation):
-                    contexts[node] = self.set_operation(node, context)
+                if isinstance(node, planner.SetOperation):
+                    left_table = (
+                        contexts[node.left_step].tables[node.left_step.name]
+                        if node.left_step is not None
+                        else None
+                    )
+                    right_table = (
+                        contexts[node.right_step].tables[node.right_step.name]
+                        if node.right_step is not None
+                        else None
+                    )
+                    context = (
+                        self.context({})
+                        if left_table is not None and right_table is not None
+                        else self.context(
+                            {
+                                name: table
+                                for dep in node.dependencies
+                                for name, table in contexts[dep].tables.items()
+                            }
+                        )
+                    )
+                    contexts[node] = self.set_operation(node, context, left_table, right_table)
                 else:
-                    raise NotImplementedError
+                    context = self.context(
+                        {
+                            name: table
+                            for dep in node.dependencies
+                            for name, table in contexts[dep].tables.items()
+                        }
+                    )
+
+                    if isinstance(node, planner.Scan):
+                        contexts[node] = self.scan(node, context)
+                    elif isinstance(node, planner.Aggregate):
+                        contexts[node] = self.aggregate(node, context)
+                    elif isinstance(node, planner.Join):
+                        contexts[node] = self.join(node, context)
+                    elif isinstance(node, planner.Sort):
+                        contexts[node] = self.sort(node, context)
+                    else:
+                        raise NotImplementedError
 
                 if node.offset:
                     table = contexts[node].tables[node.name]
@@ -280,19 +302,32 @@ class PythonExecutor:
         column_ranges = {source: range(0, len(source_table.columns))}
 
         for name, join in step.joins.items():
+            kind = join.get("kind") or ""
+            side = join.get("side") or ""
+            is_semi_or_anti = kind in ("SEMI", "ANTI")
+            if is_semi_or_anti and side not in ("", "LEFT"):
+                raise ExecuteError(f"Unsupported join type: {side} {kind}")
+
             table = context.tables[name]
             start = max(r.stop for r in column_ranges.values())
-            column_ranges[name] = range(start, len(table.columns) + start)
+            if is_semi_or_anti:
+                cond_column_ranges = {
+                    **column_ranges,
+                    name: range(start, len(table.columns) + start),
+                }
+            else:
+                column_ranges[name] = range(start, len(table.columns) + start)
+                cond_column_ranges = column_ranges
             join_context = self.context({name: table})
             condition = self.generate(join["condition"])
             condition_context = (
                 self.context(
                     {
-                        name: Table(
+                        col_name: Table(
                             source_context.columns + join_context.columns,
                             column_range=column_range,
                         )
-                        for name, column_range in column_ranges.items()
+                        for col_name, column_range in cond_column_ranges.items()
                     }
                 )
                 if condition
@@ -310,8 +345,8 @@ class PythonExecutor:
 
             source_context = self.context(
                 {
-                    name: Table(table.columns, table.rows, column_range)
-                    for name, column_range in column_ranges.items()
+                    col_name: Table(table.columns, table.rows, column_range)
+                    for col_name, column_range in column_ranges.items()
                 }
             )
         if not step.condition and not step.projections:
@@ -342,9 +377,23 @@ class PythonExecutor:
         return condition_context.eval(condition) is True
 
     def nested_loop_join(self, join, source_context, join_context, condition, condition_context):
-        table = Table(source_context.columns + join_context.columns)
         source_rows = source_context.table.rows
         join_rows = join_context.table.rows
+        kind = join.get("kind") or ""
+        if kind in ("SEMI", "ANTI"):
+            want_matched = kind == "SEMI"
+            rows = []
+            for source_row in source_rows:
+                matched = False
+                for join_row in join_rows:
+                    if self._join_matches(source_row + join_row, condition, condition_context):
+                        matched = True
+                        break
+                if matched is want_matched:
+                    rows.append(source_row)
+            return Table(source_context.columns, rows=rows)
+
+        table = Table(source_context.columns + join_context.columns)
         matched_source = set()
         matched_join = set()
 
@@ -375,6 +424,33 @@ class PythonExecutor:
             key = ctx.eval_tuple(join_key)
             if all(value is not None for value in key):
                 results[key][1].append((index, reader.row))
+
+        kind = join.get("kind") or ""
+        if kind in ("SEMI", "ANTI"):
+            matched_source = set()
+            for source_group, join_group in results.values():
+                if not join_group:
+                    continue
+                if not condition:
+                    for source_index, _ in source_group:
+                        matched_source.add(source_index)
+                else:
+                    for source_index, source_row in source_group:
+                        for _, join_row in join_group:
+                            if self._join_matches(
+                                source_row + join_row, condition, condition_context
+                            ):
+                                matched_source.add(source_index)
+                                break
+
+            source_rows = source_context.table.rows
+            want_matched = kind == "SEMI"
+            rows = [
+                row
+                for index, row in enumerate(source_rows)
+                if (index in matched_source) is want_matched
+            ]
+            return Table(source_context.columns, rows=rows)
 
         table = Table(source_context.columns + join_context.columns)
         matched_source = set()
@@ -449,9 +525,11 @@ class PythonExecutor:
                 }
             )
 
-        context.sort(group_by)
+        if group_by:
+            context.sort(group_by)
 
         group = None
+        group_key = None
         start = 0
         end = 1
         length = len(context.table)
@@ -464,12 +542,16 @@ class PythonExecutor:
             for i in range(length):
                 context.set_index(i)
                 key = context.eval_tuple(group_by)
-                group = key if group is None else group
+                norm_key = tuple(sortable(v) for v in key)
+                if group is None:
+                    group = key
+                    group_key = norm_key
                 end += 1
-                if key != group:
+                if norm_key != group_key:
                     context.set_range(start, end - 2)
                     add_row()
                     group = key
+                    group_key = norm_key
                     start = end - 2
                 if not step.condition and len(table.rows) >= step.offset + step.limit:
                     break
@@ -515,32 +597,45 @@ class PythonExecutor:
         output = Table(projection_columns or context.columns, rows=rows)
         return self.context({step.name: output})
 
-    def set_operation(self, step, context):
-        left = context.tables[step.left]
-        right = context.tables[step.right]
+    def set_operation(self, step, context, left=None, right=None):
+        left = context.tables[step.left] if left is None else left
+        right = context.tables[step.right] if right is None else right
 
         sink = self.table(left.columns)
 
         if issubclass(step.op, exp.Intersect):
-            right_counts = collections.Counter(right.rows)
+            right_counts = collections.Counter(
+                tuple(sortable(v) for v in row) for row in right.rows
+            )
             seen = set()
             for row in left.rows:
-                if right_counts[row] and (not step.distinct or row not in seen):
+                key = tuple(sortable(v) for v in row)
+                if right_counts[key] and (not step.distinct or key not in seen):
                     sink.append(row)
-                    seen.add(row)
-                    if not step.distinct:
-                        right_counts[row] -= 1
+                    if step.distinct:
+                        seen.add(key)
+                    else:
+                        right_counts[key] -= 1
         elif issubclass(step.op, exp.Except):
-            right_counts = collections.Counter(right.rows)
+            right_counts = collections.Counter(
+                tuple(sortable(v) for v in row) for row in right.rows
+            )
             seen = set()
             for row in left.rows:
-                if right_counts[row] and not step.distinct:
-                    right_counts[row] -= 1
-                elif not right_counts[row] and (not step.distinct or row not in seen):
+                key = tuple(sortable(v) for v in row)
+                if right_counts[key] and not step.distinct:
+                    right_counts[key] -= 1
+                elif not right_counts[key] and (not step.distinct or key not in seen):
                     sink.append(row)
-                    seen.add(row)
+                    if step.distinct:
+                        seen.add(key)
         elif issubclass(step.op, exp.Union) and step.distinct:
-            sink.rows = list(set(left.rows).union(set(right.rows)))
+            seen = set()
+            for row in itertools.chain(left.rows, right.rows):
+                key = tuple(sortable(v) for v in row)
+                if key not in seen:
+                    seen.add(key)
+                    sink.append(row)
         else:
             sink.rows = left.rows + right.rows
 

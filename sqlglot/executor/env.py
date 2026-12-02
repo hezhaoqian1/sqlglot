@@ -1,7 +1,10 @@
 import datetime
+from decimal import Decimal
 import inspect
+import math
 import re
 import statistics
+import typing as t
 from functools import wraps
 
 from sqlglot import exp
@@ -184,10 +187,49 @@ LAST = 1
 NULL_PLACEHOLDER = 0
 
 
+class _OrderedKey:
+    __slots__ = ("rank", "key")
+
+    def __init__(self, rank: int, key: t.Any) -> None:
+        self.rank = rank
+        self.key = key
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _OrderedKey):
+            return NotImplemented
+        return self.rank == other.rank and self.key == other.key
+
+    def __lt__(self, other: "_OrderedKey") -> bool:
+        if self.rank != other.rank:
+            return self.rank < other.rank
+        return self.key < other.key
+
+
+def sortable(value: t.Any) -> t.Any:
+    if value is None:
+        return (1,)
+    if isinstance(value, _OrderedKey):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return (0, 1)
+        return (0, 0, value)
+    if isinstance(value, Decimal):
+        if value.is_nan():
+            return (0, 1)
+        return (0, 0, value)
+    if isinstance(value, (list, tuple)):
+        return (0, 0, tuple(sortable(item) for item in value))
+    if isinstance(value, dict):
+        return (0, 0, tuple(sorted((sortable(k), sortable(v)) for k, v in value.items())))
+    return (0, 0, value)
+
+
 def ordered(this, desc, nulls_first):
     if this is None:
-        return (FIRST if nulls_first else LAST, NULL_PLACEHOLDER)
-    return (LAST if nulls_first else FIRST, reverse_key(this) if desc else this)
+        return _OrderedKey(FIRST if nulls_first else LAST, NULL_PLACEHOLDER)
+    key = sortable(this)
+    return _OrderedKey(LAST if nulls_first else FIRST, reverse_key(key) if desc else key)
 
 
 def _like(this, e, flags=0):
