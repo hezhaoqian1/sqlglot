@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import typing as t
 from collections import defaultdict
@@ -634,6 +635,9 @@ class Generator:
 
     # Whether UNIX_SECONDS(timestamp) is supported
     SUPPORTS_UNIX_SECONDS = False
+
+    # Whether PMOD(dividend, divisor) with floored sign-of-divisor semantics is supported natively
+    SUPPORTS_PMOD = False
 
     # Whether to wrap <props> in `AlterSet`, e.g., ALTER ... SET (<props>)
     ALTER_SET_WRAPPED = False
@@ -5543,6 +5547,59 @@ class Generator:
             return f"({sql})"
 
         return sql
+
+    def _is_positive_number_literal(self, expression: exp.Expr | None) -> bool:
+        sign = 1
+        cur = expression
+        while True:
+            if isinstance(cur, exp.Paren):
+                cur = cur.this
+            elif isinstance(cur, exp.Neg):
+                sign = -sign
+                cur = cur.this
+            else:
+                break
+        if isinstance(cur, exp.Literal) and cur.is_number:
+            try:
+                val = cur.to_py()
+            except (ValueError, ArithmeticError):
+                return False
+            if isinstance(val, int):
+                return sign * val > 0
+            if isinstance(val, Decimal) and val.is_finite():
+                as_float = float(val)
+                return math.isfinite(as_float) and sign * as_float > 0
+        return False
+
+    def pmod_sql(self, expression: exp.Pmod) -> str:
+        this = expression.this
+        divisor = expression.expression
+        if this is None or divisor is None:
+            return self.function_fallback_sql(expression)
+
+        eff_divisor = divisor
+        if expression.args.get("non_negative") and not self._is_positive_number_literal(divisor):
+            eff_divisor = exp.Abs(this=divisor.copy())
+            if divisor.type:
+                eff_divisor.type = divisor.type.copy()
+
+        if self.SUPPORTS_PMOD:
+            return self.func("PMOD", this, eff_divisor)
+
+        wrap = (exp.Binary, exp.Not, exp.Predicate)
+        safe = expression.args.get("safe")
+        lhs = exp.paren(this.copy(), copy=False) if isinstance(this, wrap) else this.copy()
+        rhs = (
+            exp.paren(eff_divisor.copy(), copy=False)
+            if isinstance(eff_divisor, wrap)
+            else eff_divisor.copy()
+        )
+        inner_mod = exp.Mod(this=lhs, expression=rhs, safe=safe)
+        shifted = exp.paren(
+            exp.Add(this=exp.paren(inner_mod, copy=False), expression=rhs.copy()), copy=False
+        )
+        outer_mod = exp.Mod(this=shifted, expression=rhs.copy(), safe=safe)
+        return self.sql(exp.paren(outer_mod, copy=False))
 
     def mul_sql(self, expression: exp.Mul) -> str:
         return self.binary(expression, "*")

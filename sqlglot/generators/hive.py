@@ -256,6 +256,7 @@ class HiveGenerator(generator.Generator):
     PARSE_JSON_NAME: str | None = "PARSE_JSON"
     PAD_FILL_PATTERN_IS_REQUIRED = True
     SUPPORTS_MEDIAN = False
+    SUPPORTS_PMOD = True
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
     ALTER_SET_TYPE = ""
