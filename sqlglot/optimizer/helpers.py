@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import typing as t
 
 from sqlglot import exp
@@ -201,6 +202,66 @@ def has_unqualified_column(expression: exp.Expr | None) -> bool:
         if subquery_scope and has_unqualified_correlated_column(subquery_scope):
             return True
     return False
+
+
+def enclosing_semi_join(node: exp.Expr, target: Scope) -> str | None:
+    if not target.semi_or_anti_join_tables:
+        return None
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not target.expression:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.Join)
+            and cur.arg_key == "on"
+            and parent.is_semi_or_anti_join
+            and parent.find_ancestor(exp.Select) is target.expression
+        ):
+            return parent.alias_or_name or None
+        cur = parent
+    return None
+
+
+def external_table_column_names(scope: Scope, *, assume_correlated: bool = False) -> set[str]:
+    """Return names of `exp.TableColumn` nodes in `scope` (and correlated descendants)
+    that reference sources outside `scope`."""
+    names: set[str] = set()
+    stack: list[tuple[Scope, frozenset[str]]] = [(scope, frozenset())]
+    while stack:
+        cur, bound = stack.pop()
+        semi_anti = cur.semi_or_anti_join_tables
+        local = bound | {name for name, _ in cur.references if name not in semi_anti}
+        if cur is not scope and cur.is_udtf:
+            parent_semi_anti = cur.parent.semi_or_anti_join_tables if cur.parent else ()
+            local |= {name for name in cur.lateral_sources if name not in parent_semi_anti}
+        for tc in cur.table_columns:
+            if tc.name not in local and (
+                tc.name not in semi_anti or tc.name != enclosing_semi_join(tc, cur)
+            ):
+                names.add(tc.name)
+        for child in cur.subquery_scopes:
+            if assume_correlated or child.can_be_correlated:
+                child_bound = local
+                if semi_anti and (sj := enclosing_semi_join(child.expression, cur)):
+                    child_bound = local | {sj}
+                stack.append((child, child_bound))
+        for child in cur.derived_table_scopes:
+            if assume_correlated or child.can_be_correlated:
+                preceding: set[str] = set()
+                child_expr = child.expression
+                for ref_name, reference in cur.references:
+                    if reference is child_expr or reference.unnest() is child_expr:
+                        break
+                    if ref_name not in semi_anti:
+                        preceding.add(ref_name)
+                stack.append((child, bound | preceding))
+        for child in itertools.chain(
+            cur.cte_scopes,
+            cur.udtf_scopes,
+            cur.set_operation_scopes,
+        ):
+            if assume_correlated or child.can_be_correlated:
+                stack.append((child, bound))
+    return names
 
 
 def _has_unqualified_correlated_source(join: exp.Join) -> bool:

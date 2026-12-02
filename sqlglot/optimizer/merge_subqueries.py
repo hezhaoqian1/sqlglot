@@ -8,6 +8,8 @@ from itertools import chain
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name, seq_get
 from sqlglot.optimizer.helpers import (
+    enclosing_semi_join,
+    external_table_column_names,
     is_comma_join,
     is_implicit_group_by_all,
     is_positional_literal,
@@ -576,6 +578,56 @@ def _mergeable(
             for name, projection in projections.items()
         )
 
+    def _has_table_column_ref() -> bool:
+        if any(tc.name == inner_name for tc in outer_scope.table_columns):
+            return True
+
+        stack: list[Scope] = [
+            child
+            for child in chain(
+                outer_scope.derived_table_scopes,
+                outer_scope.subquery_scopes,
+                outer_scope.udtf_scopes,
+                outer_scope.set_operation_scopes,
+            )
+            if child is not inner_scope
+            and child.expression is not inner_scope.expression
+            and child.can_be_correlated
+        ]
+        while stack:
+            cur = stack.pop()
+            shadows_inner = any(
+                name == inner_name and name not in cur.semi_or_anti_join_tables
+                for name, _ in cur.references
+            )
+            for child in chain(cur.cte_scopes, cur.derived_table_scopes):
+                if (
+                    child is not inner_scope
+                    and child.expression is not inner_scope.expression
+                    and child.can_be_correlated
+                ):
+                    stack.append(child)
+            for child in cur.udtf_scopes:
+                if (
+                    child is not inner_scope
+                    and child.expression is not inner_scope.expression
+                    and child.can_be_correlated
+                    and (not shadows_inner or inner_name not in child.lateral_sources)
+                ):
+                    stack.append(child)
+            if shadows_inner:
+                continue
+            if any(tc.name == inner_name for tc in cur.table_columns):
+                return True
+            for child in chain(cur.subquery_scopes, cur.set_operation_scopes):
+                if (
+                    child is not inner_scope
+                    and child.expression is not inner_scope.expression
+                    and child.can_be_correlated
+                ):
+                    stack.append(child)
+        return False
+
     if (
         not isinstance(outer, exp.Select)
         or outer.is_star
@@ -618,6 +670,7 @@ def _mergeable(
             and not isinstance(source.parent, exp.Join)
         )
         or _where_blocks_merge()
+        or _has_table_column_ref()
         or (inner_select.args.get("order") and outer_scope.is_set_operation)
         or isinstance(seq_get(inner_select.expressions, 0), exp.QueryTransform)
     ):
@@ -659,7 +712,7 @@ def _mergeable(
                 window_aliases.add(name)
             elif isinstance(node, exp.NONDETERMINISTIC_FUNCTIONS):
                 volatile_aliases.add(name)
-            if isinstance(node, exp.Column):
+            if isinstance(node, (exp.Column, exp.TableColumn)):
                 has_column = True
         if not has_column:
             column_free_aliases.add(name)
@@ -681,6 +734,7 @@ def _mergeable(
             return False
 
     external_sources = {column.table for column in inner_scope.external_columns}
+    external_sources.update(external_table_column_names(inner_scope))
     if external_sources:
         # Ancestor sources cannot be renamed here, so skip merges that would capture them.
         if external_sources.intersection(
@@ -691,7 +745,8 @@ def _mergeable(
         outer_columns = outer_scope.source_columns(inner_name)
         for name, projection in projections.items():
             sources = external_sources.intersection(
-                column.table for column in projection.find_all(exp.Column)
+                node.table if isinstance(node, exp.Column) else node.name
+                for node in projection.find_all(exp.Column, exp.TableColumn)
             )
             if sources and sources.intersection(
                 _nested_source_names(
@@ -872,6 +927,68 @@ def _nested_source_names(
     return names
 
 
+def _preceding_non_semi_reference(parent: Scope, child: Scope, name: str) -> bool:
+    semi_anti = parent.semi_or_anti_join_tables
+    child_expr = child.expression
+    for ref_name, reference in parent.references:
+        if reference is child_expr or reference.unnest() is child_expr:
+            return False
+        if ref_name == name and ref_name not in semi_anti:
+            return True
+    return False
+
+
+def _table_column_binds_to_inner_scope(
+    table_col: exp.TableColumn, owner_scope: Scope, inner_scope: Scope
+) -> bool:
+    name = table_col.name
+    if owner_scope is inner_scope:
+        return name != enclosing_semi_join(table_col, inner_scope)
+
+    if not owner_scope.can_be_correlated:
+        return False
+
+    if any(
+        ref_name == name and ref_name not in owner_scope.semi_or_anti_join_tables
+        for ref_name, _ in owner_scope.references
+    ):
+        return False
+    if name == enclosing_semi_join(table_col, owner_scope):
+        return False
+
+    cur: Scope | None = owner_scope
+    while cur is not None and cur is not inner_scope:
+        parent = cur.parent
+        if parent is None:
+            return False
+
+        if cur.is_udtf:
+            parent_semi_anti = parent.semi_or_anti_join_tables
+            if name in cur.lateral_sources and name not in parent_semi_anti:
+                return parent is inner_scope
+        elif cur.is_subquery:
+            if parent.is_udtf:
+                grandparent_semi_anti = (
+                    parent.parent.semi_or_anti_join_tables if parent.parent else ()
+                )
+                if name in parent.lateral_sources and name not in grandparent_semi_anti:
+                    return parent.parent is inner_scope
+            elif parent is inner_scope:
+                return name != enclosing_semi_join(cur.expression, inner_scope)
+            elif any(
+                ref_name == name and ref_name not in parent.semi_or_anti_join_tables
+                for ref_name, _ in parent.references
+            ) or name == enclosing_semi_join(cur.expression, parent):
+                return False
+        elif cur.is_derived_table:
+            if _preceding_non_semi_reference(parent, cur, name):
+                return parent is inner_scope
+
+        cur = parent
+
+    return False
+
+
 def _rename_inner_sources(
     outer_scope: Scope, inner_scope: Scope, alias: str, scope_lookup: dict[int, Scope]
 ) -> None:
@@ -881,6 +998,7 @@ def _rename_inner_sources(
     inner_taken = set(inner_scope.selected_sources)
     outer_taken = {name for name, _ in outer_scope.references if name != alias}
     outer_taken.update(column.table for column in outer_scope.external_columns)
+    outer_taken.update(external_table_column_names(outer_scope))
     outer_taken.update(
         _nested_source_names(outer_scope, outer_scope.source_columns(alias), scope_lookup)
     )
@@ -891,12 +1009,13 @@ def _rename_inner_sources(
 
     taken = outer_taken.union(name for name, _ in inner_scope.references)
     taken.update(column.table for column in inner_scope.external_columns)
+    taken.update(external_table_column_names(inner_scope))
     table_columns = [
         column
         for scope in inner_scope.traverse()
         for column in scope.table_columns
         if column.name in conflicts
-        and column.name not in _nested_source_names(inner_scope, (column,), scope_lookup)
+        and _table_column_binds_to_inner_scope(column, scope, inner_scope)
     ]
     taken.update(
         _nested_source_names(

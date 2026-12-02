@@ -6,7 +6,11 @@ from collections import defaultdict
 
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
-from sqlglot.optimizer.helpers import is_lambda_param, unqualified_tvf_columns
+from sqlglot.optimizer.helpers import (
+    enclosing_semi_join,
+    is_lambda_param,
+    unqualified_tvf_columns,
+)
 from sqlglot.optimizer.scope import Scope, build_scope, walk_in_scope
 from sqlglot._typing import E
 
@@ -186,11 +190,11 @@ def _has_lost_outer_source(scope: Scope, root: Scope) -> bool:
 
 
 def _matches_local_source(
-    target: Scope, col: exp.Column, semi_join_name: str | None = None
+    target: Scope, col: exp.Column | exp.TableColumn, semi_join_name: str | None = None
 ) -> bool:
     semi_anti = target.semi_or_anti_join_tables
-    if not col.db:
-        name = col.table
+    if isinstance(col, exp.TableColumn) or not col.db:
+        name = col.name if isinstance(col, exp.TableColumn) else col.table
         if name in semi_anti:
             return name == semi_join_name
         if any(
@@ -225,10 +229,11 @@ def _matches_local_source(
     return False
 
 
-def _matches_lateral_source(udtf: Scope, col: exp.Column) -> bool:
+def _matches_lateral_source(udtf: Scope, col: exp.Column | exp.TableColumn) -> bool:
     semi_anti = udtf.parent.semi_or_anti_join_tables if udtf.parent else ()
-    if not col.db:
-        return col.table in udtf.lateral_sources and col.table not in semi_anti
+    if isinstance(col, exp.TableColumn) or not col.db:
+        name = col.name if isinstance(col, exp.TableColumn) else col.table
+        return name in udtf.lateral_sources and name not in semi_anti
 
     root_name = col.parts[0].name
     if root_name in udtf.lateral_sources and root_name not in semi_anti:
@@ -241,21 +246,8 @@ def _matches_lateral_source(udtf: Scope, col: exp.Column) -> bool:
     )
 
 
-def _enclosing_semi_join(node: exp.Expr, target: Scope) -> str | None:
-    if not target.semi_or_anti_join_tables:
-        return None
-    join = node.find_ancestor(exp.Join, exp.Select)
-    if (
-        isinstance(join, exp.Join)
-        and join.is_semi_or_anti_join
-        and join.find_ancestor(exp.Select) is target.expression
-    ):
-        return join.alias_or_name or None
-    return None
-
-
-def _is_internal_source(child: Scope, scope: Scope, col: exp.Column) -> bool:
-    if _matches_local_source(child, col, _enclosing_semi_join(col, child)):
+def _is_internal_source(child: Scope, scope: Scope, col: exp.Column | exp.TableColumn) -> bool:
+    if _matches_local_source(child, col, enclosing_semi_join(col, child)):
         return True
     if child is not scope and child.is_udtf and _matches_lateral_source(child, col):
         return True
@@ -267,7 +259,7 @@ def _is_internal_source(child: Scope, scope: Scope, col: exp.Column) -> bool:
             if parent.is_udtf:
                 if _matches_lateral_source(parent, col):
                     return True
-            elif _matches_local_source(parent, col, _enclosing_semi_join(cur.expression, parent)):
+            elif _matches_local_source(parent, col, enclosing_semi_join(cur.expression, parent)):
                 return True
         cur = parent
     return False
@@ -339,6 +331,10 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
                     return True
             else:
                 has_unqualified = True
+
+        for table_col in cur.table_columns:
+            if not _is_internal_source(cur, scope, table_col):
+                return True
 
         if not has_unqualified and (
             _has_unqualified_having_or_qualify_col(cur) or unqualified_tvf_columns(cur)

@@ -8,6 +8,7 @@ from sqlglot import Dialect, Schema, exp
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
+    external_table_column_names,
     has_unqualified_column,
     is_comma_join,
     projection_has_aggregate,
@@ -400,25 +401,34 @@ def pushdown_dnf(
                 table_node.where(inner_predicate, copy=False)
 
 
-def _predicate_columns(predicate: exp.Expr) -> tuple[list[exp.Column], bool]:
+def _predicate_columns(predicate: exp.Expr) -> tuple[list[exp.Column], set[str], bool]:
     columns: list[exp.Column] = []
+    table_columns: set[str] = set()
     subqueries: list[exp.Expr] = []
-    for node in find_all_in_scope(predicate, exp.Column, *exp.UNWRAPPED_QUERIES):
+    for node in find_all_in_scope(predicate, exp.Column, exp.TableColumn, *exp.UNWRAPPED_QUERIES):
         if isinstance(node, exp.Column):
             columns.append(node)
+        elif isinstance(node, exp.TableColumn):
+            table_columns.add(node.name)
         else:
             subqueries.append(node)
     has_subquery = bool(subqueries)
     for subquery in subqueries:
         subquery_scope = build_scope(subquery)
-        if subquery_scope and subquery_scope.external_columns:
-            columns.extend(subquery_scope.external_columns)
-    return columns, has_subquery
+        if subquery_scope:
+            if subquery_scope.external_columns:
+                columns.extend(subquery_scope.external_columns)
+            table_columns.update(
+                external_table_column_names(subquery_scope, assume_correlated=True)
+            )
+    return columns, table_columns, has_subquery
 
 
 def _predicate_table_names(predicate: exp.Expr, exclude: str = "") -> set[str]:
-    columns, _ = _predicate_columns(predicate)
-    return {c.table for c in columns if c.table and c.table != exclude}
+    columns, table_columns, _ = _predicate_columns(predicate)
+    tables = {c.table for c in columns if c.table} | table_columns
+    tables.discard(exclude)
+    return tables
 
 
 def _has_blocking_order(expr: exp.Expr) -> bool:
@@ -516,8 +526,8 @@ def nodes_for_predicate(
     nodes: dict[str, exp.Expr] = {}
     if has_unqualified_column(predicate):
         return {}
-    columns, has_subquery = _predicate_columns(predicate)
-    tables = {c.table for c in columns if c.table}
+    columns, table_columns, has_subquery = _predicate_columns(predicate)
+    tables = {c.table for c in columns if c.table} | table_columns
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)
 
     for table in sorted(tables):
@@ -575,7 +585,7 @@ def nodes_for_predicate(
             else:
                 nodes[table] = node
 
-        if isinstance(node, exp.Select) and len(tables) == 1:
+        if isinstance(node, exp.Select) and len(tables) == 1 and table not in table_columns:
             if not where_condition and isinstance(node.parent, exp.Subquery):
                 wrapper_node = node.parent
                 while isinstance(wrapper_node.parent, exp.Subquery):

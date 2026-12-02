@@ -7,6 +7,7 @@ from sqlglot import alias, exp
 from sqlglot.errors import OptimizeError
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.helpers import (
+    enclosing_semi_join,
     has_implicit_grouping,
     projection_has_aggregate,
     unqualified_tvf_columns,
@@ -388,9 +389,8 @@ def projection_reachability(
                 )
 
         for table_column in scope.table_columns:
-            source = scope.sources.get(table_column.name)
-            if isinstance(source, Scope):
-                source = scopes_by_expression[id(source.expression)]
+            source = _resolve_table_column_source(scope, table_column, scopes_by_expression)
+            if source is not None:
                 owner(table_column).dependencies.extend(output_nodes[source])
 
         tvf_unqualified = unqualified_tvf_columns(scope)
@@ -636,17 +636,101 @@ def prune_projections(
                     node.set("this", str(pos))
 
 
+def _local_table_column_source(
+    scope: Scope,
+    name: str,
+    scopes_by_expression: dict[int, Scope],
+    semi_join_name: str | None = None,
+) -> tuple[bool, Scope | None]:
+    semi_anti = scope.semi_or_anti_join_tables
+    for ref_name, reference in scope.references:
+        if ref_name != name:
+            continue
+        if ref_name in semi_anti and ref_name != semi_join_name:
+            continue
+        source = scopes_by_expression.get(id(reference)) or scope.sources.get(name)
+        if isinstance(source, Scope):
+            return True, scopes_by_expression.get(id(source.expression))
+        return True, None
+    return False, None
+
+
+def _resolve_table_column_source(
+    start_scope: Scope,
+    table_column: exp.TableColumn,
+    scopes_by_expression: dict[int, Scope],
+) -> Scope | None:
+    name = table_column.name
+    found, resolved = _local_table_column_source(
+        start_scope, name, scopes_by_expression, enclosing_semi_join(table_column, start_scope)
+    )
+    if found:
+        return resolved
+
+    cur: Scope | None = start_scope
+    while cur is not None and cur.can_be_correlated:
+        if cur.is_udtf and name in cur.lateral_sources:
+            parent_semi_anti = cur.parent.semi_or_anti_join_tables if cur.parent else ()
+            if name not in parent_semi_anti:
+                source = cur.lateral_sources[name]
+                if isinstance(source, Scope):
+                    return scopes_by_expression.get(id(source.expression))
+                return None
+
+        parent = cur.parent
+        if parent is None:
+            break
+
+        if cur.is_subquery:
+            if parent.is_udtf:
+                if name in parent.lateral_sources:
+                    parent_semi_anti = (
+                        parent.parent.semi_or_anti_join_tables if parent.parent else ()
+                    )
+                    if name not in parent_semi_anti:
+                        source = parent.lateral_sources[name]
+                        if isinstance(source, Scope):
+                            return scopes_by_expression.get(id(source.expression))
+                        return None
+            else:
+                found, resolved = _local_table_column_source(
+                    parent, name, scopes_by_expression, enclosing_semi_join(cur.expression, parent)
+                )
+                if found:
+                    return resolved
+        elif cur.is_derived_table:
+            semi_anti = parent.semi_or_anti_join_tables
+            cur_expr = cur.expression
+            for ref_name, reference in parent.references:
+                if reference is cur_expr or reference.unnest() is cur_expr:
+                    break
+                if ref_name == name and ref_name not in semi_anti:
+                    ref_source = scopes_by_expression.get(id(reference)) or parent.sources.get(name)
+                    if isinstance(ref_source, Scope):
+                        return scopes_by_expression.get(id(ref_source.expression))
+                    return None
+
+        cur = parent
+
+    return None
+
+
 def _projection_properties(
     selection: exp.Expr, windows: list[exp.Window] | None = None
 ) -> tuple[bool, bool, bool]:
     """Whether a projection aggregates rows, reads columns, or contains a set-returning function."""
     has_aggregate_or_window = has_column = has_srf = False
     for node in find_all_in_scope(
-        selection, exp.AggFunc, exp.Window, exp.Column, *exp.SET_RETURNING_FUNCTIONS
+        selection,
+        exp.AggFunc,
+        exp.Window,
+        exp.Column,
+        exp.TableColumn,
+        *exp.SET_RETURNING_FUNCTIONS,
     ):
         if isinstance(node, (exp.AggFunc, exp.Window)):
             has_aggregate_or_window = True
-        if isinstance(node, exp.Column):
+        if isinstance(node, (exp.Column, exp.TableColumn)):
             has_column = True
         if isinstance(node, exp.SET_RETURNING_FUNCTIONS):
             has_srf = True
