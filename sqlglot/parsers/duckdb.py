@@ -288,6 +288,14 @@ class DuckDBParser(parser.Parser):
             modifiers=seq_get(args, 3),
             single_replace=True,
         ),
+        **dict.fromkeys(
+            ("ROUNDBANKERS", "ROUND_EVEN"),
+            lambda args: exp.Round(
+                this=seq_get(args, 0),
+                decimals=seq_get(args, 1),
+                truncate=exp.Literal.string("ROUND_HALF_EVEN"),
+            ),
+        ),
         "SHA256": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(256)),
         "STRFTIME": build_formatted_time(exp.TimeToStr),
         "STRING_SPLIT": exp.Split.from_arg_list,
