@@ -502,9 +502,12 @@ class ClickHouseGenerator(generator.Generator):
 
     @unsupported_args("json_scope")
     def contains_sql(self, expression: exp.Contains) -> str:
+        if expression.this is None or expression.expression is None:
+            return self.function_fallback_sql(expression)
         # ClickHouse has no CONTAINS; keep the parentheses only where the parent needs them
         result = exp.paren(
-            exp.StrPosition(this=expression.this, substr=expression.expression) > 0, copy=False
+            exp.StrPosition(this=expression.this.copy(), substr=expression.expression.copy()) > 0,
+            copy=False,
         )
         result.parent = expression.parent
         return self.sql(simplify_parens(result, self.dialect))
