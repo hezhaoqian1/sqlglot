@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     count_if_to_sum,
     date_arith_binary_sql,
     generate_series_sql,
+    getbit_bitwise_sql,
     groupconcat_sql,
     is_date_only_expr,
     is_json_expr,
@@ -1880,3 +1881,15 @@ class SQLiteGenerator(generator.Generator):
             ):
                 return self.sql(expression, "this") or self._next_name()
         return super().tablealias_sql(expression)
+
+    def getbit_sql(self, expression: exp.Getbit) -> str:
+        value = expression.this
+        position = expression.expression
+        if value is None or position is None:
+            return self.function_fallback_sql(expression)
+        if expression.args.get("zero_is_msb") or value.is_type(
+            *exp.DataType.BINARY_TYPES, exp.DType.BIT
+        ):
+            self.unsupported("SQLite does not support MSB-indexed or binary GET_BIT.")
+            return self.function_fallback_sql(expression)
+        return getbit_bitwise_sql(self, expression)

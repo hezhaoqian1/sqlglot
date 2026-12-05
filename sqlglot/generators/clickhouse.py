@@ -351,6 +351,7 @@ class ClickHouseGenerator(generator.Generator):
         exp.DayOfMonth: rename_func("toDayOfMonth"),
         exp.DayOfYear: rename_func("toDayOfYear"),
         exp.Explode: rename_func("arrayJoin"),
+        exp.Factorial: rename_func("factorial"),
         exp.FarmFingerprint: rename_func("farmFingerprint64"),
         exp.Final: lambda self, e: f"{self.sql(e, 'this')} FINAL",
         exp.IsInf: rename_func("isInfinite"),
@@ -1002,3 +1003,8 @@ class ClickHouseGenerator(generator.Generator):
     @unsupported_args("padside")
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
         return self.func("bitXor", expression.this, expression.expression)
+
+    def getbit_sql(self, expression: exp.Getbit) -> str:
+        if expression.args.get("zero_is_msb"):
+            self.unsupported("ClickHouse bitTest uses 0-based LSB indexing, not MSB.")
+        return self.func("bitTest", expression.this, expression.expression)

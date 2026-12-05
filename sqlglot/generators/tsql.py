@@ -1230,3 +1230,8 @@ class TSQLGenerator(generator.Generator):
 
     def boolor_sql(self, expression: exp.Boolor) -> str:
         return self._bool_func_sql(expression)
+
+    def getbit_sql(self, expression: exp.Getbit) -> str:
+        if expression.args.get("zero_is_msb"):
+            self.unsupported("T-SQL GET_BIT uses 0-based LSB indexing, not MSB.")
+        return self.func("GET_BIT", expression.this, expression.expression)

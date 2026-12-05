@@ -331,6 +331,7 @@ class ClickHouseParser(parser.Parser):
         "BITOR": binary_from_function(exp.BitwiseOr),
         "BITSHIFTLEFT": binary_from_function(exp.BitwiseLeftShift),
         "BITSHIFTRIGHT": binary_from_function(exp.BitwiseRightShift),
+        "BITTEST": exp.Getbit.from_arg_list,
         "BITXOR": binary_from_function(exp.BitwiseXor),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,
