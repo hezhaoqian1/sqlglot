@@ -3810,6 +3810,22 @@ def nth_value_from_sql(self: Generator, expression: exp.NthValue) -> str:
     return f"{this} FROM {'FIRST' if from_first else 'LAST'}"
 
 
+def getbit_bitwise_sql(self: Generator, expression: exp.Getbit) -> str:
+    value = expression.this
+    position = expression.expression
+    if value is None or position is None:
+        return self.function_fallback_sql(expression)
+
+    shifted = exp.BitwiseRightShift(this=value.copy(), expression=position.copy())
+    masked: exp.Expr = exp.BitwiseAnd(this=shifted, expression=exp.Literal.number(1))
+    parent = expression.parent
+    if isinstance(parent, (exp.Unary, exp.Binary, exp.Bracket)) and not isinstance(
+        parent, (exp.Paren, exp.Predicate, exp.Connector)
+    ):
+        masked = exp.paren(masked, copy=False)
+    return self.sql(masked)
+
+
 def getbit_sql(self: Generator, expression: exp.Getbit) -> str:
     """
     Generates SQL for Getbit according to DuckDB and Postgres, transpiling it if either:
@@ -3820,13 +3836,15 @@ def getbit_sql(self: Generator, expression: exp.Getbit) -> str:
     value = expression.this
     position = expression.expression
 
-    if not expression.args.get("zero_is_msb") and expression.is_type(
-        *exp.DataType.SIGNED_INTEGER_TYPES, *exp.DataType.UNSIGNED_INTEGER_TYPES
+    if (
+        value is not None
+        and position is not None
+        and not expression.args.get("zero_is_msb")
+        and expression.is_type(
+            *exp.DataType.SIGNED_INTEGER_TYPES, *exp.DataType.UNSIGNED_INTEGER_TYPES
+        )
     ):
-        # Use bitwise operations: (value >> position) & 1
-        shifted = exp.BitwiseRightShift(this=value, expression=position)
-        masked = exp.BitwiseAnd(this=shifted, expression=exp.Literal.number(1))
-        return self.sql(masked)
+        return getbit_bitwise_sql(self, expression)
 
     return self.func("GET_BIT", value, position)
 

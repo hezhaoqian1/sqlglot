@@ -480,9 +480,14 @@ class TestSingleStore(Validator):
             "SELECT CHAR(101)", read={"": "SELECT CHR(101)", "singlestore": "SELECT CHAR(101)"}
         )
         self.validate_all(
-            "SELECT INSTR('ohai', 'i')",
+            "SELECT LOCATE('i', 'ohai') > 0",
             read={
                 "": "SELECT CONTAINS('ohai', 'i')",
+            },
+        )
+        self.validate_all(
+            "SELECT LOCATE('i', 'ohai')",
+            read={
                 "singlestore": "SELECT INSTR('ohai', 'i')",
             },
         )

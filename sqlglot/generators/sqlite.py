@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     count_if_to_sum,
     date_arith_binary_sql,
     generate_series_sql,
+    getbit_bitwise_sql,
     groupconcat_sql,
     is_date_only_expr,
     is_json_expr,
@@ -232,6 +233,7 @@ class SQLiteGenerator(generator.Generator):
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
         exp.AnyValue: any_value_to_max_sql,
+        exp.ByteLength: rename_func("OCTET_LENGTH"),
         exp.Chr: rename_func("CHAR"),
         exp.CountIf: count_if_to_sum,
         exp.Create: transforms.preprocess([_transform_create]),
@@ -1880,3 +1882,442 @@ class SQLiteGenerator(generator.Generator):
             ):
                 return self.sql(expression, "this") or self._next_name()
         return super().tablealias_sql(expression)
+
+    def getbit_sql(self, expression: exp.Getbit) -> str:
+        value = expression.this
+        position = expression.expression
+        if value is None or position is None:
+            return self.function_fallback_sql(expression)
+        if expression.args.get("zero_is_msb") or value.is_type(
+            *exp.DataType.BINARY_TYPES, exp.DType.BIT
+        ):
+            self.unsupported("SQLite does not support MSB-indexed or binary GET_BIT.")
+            return self.function_fallback_sql(expression)
+        return getbit_bitwise_sql(self, expression)
+
+    def _fresh_cte_names(self, expression: exp.Expr, prefix: str) -> tuple[str, str]:
+        used: set[str] = set()
+        for node in expression.root().walk():
+            if isinstance(node, exp.Column):
+                if node.table:
+                    used.add(node.table.lower())
+            elif isinstance(node, (exp.Table, exp.TableAlias)):
+                if node.name:
+                    used.add(node.name.lower())
+            elif isinstance(node, (exp.Subquery, exp.CTE)):
+                name = node.alias_or_name
+                if name:
+                    used.add(name.lower())
+
+        in_name = f"{prefix}_in"
+        rec_name = prefix
+        suffix = 0
+        while in_name.lower() in used or rec_name.lower() in used:
+            suffix += 1
+            in_name = f"{prefix}_in_{suffix}"
+            rec_name = f"{prefix}_{suffix}"
+        return in_name, rec_name
+
+    def splitpart_sql(self, expression: exp.SplitPart) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        part_index = expression.args.get("part_index")
+        if this is None or delimiter is None or part_index is None:
+            return self.function_fallback_sql(expression)
+
+        zero_as_one = bool(expression.args.get("part_index_zero_as_one"))
+        empty_whole = bool(expression.args.get("empty_delimiter_returns_whole"))
+        in_name, rec_name = self._fresh_cte_names(expression, "_sp")
+
+        col_s = exp.column("_s")
+        col_d = exp.column("_d")
+        col_n = exp.column("_n")
+        col_idx = exp.column("_idx")
+        col_part = exp.column("_part")
+        col_rest = exp.column("_rest")
+        col_done = exp.column("_done")
+
+        eff_n: exp.Expr = (
+            exp.case().when(col_n.copy().eq(0), exp.Literal.number(1)).else_(col_n.copy())
+            if zero_as_one
+            else col_n.copy()
+        )
+
+        in_select = exp.select(
+            exp.cast(this.copy(), exp.DType.TEXT),
+            exp.cast(delimiter.copy(), exp.DType.TEXT),
+            exp.cast(part_index.copy(), exp.DType.INT),
+        )
+
+        anchor_conds: list[exp.Expr] = [
+            col_s.copy().is_(exp.null()).not_(),
+            col_d.copy().is_(exp.null()).not_(),
+            col_n.copy().is_(exp.null()).not_(),
+            col_d.copy().neq(exp.Literal.string("")),
+        ]
+        if not zero_as_one:
+            anchor_conds.append(col_n.copy().neq(0))
+
+        anchor_select = (
+            exp.select(
+                exp.Literal.number(0),
+                exp.Literal.string(""),
+                col_s.copy(),
+                exp.Literal.number(0),
+                col_d.copy(),
+                eff_n.copy(),
+            )
+            .from_(exp.table_(in_name))
+            .where(exp.and_(*anchor_conds))
+        )
+
+        instr_rest = exp.func("INSTR", col_rest.copy(), col_d.copy())
+        has_delim = instr_rest.copy() > 0
+        step_select = (
+            exp.select(
+                col_idx.copy() + 1,
+                exp.case()
+                .when(
+                    has_delim.copy(),
+                    exp.func(
+                        "SUBSTR", col_rest.copy(), exp.Literal.number(1), instr_rest.copy() - 1
+                    ),
+                )
+                .else_(col_rest.copy()),
+                exp.case()
+                .when(
+                    has_delim.copy(),
+                    exp.func(
+                        "SUBSTR",
+                        col_rest.copy(),
+                        instr_rest.copy() + exp.func("LENGTH", col_d.copy()),
+                    ),
+                )
+                .else_(exp.Literal.string("")),
+                exp.case()
+                .when(has_delim.copy(), exp.Literal.number(0))
+                .else_(exp.Literal.number(1)),
+                col_d.copy(),
+                col_n.copy(),
+            )
+            .from_(exp.table_(rec_name))
+            .where(
+                exp.and_(
+                    col_done.copy().eq(0),
+                    exp.paren(exp.or_(col_n.copy() < 0, col_idx.copy() < col_n.copy()), copy=False),
+                )
+            )
+        )
+
+        if empty_whole:
+            whole_targets = (
+                [exp.Literal.number(0), exp.Literal.number(1), exp.Literal.number(-1)]
+                if zero_as_one
+                else [exp.Literal.number(1), exp.Literal.number(-1)]
+            )
+            empty_delim_expr: exp.Expr = (
+                exp.case()
+                .when(exp.In(this=col_n.copy(), expressions=whole_targets), col_s.copy())
+                .else_(exp.Literal.string(""))
+            )
+        else:
+            pos_empty_cond = col_n.copy() >= 0 if zero_as_one else col_n.copy() > 0
+            empty_delim_expr = (
+                exp.case()
+                .when(
+                    pos_empty_cond,
+                    exp.func("SUBSTR", col_s.copy(), eff_n.copy(), exp.Literal.number(1)),
+                )
+                .when(
+                    exp.func("LENGTH", col_s.copy()) + col_n.copy() >= 0,
+                    exp.func(
+                        "SUBSTR",
+                        col_s.copy(),
+                        exp.func("LENGTH", col_s.copy()) + 1 + col_n.copy(),
+                        exp.Literal.number(1),
+                    ),
+                )
+                .else_(exp.Literal.string(""))
+            )
+
+        max_idx_subquery = exp.Subquery(
+            this=exp.select(exp.func("MAX", col_idx.copy())).from_(exp.table_(rec_name))
+        )
+        pos_lookup = exp.Coalesce(
+            this=exp.Subquery(
+                this=exp.select(col_part.copy())
+                .from_(exp.table_(rec_name))
+                .where(exp.and_(col_idx.copy() > 0, col_idx.copy().eq(col_n.copy())))
+            ),
+            expressions=[exp.Literal.string("")],
+        )
+        neg_lookup = exp.Coalesce(
+            this=exp.Subquery(
+                this=exp.select(col_part.copy())
+                .from_(exp.table_(rec_name))
+                .where(
+                    exp.and_(
+                        col_idx.copy() > 0,
+                        col_idx.copy().eq(max_idx_subquery + 1 + col_n.copy()),
+                    )
+                )
+            ),
+            expressions=[exp.Literal.string("")],
+        )
+
+        result_case = exp.case().when(
+            exp.or_(
+                col_s.copy().is_(exp.null()),
+                col_d.copy().is_(exp.null()),
+                col_n.copy().is_(exp.null()),
+            ),
+            exp.null(),
+        )
+        if not zero_as_one:
+            result_case = result_case.when(col_n.copy().eq(0), exp.Literal.string(""))
+        result_case = (
+            result_case.when(col_d.copy().eq(exp.Literal.string("")), empty_delim_expr)
+            .when(col_n.copy() >= 0 if zero_as_one else col_n.copy() > 0, pos_lookup)
+            .else_(neg_lookup)
+        )
+
+        in_cte = exp.CTE(
+            this=in_select,
+            alias=exp.TableAlias(
+                this=exp.to_identifier(in_name),
+                columns=[exp.to_identifier("_s"), exp.to_identifier("_d"), exp.to_identifier("_n")],
+            ),
+        )
+        rec_cte = exp.CTE(
+            this=exp.union(anchor_select, step_select, distinct=False),
+            alias=exp.TableAlias(
+                this=exp.to_identifier(rec_name),
+                columns=[
+                    exp.to_identifier("_idx"),
+                    exp.to_identifier("_part"),
+                    exp.to_identifier("_rest"),
+                    exp.to_identifier("_done"),
+                    exp.to_identifier("_d"),
+                    exp.to_identifier("_n"),
+                ],
+            ),
+        )
+        query = exp.Select(
+            expressions=[result_case],
+            from_=exp.From(this=exp.table_(in_name)),
+            with_=exp.With(expressions=[in_cte, rec_cte], recursive=True),
+        )
+        return self.sql(exp.Subquery(this=query))
+
+    def substringindex_sql(self, expression: exp.SubstringIndex) -> str:
+        this = expression.this
+        delimiter = expression.args.get("delimiter")
+        count = expression.args.get("count")
+        if this is None or delimiter is None or count is None:
+            return self.function_fallback_sql(expression)
+
+        in_name, rec_name = self._fresh_cte_names(expression, "_si")
+
+        col_s = exp.column("_s")
+        col_d = exp.column("_d")
+        col_c = exp.column("_c")
+        col_k = exp.column("_k")
+        col_pos = exp.column("_pos")
+        col_rest = exp.column("_rest")
+
+        in_select = exp.select(
+            exp.cast(this.copy(), exp.DType.TEXT),
+            exp.cast(delimiter.copy(), exp.DType.TEXT),
+            exp.cast(count.copy(), exp.DType.INT),
+        )
+
+        instr_s = exp.func("INSTR", col_s.copy(), col_d.copy())
+        len_d = exp.func("LENGTH", col_d.copy())
+        anchor_select = (
+            exp.select(
+                exp.Literal.number(1),
+                instr_s.copy(),
+                exp.func("SUBSTR", col_s.copy(), instr_s.copy() + len_d.copy()),
+                col_d.copy(),
+                col_c.copy(),
+            )
+            .from_(exp.table_(in_name))
+            .where(
+                exp.and_(
+                    col_s.copy().is_(exp.null()).not_(),
+                    col_d.copy().is_(exp.null()).not_(),
+                    col_c.copy().is_(exp.null()).not_(),
+                    col_c.copy().neq(0),
+                    col_d.copy().neq(exp.Literal.string("")),
+                    instr_s.copy() > 0,
+                )
+            )
+        )
+
+        instr_rest = exp.func("INSTR", col_rest.copy(), col_d.copy())
+        step_select = (
+            exp.select(
+                col_k.copy() + 1,
+                col_pos.copy() + len_d.copy() - 1 + instr_rest.copy(),
+                exp.func("SUBSTR", col_rest.copy(), instr_rest.copy() + len_d.copy()),
+                col_d.copy(),
+                col_c.copy(),
+            )
+            .from_(exp.table_(rec_name))
+            .where(
+                exp.and_(
+                    instr_rest.copy() > 0,
+                    exp.paren(exp.or_(col_c.copy() < 0, col_k.copy() < col_c.copy()), copy=False),
+                )
+            )
+        )
+
+        max_k_subquery = exp.Subquery(
+            this=exp.select(exp.func("MAX", col_k.copy())).from_(exp.table_(rec_name))
+        )
+        pos_lookup = exp.Coalesce(
+            this=exp.Subquery(
+                this=exp.select(
+                    exp.func("SUBSTR", col_s.copy(), exp.Literal.number(1), col_pos.copy() - 1)
+                )
+                .from_(exp.table_(rec_name))
+                .where(col_k.copy().eq(col_c.copy()))
+            ),
+            expressions=[col_s.copy()],
+        )
+        neg_lookup = exp.Coalesce(
+            this=exp.Subquery(
+                this=exp.select(exp.func("SUBSTR", col_s.copy(), col_pos.copy() + len_d.copy()))
+                .from_(exp.table_(rec_name))
+                .where(col_k.copy().eq(max_k_subquery + 1 + col_c.copy()))
+            ),
+            expressions=[col_s.copy()],
+        )
+
+        result_case = (
+            exp.case()
+            .when(
+                exp.or_(
+                    col_s.copy().is_(exp.null()),
+                    col_d.copy().is_(exp.null()),
+                    col_c.copy().is_(exp.null()),
+                ),
+                exp.null(),
+            )
+            .when(
+                exp.or_(col_c.copy().eq(0), col_d.copy().eq(exp.Literal.string(""))),
+                exp.Literal.string(""),
+            )
+            .when(col_c.copy() > 0, pos_lookup)
+            .else_(neg_lookup)
+        )
+
+        in_cte = exp.CTE(
+            this=in_select,
+            alias=exp.TableAlias(
+                this=exp.to_identifier(in_name),
+                columns=[exp.to_identifier("_s"), exp.to_identifier("_d"), exp.to_identifier("_c")],
+            ),
+        )
+        rec_cte = exp.CTE(
+            this=exp.union(anchor_select, step_select, distinct=False),
+            alias=exp.TableAlias(
+                this=exp.to_identifier(rec_name),
+                columns=[
+                    exp.to_identifier("_k"),
+                    exp.to_identifier("_pos"),
+                    exp.to_identifier("_rest"),
+                    exp.to_identifier("_d"),
+                    exp.to_identifier("_c"),
+                ],
+            ),
+        )
+        query = exp.Select(
+            expressions=[result_case],
+            from_=exp.From(this=exp.table_(in_name)),
+            with_=exp.With(expressions=[in_cte, rec_cte], recursive=True),
+        )
+        return self.sql(exp.Subquery(this=query))
+
+    def startswith_sql(self, expression: exp.StartsWith) -> str:
+        this = expression.this
+        prefix = expression.expression
+        if this is None or prefix is None:
+            return self.function_fallback_sql(expression)
+
+        rhs: exp.Expr = (
+            exp.paren(prefix.copy(), copy=False)
+            if isinstance(prefix, (exp.Connector, exp.Not, exp.Predicate))
+            else prefix.copy()
+        )
+        result = exp.Substring(
+            this=this.copy(),
+            start=exp.Literal.number(1),
+            length=exp.Length(this=prefix.copy()),
+        ).eq(rhs)
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        suffix = expression.expression
+        if this is None or suffix is None:
+            return self.function_fallback_sql(expression)
+
+        len_this = exp.Length(this=this.copy())
+        len_suffix = exp.Length(this=suffix.copy())
+        rhs: exp.Expr = (
+            exp.paren(suffix.copy(), copy=False)
+            if isinstance(suffix, (exp.Connector, exp.Not, exp.Predicate))
+            else suffix.copy()
+        )
+        result = exp.and_(
+            len_this >= len_suffix,
+            exp.Substring(
+                this=this.copy(),
+                start=exp.Add(
+                    this=exp.Sub(this=len_this.copy(), expression=len_suffix.copy()),
+                    expression=exp.Literal.number(1),
+                ),
+            ).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        result = exp.StrPosition(this=this.copy(), substr=expr.copy()) > 0
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def bitlength_sql(self, expression: exp.BitLength) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.ByteLength(this=this.copy()) * exp.Literal.number(8)
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def ascii_sql(self, expression: exp.Ascii) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        lhs: exp.Expr = (
+            exp.paren(this.copy(), copy=False)
+            if isinstance(this, (exp.Connector, exp.Not, exp.Predicate))
+            else this.copy()
+        )
+        return self.sql(
+            exp.case()
+            .when(lhs.eq(exp.Literal.string("")), exp.Literal.number(0))
+            .else_(exp.Unicode(this=this.copy()))
+        )
