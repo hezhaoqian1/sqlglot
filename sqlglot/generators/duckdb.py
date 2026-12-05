@@ -1158,6 +1158,29 @@ def _is_binary(arg: exp.Expr) -> bool:
     )
 
 
+def _is_binary_literal_or_cast(arg: exp.Expr | None) -> bool:
+    unwrapped = arg
+    while isinstance(unwrapped, exp.Paren):
+        unwrapped = unwrapped.this
+    return unwrapped is not None and (
+        (
+            isinstance(unwrapped, exp.HexString)
+            and not unwrapped.args.get("is_integer")
+            and not unwrapped.args.get("is_character")
+        )
+        or (isinstance(unwrapped, exp.ByteString) and bool(unwrapped.args.get("is_bytes")))
+        or (isinstance(unwrapped, exp.Cast) and unwrapped.is_type(*exp.DataType.BINARY_TYPES))
+    )
+
+
+def _cast_binary_or_typed_to_varchar(arg: exp.Expr | None) -> exp.Expr | None:
+    if arg is None:
+        return None
+    if _is_binary_literal_or_cast(arg):
+        return exp.cast(arg.copy(), exp.DType.VARCHAR)
+    return _cast_to_varchar(arg)
+
+
 def _gen_with_cast_to_blob(self: DuckDBGenerator, expression: exp.Expr, result_sql: str) -> str:
     if _is_binary(expression):
         blob = exp.DataType.from_str("BLOB", dialect="duckdb")
@@ -3714,11 +3737,21 @@ class DuckDBGenerator(generator.Generator):
         return self.sql(case)
 
     def bitlength_sql(self, expression: exp.BitLength) -> str:
-        if not _is_binary(arg := expression.this):
+        arg = expression.this
+        if arg is None:
+            return self.function_fallback_sql(expression)
+        if not (_is_binary(arg) or _is_binary_literal_or_cast(arg)):
             return self.func("BIT_LENGTH", arg)
 
-        blob = exp.cast(arg, exp.DataType.Type.VARBINARY)
-        return self.sql(exp.ByteLength(this=blob) * exp.Literal.number(8))
+        blob = exp.cast(arg.copy(), exp.DataType.Type.VARBINARY)
+        result: exp.Expr = exp.ByteLength(this=blob) * exp.Literal.number(8)
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
 
     def chr_sql(self, expression: exp.Chr, name: str = "CHR") -> str:
         if len(expression.expressions) > 1:
@@ -4299,10 +4332,22 @@ class DuckDBGenerator(generator.Generator):
 
     def bytelength_sql(self, expression: exp.ByteLength) -> str:
         arg = expression.this
+        if arg is None:
+            return self.function_fallback_sql(expression)
 
-        # Check if it's a text type (handles both literals and annotated expressions)
-        if arg.is_type(*exp.DataType.TEXT_TYPES):
-            return self.func("OCTET_LENGTH", exp.Encode(this=arg))
+        unwrapped: exp.Expr | None = arg
+        while isinstance(unwrapped, exp.Paren):
+            unwrapped = unwrapped.this
+
+        if unwrapped is not None and (
+            unwrapped.is_string
+            or (isinstance(unwrapped, exp.ByteString) and not unwrapped.args.get("is_bytes"))
+            or unwrapped.is_type(*exp.DataType.TEXT_TYPES)
+        ):
+            return self.func("OCTET_LENGTH", exp.Encode(this=arg.copy()))
+
+        if isinstance(unwrapped, exp.Null):
+            return self.func("OCTET_LENGTH", exp.cast(arg.copy(), exp.DType.VARBINARY))
 
         # Default: pass through as-is (conservative for DuckDB, handles binary and unannotated)
         return self.func("OCTET_LENGTH", arg)
@@ -4492,9 +4537,58 @@ class DuckDBGenerator(generator.Generator):
     def startswith_sql(self, expression: exp.StartsWith) -> str:
         return self.func(
             "STARTS_WITH",
-            _cast_to_varchar(expression.this),
-            _cast_to_varchar(expression.expression),
+            _cast_binary_or_typed_to_varchar(expression.this),
+            _cast_binary_or_typed_to_varchar(expression.expression),
         )
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        return self.func(
+            "ENDS_WITH",
+            _cast_binary_or_typed_to_varchar(expression.this),
+            _cast_binary_or_typed_to_varchar(expression.expression),
+        )
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        unwrapped_this: exp.Expr | None = this
+        while isinstance(unwrapped_this, exp.Paren):
+            unwrapped_this = unwrapped_this.this
+
+        if (
+            isinstance(unwrapped_this, (exp.Array, exp.Map, exp.VarMap, exp.Struct))
+            or this.is_type(*exp.DataType.NESTED_TYPES)
+            or (unwrapped_this is not None and unwrapped_this.is_type(*exp.DataType.NESTED_TYPES))
+        ):
+            return self.func("CONTAINS", this, expr)
+
+        this_arg = _cast_binary_or_typed_to_varchar(this)
+        expr_arg = _cast_binary_or_typed_to_varchar(expr)
+        unwrapped_expr: exp.Expr | None = expr_arg
+        while isinstance(unwrapped_expr, exp.Paren):
+            unwrapped_expr = unwrapped_expr.this
+        if (
+            isinstance(unwrapped_expr, exp.Null)
+            and expr_arg is not None
+            and unwrapped_this is not None
+            and (
+                unwrapped_this.is_string
+                or (
+                    isinstance(unwrapped_this, exp.ByteString)
+                    and not unwrapped_this.args.get("is_bytes")
+                )
+                or isinstance(unwrapped_this, exp.Null)
+                or unwrapped_this.is_type(*exp.DataType.TEXT_TYPES)
+                or _is_binary(this)
+                or _is_binary_literal_or_cast(this)
+            )
+        ):
+            expr_arg = exp.cast(expr_arg.copy(), exp.DType.VARCHAR)
+        return self.func("CONTAINS", this_arg, expr_arg)
 
     def space_sql(self, expression: exp.Space) -> str:
         # DuckDB's REPEAT requires BIGINT for the count parameter

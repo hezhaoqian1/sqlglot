@@ -233,6 +233,7 @@ class SQLiteGenerator(generator.Generator):
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
         exp.AnyValue: any_value_to_max_sql,
+        exp.ByteLength: rename_func("OCTET_LENGTH"),
         exp.Chr: rename_func("CHAR"),
         exp.CountIf: count_if_to_sum,
         exp.Create: transforms.preprocess([_transform_create]),
@@ -2237,3 +2238,86 @@ class SQLiteGenerator(generator.Generator):
             with_=exp.With(expressions=[in_cte, rec_cte], recursive=True),
         )
         return self.sql(exp.Subquery(this=query))
+
+    def startswith_sql(self, expression: exp.StartsWith) -> str:
+        this = expression.this
+        prefix = expression.expression
+        if this is None or prefix is None:
+            return self.function_fallback_sql(expression)
+
+        rhs: exp.Expr = (
+            exp.paren(prefix.copy(), copy=False)
+            if isinstance(prefix, (exp.Connector, exp.Not, exp.Predicate))
+            else prefix.copy()
+        )
+        result = exp.Substring(
+            this=this.copy(),
+            start=exp.Literal.number(1),
+            length=exp.Length(this=prefix.copy()),
+        ).eq(rhs)
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        suffix = expression.expression
+        if this is None or suffix is None:
+            return self.function_fallback_sql(expression)
+
+        len_this = exp.Length(this=this.copy())
+        len_suffix = exp.Length(this=suffix.copy())
+        rhs: exp.Expr = (
+            exp.paren(suffix.copy(), copy=False)
+            if isinstance(suffix, (exp.Connector, exp.Not, exp.Predicate))
+            else suffix.copy()
+        )
+        result = exp.and_(
+            len_this >= len_suffix,
+            exp.Substring(
+                this=this.copy(),
+                start=exp.Add(
+                    this=exp.Sub(this=len_this.copy(), expression=len_suffix.copy()),
+                    expression=exp.Literal.number(1),
+                ),
+            ).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        result = exp.StrPosition(this=this.copy(), substr=expr.copy()) > 0
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def bitlength_sql(self, expression: exp.BitLength) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        result: exp.Expr = exp.ByteLength(this=this.copy()) * exp.Literal.number(8)
+        parent = expression.parent
+        if isinstance(
+            parent,
+            (exp.Div, exp.IntDiv, exp.Mod, exp.Pow, exp.DPipe, exp.Collate, exp.Unary),
+        ) and not isinstance(parent, exp.Paren):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
+
+    def ascii_sql(self, expression: exp.Ascii) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        lhs: exp.Expr = (
+            exp.paren(this.copy(), copy=False)
+            if isinstance(this, (exp.Connector, exp.Not, exp.Predicate))
+            else this.copy()
+        )
+        return self.sql(
+            exp.case()
+            .when(lhs.eq(exp.Literal.string("")), exp.Literal.number(0))
+            .else_(exp.Unicode(this=this.copy()))
+        )

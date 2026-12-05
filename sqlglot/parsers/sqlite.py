@@ -136,6 +136,7 @@ class SQLiteParser(parser.Parser):
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), null_terminated=True),
         "MAX": _build_max,
         "MIN": _build_min,
+        "OCTET_LENGTH": exp.ByteLength.from_arg_list,
         "RANDOM": lambda args: exp.Rand(
             lower=exp.Literal.number(-9223372036854775807),
             upper=exp.Literal.number(9223372036854775807),
