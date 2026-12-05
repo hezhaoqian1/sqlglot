@@ -1,15 +1,15 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `ba5b072` — **302 local commits**, local-only — NEVER `git push`; full `unittest` **`2,679/2,679` OK**)
-**Last Updated**: 2026-12-03 02:28 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `44f17dc` — **321 local commits**, local-only — NEVER `git push`; full `unittest` **`2,725/2,725` OK**)
+**Last Updated**: 2026-12-06 04:52 +08:00
 
 ---
 
-## 会话交接（2026-12-03 凌晨）
+## 会话交接（2026-12-06 凌晨）
 
-### 1. 最新仓库现状与已完成工作（`#189`–`#302`，详见 `HOURLY_BRIEF.md` §0.0）
-- **分支与基线**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`（HEAD `ba5b072`，累计 **302 个本地提交**，全量纯 Python `unittest` **`2,679 / 2,679 OK`**，33 方言 AST 一致性门禁 `1,995 / 2,015` 0 新增差异；**仅本地提交，绝不 `git push` 或改动 `main`**）。
-- **本阶段主线成果（`MATH-1`–`MATH-9f` + 时区/日期算术/NULL/LEFT-RIGHT + 搭档 15 次 `--no-ff` 合入）**：
+### 1. 最新仓库现状与已完成工作（`#189`–`#321`，详见 `HOURLY_BRIEF.md` §0.0）
+- **分支与基线**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`（HEAD `44f17dc`，累计 **321 个本地提交**，全量纯 Python `unittest` **`2,725 / 2,725 OK`**，33 方言 AST 一致性门禁 `1,995 / 2,015` 0 新增差异；**仅本地提交，绝不 `git push` 或改动 `main`**）。
+- **本阶段主线成果（`MATH-1`–`MATH-11b` + `W4-11` + 时区/日期算术/NULL/LEFT-RIGHT + 搭档 18 次 `--no-ff` 合入）**：
   - `MATH-1a/1b`（`a03beb4`, `8c77da1`）：1 参基 10 `LOG(x)` 保真、Oracle/Trino/Exasol 显式底数、Snowflake `{fn LOG}`。
   - `MATH-2a..2d`（`c93ae58`, `931b673`, `b9f05b5`, `2d27c78`）：负尺度 `ROUND`、截断/舍入模式守卫、`BROUND`/`roundBankers`、DAX `LOG_BASE_FIRST = False`、Teradata `LOG(b, x) -> LN(x) / LN(b)`。
   - `MATH-3a..3e`（`bdfce3a`, `8586a7b`, `5145df8`, `b7f7ef3`, `1652965`, `345e6eb`, `d2ea05b`）：整除/取模保真、`exp.Pmod(safe, non_negative)` 全方言下沉、Doris/StarRocks 原生 `PMOD`、ClickHouse 欧几里得 `positiveModulo[OrNull]`。
@@ -20,18 +20,21 @@
   - `MATH-8a/8b`（`8544bb1`, `4ba8603`）：`ASINH`/`ACOSH`/`ATANH` 在 MySQL/StarRocks/SingleStore/T-SQL/Fabric/Oracle/Presto/Trino/Athena/Dune/Hive/Spark2 下沉（Doris/Spark 3+/Databricks 原生；防负数抵消 `SIGN(x)*LN(ABS(x)+SQRT(1E0*x*x+1.0))`、`1E0` 避 T-SQL `INT32` 溢出与 MySQL/T-SQL `DECIMAL` 除法截断，T-SQL/Fabric 自动发 `LOG`）。
   - `MATH-9a..9c`（`a1261b6`, `315585c`, `e6bf6d9`）：Presto `BITWISE_LEFT_SHIFT`/`RIGHT_SHIFT` + ClickHouse `bitAnd`/`bitOr`/`bitNot`/`bitShiftLeft`/`bitShiftRight`；`FLAT_BITWISE_PRECEDENCE`（Postgres/SQLite/T-SQL）+ DuckDB 非破坏包裹；MySQL 系 `^` 超高优先级（`bitwisexor_sql`）、T-SQL/Fabric Level 3 `BITWISE_EQUAL_ADDITIVE_PRECEDENCE`、以及跨方言算术/一元/`DPipe`（按 `DPIPE_IS_STRING_CONCAT` 门控）外层括号包裹。
   - `MATH-9d..9f`（`09d8c88`, `1ac2453`, `ba5b072`）：`NEGATIVE(x)` 非原生方言下沉一元 `-` + ClickHouse `NEGATE` 解析（保留 Hive/Spark/Databricks/Doris/StarRocks 原生，防 `--` 注释与 Teradata `**`）；`RINT(x)` 跨方言银行家舍入（原生 `RINT` / `ROUND_EVEN` / `roundBankers` / Doris `ROUND_BANKERS` + IEEE-754 精确无溢出 `FLOOR(arg / 2.0) * 2 = FLOOR(x)` `CASE`）；4 方言银行家舍入解析器（`BROUND`/`ROUND_EVEN`/`ROUNDBANKERS`/`ROUND_BANKERS`）与 `Generator.round_sql` 3 参缺 `decimals` 补 `0`。
-  - **搭档 `oss-sqlglot-2` 合入**：累计 15 次无冲突 `--no-ff` 合入（最新至 `e80f8d7` `OPT-AUDIT-1` 与 `8a07790` `OPT-QUAL-3`）；搭档当前正推进 `PERF-7`（仅改 `sqlglot/tokenizer_core.py`）与只读二轮优化器审计，**严守绝不触碰 `sqlglot/tokenizer_core.py`、`sqlglot/optimizer/` 与 `sqlglot/executor/`**。
-- **用户内存硬规矩（2026-12-03 锁定）**：
-  - 宿主机可用内存紧（~0.8GB），**严禁同时运行两个 Python 测试/检查进程**；
-  - **平时开发与迭代只跑受影响的测试文件/目录**，预提交审查员（`766f0a09`）做零 Python 进程的纯静态 diff 审查；
-  - **单进程全量 `unittest`（`$env:OPENBLAS_NUM_THREADS="1"; .venv\Scripts\python.exe -m unittest`）只在准备提交前跑一次（单 worker）**。
+  - `MATH-10a..10c`（`2320958`, `f959227`, `787d590`）：提升 `Generator._wrap_predicate` 并去重 Postgres；补齐 Snowflake（`'NaN'`/`'inf'`）、Hive/Spark（`'Infinity'`）、Oracle（`IS [NOT] NAN/INFINITE` 双向解析与生成）、SQLite（`1E999`/`-1E999` 避 `ABS(INT64_MIN)` 溢出）、T-SQL/Fabric（`_is_boolean_predicate_context` 区分标量 `BIT` 与搜索谓词 `= 1`，含简单 `CASE` / `MERGE ON` 守卫）与 MySQL（`SUPPORTS_SPECIAL_FLOATS` 保护 Doris/StarRocks/SingleStore）。
+  - `W4-11`（`61ac786`）：DuckDB（`col0`）/ SQLite & Postgres·RisingWave·Materialize（`column1`）覆写 `generate_values_aliases()` + `SQLiteGenerator.tablealias_sql()` 无告警省略匹配的默认 `VALUES` 列别名（保留非默认/大小写不匹配告警），实库 DuckDB 2.0.1 & SQLite 3.53.1 全对齐。
+  - `MATH-11a/11b`（`9879361`, `6fb83c1`）：Snowflake `BOOLNOT`/`BOOLAND`/`BOOLOR` 跨方言下沉（1 参 `ROUND(x) = 0`/`<> 0` + T-SQL/Fabric 标量 3VL `BIT` `CASE` vs 谓词，SQLite 18 组真值表实测全过）；抽出非破坏/带外层优先级括号的 `getbit_bitwise_sql` 修复 DuckDB `GETBIT(13, 0) * 2 = 0` 与 `-GETBIT(13, 0) = 1` 静默错结果及 `copy=False` AST 篡改，补 ClickHouse `bitTest`/`factorial`（小写敏感）、T-SQL/Fabric `GET_BIT` 与 SQLite `GETBIT` 下沉。
+  - **搭档 `oss-sqlglot-2` 合入**：累计 18 次无冲突 `--no-ff` 合入（最新至 `42b1f61` `PERF-7`、`5c241dd` `OPT-MERGE-1` 与 `44f17dc` `OPT-ELIM-1`）；搭档当前正推进 `PERF-8`（仅改 `sqlglot/parser.py`）与三轮只读优化器/执行器红队审计，**严守绝不触碰 `sqlglot/parser.py`、`sqlglot/tokenizer_core.py`、`sqlglot/optimizer/` 与 `sqlglot/executor/`**。
+- **用户优先级与内存硬规矩（2026-12-06 锁定）**：
+  - **问题优先级**：真实数据库查出不同结果（静默错结果） > 崩溃/非法 SQL > 输出美观。
+  - **单 worker 内存纪律**：**严禁同时运行两个 Python 测试/检查进程**；平时迭代仅跑受影响测试，预提交审查员（`766f0a09`）做零 Python 进程的纯静态 diff 审查；单进程全量 `unittest` 只在准备提交前跑一次。
 - **新踩到的重要陷阱**：
   - `tests/test_dialect_entry_points.py` 会在 `tearDown()` 调用 `Dialect._classes.clear()`，导致 `self.dialect == ""` 在同进程后续测试静默失效，判断 base dialect **必须用 `self._is_base_dialect()`**。
   - `exp.Paren` 是 `exp.Unary` 子类，外层父节点加括号判断必须排除 `exp.Paren` 防止双重括号。
   - MySQL/T-SQL/Teradata 中 `1.0 / 3.0` 走 `DECIMAL` 除法会截断精度（MySQL 仅 5 位、Teradata 更短），浮点分数指数须用 `1E0 / 3`；T-SQL `POWER(x, y)` 返回值类型跟随 `x`（`INT` 会整除截断），须 `CAST(x AS FLOAT)`；StarRocks `ATAN` 仅支持单参（不同于 MySQL/Doris/SingleStore）。
+  - T-SQL 严格区分标量 `BIT` 与搜索谓词（包括简单 `CASE expr WHEN val` 需标量、`CASE WHEN cond` / `IIF` / `WHERE` / `HAVING` / `ON` / `MERGE WHEN` 需搜索条件）；ClickHouse `factorial()` 区分大小写；Doris/StarRocks/SingleStore 均支持 IEEE 特殊浮点而 MySQL 禁止。
   - BigQuery `ROUND(x, 0, 'ROUND_HALF_EVEN')` 与 Snowflake `ROUND(x, 0, 'HALF_TO_EVEN')` 均拒绝 `FLOAT64`/`FLOAT`/`DOUBLE` 输入，故 `RINT(x)` 必须走类型无关纯 SQL `CASE`；33 方言 AST 门禁当前基线期望 `1,995 / 2,015`（20 项已知有意修复，0 新增差异）。
 - **下一批高价值方言候选**：
-  - `MATH-10a`（`IS_NAN`/`IS_INF` 在 Snowflake / Spark·Hive·Databricks / Oracle / SQLite 补齐与 `NANVL` 联动）、`STR-3f`（SQLite `SPLIT_PART` / `SUBSTRING_INDEX`）、以及随时优先审合 `oss-sqlglot-2` 看板的 `PERF-7`。
+  - `STR-3f`（SQLite `SPLIT_PART` / `SUBSTRING_INDEX` 实库崩溃修复，仅改 `sqlglot/generators/sqlite.py`）、`MATH-11c`（Doris `BIT_TEST` 解析/生成 + MySQL/StarRocks/SingleStore/BigQuery/Presto `GETBIT` 下沉），以及随时优先审合 `oss-sqlglot-2` 看板的 `PERF-8` 与三轮优化器修复。
 
 ---
 
