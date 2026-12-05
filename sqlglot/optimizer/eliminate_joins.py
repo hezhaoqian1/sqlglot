@@ -752,6 +752,8 @@ def _is_joined_on_all_unique_outputs(
     for source_key, join_key in zip(source_keys, join_keys):
         if not isinstance(join_key, exp.Column):
             continue
+        if source_key.find(*exp.NONDETERMINISTIC_FUNCTIONS, exp.TableSample):
+            continue
         if _has_collate(outer_scope, source_key):
             continue
         annotate_key(source_key, outer_scope)
@@ -930,6 +932,14 @@ def _is_limit_1(scope: Scope) -> bool:
     )
 
 
+def _expr_table_names(expression: exp.Expr) -> set[str]:
+    tables = exp.column_table_names(expression)
+    for table_col in expression.find_all(exp.TableColumn):
+        if table_col.name:
+            tables.add(table_col.name)
+    return tables
+
+
 def join_condition(join: exp.Join) -> tuple[list[exp.Expr], list[exp.Expr], exp.Expr]:
     """
     Extract the join condition from a join expression.
@@ -947,8 +957,8 @@ def join_condition(join: exp.Join) -> tuple[list[exp.Expr], list[exp.Expr], exp.
 
     def extract_condition(condition: exp.Expr) -> None:
         left, right = condition.unnest_operands()
-        left_tables = exp.column_table_names(left)
-        right_tables = exp.column_table_names(right)
+        left_tables = _expr_table_names(left)
+        right_tables = _expr_table_names(right)
 
         if name in left_tables and name not in right_tables:
             join_key.append(left)
