@@ -1658,3 +1658,39 @@ class PostgresGenerator(generator.Generator):
             ],
         )
         return self.sql(self._wrap_predicate(expression, result))
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        suffix = expression.expression
+        if this is None or suffix is None:
+            return self.function_fallback_sql(expression)
+
+        len_this = exp.Length(this=this.copy())
+        len_suffix = exp.Length(this=suffix.copy())
+        rhs: exp.Expr = (
+            exp.paren(suffix.copy(), copy=False)
+            if isinstance(suffix, (exp.Connector, exp.Not, exp.Predicate))
+            else suffix.copy()
+        )
+        result = exp.and_(
+            len_this >= len_suffix,
+            exp.Substring(
+                this=this.copy(),
+                start=exp.Add(
+                    this=exp.Sub(this=len_this.copy(), expression=len_suffix.copy()),
+                    expression=exp.Literal.number(1),
+                ),
+                length=len_suffix.copy(),
+            ).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        result = exp.StrPosition(this=this.copy(), substr=expr.copy()) > 0
+        return self.sql(self._wrap_predicate(expression, result))

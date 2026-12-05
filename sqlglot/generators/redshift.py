@@ -118,7 +118,6 @@ class RedshiftGenerator(PostgresGenerator):
         exp.SortKeyProperty: lambda self, e: (
             f"{'COMPOUND ' if e.args['compound'] else ''}SORTKEY({self.format_args(*e.this)})"
         ),
-        exp.StartsWith: lambda self, e: f"{self.sql(e.this)} LIKE {self.sql(e.expression)} || '%'",
         exp.StringToArray: rename_func("SPLIT_TO_ARRAY"),
         exp.TableSample: no_tablesample_sql,
         exp.TsOrDsAdd: lambda self, e: self._date_delta_sql(e, "DATEADD"),
@@ -611,3 +610,45 @@ class RedshiftGenerator(PostgresGenerator):
             args.append(position)
 
         return self.func("REGEXP_REPLACE", *args)
+
+    def startswith_sql(self, expression: exp.StartsWith) -> str:
+        this = expression.this
+        prefix = expression.expression
+        if this is None or prefix is None:
+            return self.function_fallback_sql(expression)
+
+        unwrapped_prefix: exp.Expr | None = prefix
+        while isinstance(unwrapped_prefix, exp.Paren):
+            unwrapped_prefix = unwrapped_prefix.this
+
+        if (
+            unwrapped_prefix is not None
+            and unwrapped_prefix.is_string
+            and not any(c in unwrapped_prefix.name for c in "%_\\")
+        ):
+            lhs: exp.Expr = (
+                exp.paren(this.copy(), copy=False)
+                if isinstance(this, (exp.Connector, exp.Not, exp.Predicate))
+                else this.copy()
+            )
+            result: exp.Expr = exp.Like(
+                this=lhs,
+                expression=exp.DPipe(this=prefix.copy(), expression=exp.Literal.string("%")),
+            )
+            return self.sql(self._wrap_predicate(expression, result))
+
+        len_prefix = exp.Length(this=prefix.copy())
+        rhs: exp.Expr = (
+            exp.paren(prefix.copy(), copy=False)
+            if isinstance(prefix, (exp.Connector, exp.Not, exp.Predicate))
+            else prefix.copy()
+        )
+        result = exp.and_(
+            exp.Length(this=this.copy()) >= len_prefix,
+            exp.Substring(
+                this=this.copy(),
+                start=exp.Literal.number(1),
+                length=len_prefix.copy(),
+            ).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))

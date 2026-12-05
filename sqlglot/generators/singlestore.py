@@ -22,6 +22,9 @@ from sqlglot.generator import unsupported_args
 from sqlglot.generators.mysql import MySQLGenerator, date_add_sql
 
 
+_SINGLESTORE_REGEX_METACHARS = frozenset("\\.^$*+?()[]{}|\n\r")
+
+
 def _unicode_substitute(m: re.Match[str]) -> str:
     return chr(int(m.group(1), 16))
 
@@ -209,7 +212,6 @@ class SingleStoreGenerator(MySQLGenerator):
             e.this,
         ),
         exp.MD5Digest: lambda self, e: self.func("UNHEX", self.func("MD5", e.this)),
-        exp.Contains: rename_func("INSTR"),
         exp.RegexpExtractAll: unsupported_args("position", "occurrence", "group")(
             lambda self, e: self.func(
                 "REGEXP_MATCH",
@@ -217,9 +219,6 @@ class SingleStoreGenerator(MySQLGenerator):
                 e.expression,
                 e.args.get("parameters"),
             )
-        ),
-        exp.StartsWith: lambda self, e: self.func(
-            "REGEXP_INSTR", e.this, self.func("CONCAT", exp.Literal.string("^"), e.expression)
         ),
         exp.FromBase: lambda self, e: self.func(
             "CONV", e.this, e.expression, exp.Literal.number(10)
@@ -1779,3 +1778,65 @@ class SingleStoreGenerator(MySQLGenerator):
 
         repl_out = replacement if replacement is not None else exp.Literal.string("")
         return self.func("REGEXP_REPLACE", this, pattern, repl_out, params_out)
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        result = exp.StrPosition(this=this.copy(), substr=expr.copy()) > 0
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def startswith_sql(self, expression: exp.StartsWith) -> str:
+        this = expression.this
+        prefix = expression.expression
+        if this is None or prefix is None:
+            return self.function_fallback_sql(expression)
+
+        unwrapped_prefix: exp.Expr | None = prefix
+        while isinstance(unwrapped_prefix, exp.Paren):
+            unwrapped_prefix = unwrapped_prefix.this
+
+        if (
+            unwrapped_prefix is not None
+            and unwrapped_prefix.is_string
+            and unwrapped_prefix.name
+            and not any(c in _SINGLESTORE_REGEX_METACHARS for c in unwrapped_prefix.name)
+        ):
+            return self.func(
+                "REGEXP_INSTR",
+                this,
+                self.func("CONCAT", exp.Literal.string("^"), prefix),
+            )
+
+        len_prefix = exp.Length(this=prefix.copy())
+        rhs: exp.Expr = (
+            exp.paren(prefix.copy(), copy=False)
+            if isinstance(prefix, (exp.Connector, exp.Not, exp.Predicate))
+            else prefix.copy()
+        )
+        result = exp.and_(
+            exp.Length(this=this.copy()) >= len_prefix,
+            exp.Left(this=this.copy(), expression=len_prefix.copy()).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        suffix = expression.expression
+        if this is None or suffix is None:
+            return self.function_fallback_sql(expression)
+
+        len_suffix = exp.Length(this=suffix.copy())
+        rhs: exp.Expr = (
+            exp.paren(suffix.copy(), copy=False)
+            if isinstance(suffix, (exp.Connector, exp.Not, exp.Predicate))
+            else suffix.copy()
+        )
+        result = exp.and_(
+            exp.Length(this=this.copy()) >= len_suffix,
+            exp.Right(this=this.copy(), expression=len_suffix.copy()).eq(rhs),
+        )
+        return self.sql(self._wrap_predicate(expression, result))
