@@ -1198,3 +1198,35 @@ class TSQLGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
 
         return self.sql(exp.case().when(exp.false(), expr.copy()).else_(this.copy()))
+
+    def _bool_func_sql(self, expression: exp.Boolnot | exp.Booland | exp.Boolor) -> str:
+        cond = self._bool_cond_expr(expression)
+        if cond is None:
+            return self.function_fallback_sql(expression)
+
+        if self._is_boolean_predicate_context(expression):
+            if isinstance(expression, (exp.Booland, exp.Boolor)):
+                if not isinstance(expression.parent, exp.Paren):
+                    cond = exp.paren(cond, copy=False)
+            else:
+                cond = self._wrap_predicate(expression, cond)
+            return self.sql(cond)
+
+        not_cond = exp.not_(
+            cond.copy() if isinstance(cond, exp.Paren) else exp.paren(cond.copy(), copy=False),
+            copy=False,
+        )
+        return self.sql(
+            exp.case()
+            .when(cond, exp.cast(exp.Literal.number(1), exp.DType.BOOLEAN))
+            .when(not_cond, exp.cast(exp.Literal.number(0), exp.DType.BOOLEAN))
+        )
+
+    def boolnot_sql(self, expression: exp.Boolnot) -> str:
+        return self._bool_func_sql(expression)
+
+    def booland_sql(self, expression: exp.Booland) -> str:
+        return self._bool_func_sql(expression)
+
+    def boolor_sql(self, expression: exp.Boolor) -> str:
+        return self._bool_func_sql(expression)

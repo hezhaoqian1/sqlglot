@@ -620,6 +620,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.Uuid: rename_func("UUID_STRING"),
         exp.VarMap: lambda self, e: var_map_sql(self, e, "OBJECT_CONSTRUCT"),
         exp.Booland: rename_func("BOOLAND"),
+        exp.Boolnot: rename_func("BOOLNOT"),
         exp.Boolor: rename_func("BOOLOR"),
         exp.WeekOfYear: rename_func("WEEKISO"),
         exp.YearOfWeek: rename_func("YEAROFWEEK"),

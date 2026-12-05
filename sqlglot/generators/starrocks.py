@@ -93,6 +93,7 @@ class StarRocksGenerator(MySQLGenerator):
     SUPPORTS_CBRT = True
     SUPPORTS_HYPERBOLIC_TRIG = True
     SUPPORTS_NEGATIVE_FUNC = True
+    SUPPORTS_SPECIAL_FLOATS = True
 
     # StarRocks doesn't support "IS TRUE/FALSE" syntax.
     IS_BOOL_ALLOWED = False
