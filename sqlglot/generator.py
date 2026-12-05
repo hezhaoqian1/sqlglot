@@ -3599,11 +3599,62 @@ class Generator:
     def boolean_sql(self, expression: exp.Boolean) -> str:
         return "TRUE" if expression.this else "FALSE"
 
+    def _bool_cond_expr(
+        self, expression: exp.Boolnot | exp.Booland | exp.Boolor
+    ) -> exp.Expr | None:
+        this = expression.this
+        if this is None:
+            return None
+
+        round_input = expression.args.get("round_input")
+        if isinstance(expression, exp.Boolnot):
+            if round_input:
+                return exp.Round(this=this.copy()).eq(0)
+            return exp.not_(
+                this.copy() if isinstance(this, exp.Paren) else exp.paren(this.copy(), copy=False),
+                copy=False,
+            )
+
+        expr = expression.expression
+        if expr is None:
+            return None
+
+        if round_input:
+            left: exp.Expr = exp.Round(this=this.copy()).neq(0)
+            right: exp.Expr = exp.Round(this=expr.copy()).neq(0)
+        else:
+            left = (
+                this.copy() if isinstance(this, exp.Paren) else exp.paren(this.copy(), copy=False)
+            )
+            right = (
+                expr.copy() if isinstance(expr, exp.Paren) else exp.paren(expr.copy(), copy=False)
+            )
+
+        if isinstance(expression, exp.Booland):
+            return exp.and_(left, right, wrap=False)
+        return exp.or_(left, right, wrap=False)
+
+    def boolnot_sql(self, expression: exp.Boolnot) -> str:
+        cond = self._bool_cond_expr(expression)
+        if cond is None:
+            return self.function_fallback_sql(expression)
+        return self.sql(self._wrap_predicate(expression, cond))
+
     def booland_sql(self, expression: exp.Booland) -> str:
-        return f"(({self.sql(expression, 'this')}) AND ({self.sql(expression, 'expression')}))"
+        cond = self._bool_cond_expr(expression)
+        if cond is None:
+            return self.function_fallback_sql(expression)
+        if not isinstance(expression.parent, exp.Paren):
+            cond = exp.paren(cond, copy=False)
+        return self.sql(cond)
 
     def boolor_sql(self, expression: exp.Boolor) -> str:
-        return f"(({self.sql(expression, 'this')}) OR ({self.sql(expression, 'expression')}))"
+        cond = self._bool_cond_expr(expression)
+        if cond is None:
+            return self.function_fallback_sql(expression)
+        if not isinstance(expression.parent, exp.Paren):
+            cond = exp.paren(cond, copy=False)
+        return self.sql(cond)
 
     def order_sql(self, expression: exp.Order, flat: bool = False) -> str:
         this = self.sql(expression, "this")
