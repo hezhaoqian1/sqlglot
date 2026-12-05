@@ -101,13 +101,7 @@ def eliminate_subqueries(expression: E) -> E:
     existing_ctes: ExistingCTEsMapping = {}
 
     with_: exp.With | None = root.expression.args.get("with_")
-    recursive: bool | None = False
-    if with_:
-        recursive = with_.args.get("recursive")
-        with_exprs: list[exp.CTE] = with_.expressions
-        for cte in with_exprs:
-            if not cte.alias_column_names and _is_deduplicable_cte(cte.this):
-                existing_ctes[cte.this] = cte.alias
+    recursive: bool | None = with_.args.get("recursive") if with_ else False
     new_ctes: list[exp.Expr] = []
     unhoisted_ctes: dict[int, set[str]] = defaultdict(set)
 
@@ -123,10 +117,16 @@ def eliminate_subqueries(expression: E) -> E:
             if new_cte:
                 new_ctes.append(new_cte)
 
-        # Append the existing CTE itself
+        # Append the existing CTE itself, then register it for deduplicating later scopes.
         cte_parent = _find_cte(cte_scope.expression)
         if cte_parent:
             new_ctes.append(cte_parent)
+            if (
+                not cte_parent.alias_column_names
+                and _is_deduplicable_cte(cte_parent.this)
+                and cte_parent.this not in existing_ctes
+            ):
+                existing_ctes[cte_parent.this] = cte_parent.alias
 
     # Now append the rest
     for scope in itertools.chain(
@@ -284,9 +284,28 @@ def _has_internal_from_source(child: Scope, scope: Scope) -> bool:
     return False
 
 
-def _has_unqualified_having_or_qualify_col(scope: Scope) -> bool:
+def _lost_outer_select_aliases(scope: Scope, root: Scope) -> tuple[bool, set[str]]:
+    aliases: set[str] = set()
+    cur: Scope | None = scope
+    while cur and cur is not root and cur.can_be_correlated and cur.parent:
+        parent = cur.parent
+        if parent.is_udtf:
+            cur = parent.parent if parent.can_be_correlated else None
+            continue
+        if cur.is_subquery and isinstance(parent.expression, exp.Query):
+            for name in parent.expression.named_selects:
+                if name == "*":
+                    return True, aliases
+                if name:
+                    aliases.add(name.lower())
+        cur = parent
+    return False, aliases
+
+
+def _unqualified_having_or_qualify_cols(scope: Scope) -> list[exp.Column]:
     if not isinstance(scope.expression, exp.Select):
-        return False
+        return []
+    cols: list[exp.Column] = []
     for clause in (scope.expression.args.get("having"), scope.expression.args.get("qualify")):
         if not clause:
             continue
@@ -297,8 +316,8 @@ def _has_unqualified_having_or_qualify_col(scope: Scope) -> bool:
                 and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
                 and not is_lambda_param(node, clause)
             ):
-                return True
-    return False
+                cols.append(node)
+    return cols
 
 
 def _has_external_correlation(scope: Scope, root: Scope) -> bool:
@@ -306,12 +325,20 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
         return False
 
     has_lost_outer: bool | None = None
+    lost_select_aliases: tuple[bool, set[str]] | None = None
 
     def _loses_outer() -> bool:
         nonlocal has_lost_outer
         if has_lost_outer is None:
             has_lost_outer = _has_lost_outer_source(scope, root)
         return has_lost_outer
+
+    def _loses_select_alias(names: set[str]) -> bool:
+        nonlocal lost_select_aliases
+        if lost_select_aliases is None:
+            lost_select_aliases = _lost_outer_select_aliases(scope, root)
+        has_star, aliases = lost_select_aliases
+        return has_star or bool(names & aliases)
 
     stack = [scope]
     while stack:
@@ -321,7 +348,7 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
             if cte and cte.parent is None:
                 continue
 
-        has_unqualified = False
+        unqualified_names: set[str] = set()
         col_index = cur.column_index
         for col in cur.columns:
             if id(col) not in col_index:
@@ -330,18 +357,22 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
                 if not _is_internal_source(cur, scope, col):
                     return True
             else:
-                has_unqualified = True
+                unqualified_names.add(col.name.lower())
 
         for table_col in cur.table_columns:
             if not _is_internal_source(cur, scope, table_col):
                 return True
 
-        if not has_unqualified and (
-            _has_unqualified_having_or_qualify_col(cur) or unqualified_tvf_columns(cur)
+        for extra_col in itertools.chain(
+            _unqualified_having_or_qualify_cols(cur), unqualified_tvf_columns(cur)
         ):
-            has_unqualified = True
+            unqualified_names.add(extra_col.name.lower())
 
-        if has_unqualified and (_loses_outer() or not _has_internal_from_source(cur, scope)):
+        if unqualified_names and (
+            _loses_outer()
+            or not _has_internal_from_source(cur, scope)
+            or _loses_select_alias(unqualified_names)
+        ):
             return True
 
         for child in itertools.chain(
