@@ -2255,7 +2255,17 @@ class Generator:
 
     def filter_sql(self, expression: exp.Filter) -> str:
         this = self.sql(expression, "this")
-        where = self.sql(expression, "expression").strip()
+        where_expr = expression.expression
+        if (
+            isinstance(where_expr, exp.Where)
+            and where_expr.this is not None
+            and (null_pred := self._arrayagg_null_filter_predicate(expression.this)) is not None
+        ):
+            where_copy = where_expr.copy()
+            where_copy.set("this", where_copy.this.and_(null_pred))
+            where = self.sql(where_copy).strip()
+        else:
+            where = self.sql(expression, "expression").strip()
         return f"{this} FILTER({where})"
 
     def per_sql(self, expression: exp.Per) -> str:
@@ -7613,6 +7623,30 @@ class Generator:
 
         return self.func("JSON_EXISTS", this, path)
 
+    def _arrayagg_null_filter_predicate(self, expression: exp.Expr | None) -> exp.Expr | None:
+        if not self.dialect.ARRAY_AGG_INCLUDES_NULLS or expression is None:
+            return None
+
+        target = expression
+        if isinstance(target, (exp.IgnoreNulls, exp.WithinGroup)):
+            target = target.this
+        if not isinstance(target, exp.ArrayAgg) or not target.args.get("nulls_excluded"):
+            return None
+
+        col = target.this
+        if isinstance(col, exp.Order):
+            col = col.this
+        if isinstance(col, exp.IgnoreNulls):
+            col = col.this
+        if col is None:
+            return None
+
+        if isinstance(col, exp.Distinct):
+            parts = [e.copy().is_(exp.null()).not_() for e in col.expressions]
+            return exp.and_(*parts) if parts else None
+
+        return col.copy().is_(exp.null()).not_()
+
     def _add_arrayagg_null_filter(
         self,
         array_agg_sql: str,
@@ -7638,10 +7672,15 @@ class Generator:
             return array_agg_sql
 
         parent = array_agg_expr.parent
+        if isinstance(parent, (exp.IgnoreNulls, exp.WithinGroup)):
+            parent = parent.parent
         if isinstance(parent, exp.Filter):
-            parent_cond = parent.expression.this
-            parent_cond.replace(parent_cond.and_(column_expr.is_(exp.null()).not_()))
-        elif column_expr.find(exp.Column):
+            # Merged non-mutatingly in filter_sql to avoid mutating the AST or duplicating FILTER.
+            return array_agg_sql
+
+        if isinstance(column_expr, exp.IgnoreNulls):
+            column_expr = column_expr.this
+        if column_expr.find(exp.Column):
             # Do not add the filter if the input is not a column (e.g. literal, struct etc)
             # DISTINCT is already present in the agg function, do not propagate it to FILTER as well
             this_sql = (

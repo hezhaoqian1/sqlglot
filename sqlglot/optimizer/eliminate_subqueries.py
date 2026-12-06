@@ -95,11 +95,16 @@ def eliminate_subqueries(expression: E) -> E:
     # We don't want to create new CTEs that conflict with these names.
     taken: TakenNameMapping = {}
 
-    # All CTE aliases in the root scope are taken
+    # All CTE aliases in the root scope are taken (including non-query scalar/lambda CTEs)
+    with_: exp.With | None = root.expression.args.get("with_")
     for scope in root.cte_scopes:
         parent = _find_cte(scope.expression)
         if parent:
             taken[parent.alias] = scope
+    if with_:
+        for cte_expr in with_.expressions:
+            if cte_expr.alias and cte_expr.alias not in taken:
+                taken[cte_expr.alias] = root
 
     # All table names are taken
     for scope in root.traverse():
@@ -119,34 +124,46 @@ def eliminate_subqueries(expression: E) -> E:
     # Existing CTES in the root expression. We'll use this for deduplication.
     existing_ctes: ExistingCTEsMapping = {}
 
-    with_: exp.With | None = root.expression.args.get("with_")
     recursive: bool | None = with_.args.get("recursive") if with_ else False
     new_ctes: list[exp.Expr] = []
     unhoisted_ctes: dict[int, set[str]] = defaultdict(set)
 
+    cte_scopes_by_cte: dict[int, Scope] = {}
+    for cte_scope in root.cte_scopes:
+        cte_parent = _find_cte(cte_scope.expression)
+        if cte_parent is not None:
+            cte_scopes_by_cte[id(cte_parent)] = cte_scope
+
     # We're adding more CTEs, but we want to maintain the DAG order.
     # Derived tables within an existing CTE need to come before the existing CTE.
-    for cte_scope in root.cte_scopes:
-        # Append all the new CTEs from this existing CTE
-        for scope in cte_scope.traverse():
-            if scope is cte_scope:
-                # Don't try to eliminate this CTE itself
+    if with_:
+        for cte_expr in with_.expressions:
+            matched_scope = cte_scopes_by_cte.get(id(cte_expr))
+            if matched_scope is None:
+                # Non-query CTEs (e.g. ClickHouse scalar/lambda expressions) have no scope in
+                # root.cte_scopes; preserve them verbatim in original order.
+                new_ctes.append(cte_expr)
                 continue
-            new_cte = _eliminate(scope, root, existing_ctes, taken, unhoisted_ctes)
-            if new_cte:
-                new_ctes.append(new_cte)
 
-        # Append the existing CTE itself, then register it for deduplicating later scopes.
-        cte_parent = _find_cte(cte_scope.expression)
-        if cte_parent:
-            new_ctes.append(cte_parent)
+            # Append all the new CTEs from this existing CTE
+            for scope in matched_scope.traverse():
+                if scope is matched_scope:
+                    # Don't try to eliminate this CTE itself
+                    continue
+                new_cte = _eliminate(scope, root, existing_ctes, taken, unhoisted_ctes)
+                if new_cte:
+                    new_ctes.append(new_cte)
+
+            # Append the existing CTE itself, then register it for deduplicating later scopes.
+            new_ctes.append(cte_expr)
             if (
-                not cte_parent.alias_column_names
-                and _is_deduplicable_cte(cte_parent.this)
-                and not _is_non_deduplicable_root_cte(cte_parent, bool(recursive))
-                and cte_parent.this not in existing_ctes
+                isinstance(cte_expr, exp.CTE)
+                and not cte_expr.alias_column_names
+                and _is_deduplicable_cte(cte_expr.this)
+                and not _is_non_deduplicable_root_cte(cte_expr, bool(recursive))
+                and cte_expr.this not in existing_ctes
             ):
-                existing_ctes[cte_parent.this] = cte_parent.alias
+                existing_ctes[cte_expr.this] = cte_expr.alias
 
     # Now append the rest
     for scope in itertools.chain(
