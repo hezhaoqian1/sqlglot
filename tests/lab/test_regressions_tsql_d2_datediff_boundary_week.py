@@ -8,6 +8,12 @@ from sqlglot import ErrorLevel, exp, parse_one
 
 
 class TestTSQLD2DateDiffBoundaryWeek(unittest.TestCase):
+    def setUp(self) -> None:
+        self.con = duckdb.connect()
+
+    def tearDown(self) -> None:
+        self.con.close()
+
     def test_tsql_datediff_ast_boundary_and_sunday_week(self):
         for dialect, ts_type in (("tsql", "DATETIME2"), ("fabric", "DATETIME2(6)")):
             for fn in ("DATEDIFF", "DATEDIFF_BIG"):
@@ -66,7 +72,7 @@ class TestTSQLD2DateDiffBoundaryWeek(unittest.TestCase):
                 duck_sql = parse_one(tsql, read="tsql").sql(
                     "duckdb", unsupported_level=ErrorLevel.RAISE
                 )
-                row = duckdb.execute(duck_sql).fetchone()
+                row = self.con.execute(duck_sql).fetchone()
                 self.assertIsNotNone(row)
                 assert row is not None
                 self.assertEqual(row[0], expected, msg=f"duckdb sql: {duck_sql}")
@@ -164,7 +170,7 @@ class TestTSQLD2DateDiffBoundaryWeek(unittest.TestCase):
                 )
                 self.assertIn("DATE_TRUNC('WEEK'", pg_sql)
                 self.assertIn("/ 7 AS BIGINT", pg_sql)
-                row = duckdb.execute(pg_sql).fetchone()
+                row = self.con.execute(pg_sql).fetchone()
                 assert row is not None
                 self.assertEqual(row[0], expected, msg=f"postgres sql: {pg_sql}")
 

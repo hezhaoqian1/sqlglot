@@ -18,6 +18,7 @@ from sqlglot.helper import tsort
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.helpers import (
     SHADOWED_OUTER_META,
+    enclosing_semi_join,
     is_comma_join,
     is_implicit_group_by_all,
     is_lambda_param,
@@ -2486,7 +2487,14 @@ def _qualify_columns(
         column_table = column.table
         column_name = column.name
 
-        if column_table and column_table in scope.sources:
+        if (
+            column_table
+            and column_table in scope.sources
+            and (
+                column_table not in scope.semi_or_anti_join_tables
+                or enclosing_semi_join(column, scope) == column_table
+            )
+        ):
             column_source = scope.sources[column_table]
             source_columns = resolver.get_source_columns(column_table)
             pivots = (

@@ -21,6 +21,12 @@ def _bq_slice(arr, start, end):
 
 
 class TestBQS2ArraySlice(unittest.TestCase):
+    def setUp(self) -> None:
+        self.con = duckdb.connect()
+
+    def tearDown(self) -> None:
+        self.con.close()
+
     def test_bigquery_array_slice_duckdb_live(self):
         arr = [10, 20, 30, 40, 50]
         pairs = [
@@ -53,49 +59,45 @@ class TestBQS2ArraySlice(unittest.TestCase):
                     f"SELECT ARRAY_SLICE([10, 20, 30, 40, 50], {s}, {e})",
                     read="bigquery",
                 ).sql("duckdb", unsupported_level=ErrorLevel.RAISE)
-                row = duckdb.execute(duck_sql).fetchone()
+                row = self.con.execute(duck_sql).fetchone()
                 assert row is not None
                 self.assertEqual(row[0], _bq_slice(arr, s, e), msg=duck_sql)
 
         # Dynamic column bounds + empty array + NULL propagation
-        con = duckdb.connect()
-        try:
-            con.execute(
-                "CREATE TABLE t AS SELECT * FROM "
-                "(VALUES (0, [10, 20, 30, 40]), (1, [10, 20, 30, 40]), (2, CAST([] AS INT[]))) AS v(id, arr)"
-            )
-            duck_sql = parse_one(
-                "SELECT id, ARRAY_SLICE(arr, id, id + 1) FROM t ORDER BY id",
-                read="bigquery",
-            ).sql("duckdb", unsupported_level=ErrorLevel.RAISE)
-            self.assertEqual(
-                con.execute(duck_sql).fetchall(),
-                [(0, [10, 20]), (1, [20, 30]), (2, [])],
-                msg=duck_sql,
-            )
-            null_sql = parse_one(
-                "SELECT ARRAY_SLICE([10, 20, 30], CAST(NULL AS INT64), 1), "
-                "ARRAY_SLICE(CAST(NULL AS ARRAY<INT64>), 0, 1)",
-                read="bigquery",
-            ).sql("duckdb", unsupported_level=ErrorLevel.RAISE)
-            self.assertEqual(con.execute(null_sql).fetchone(), (None, None), msg=null_sql)
+        self.con.execute(
+            "CREATE TABLE t AS SELECT * FROM "
+            "(VALUES (0, [10, 20, 30, 40]), (1, [10, 20, 30, 40]), (2, CAST([] AS INT[]))) AS v(id, arr)"
+        )
+        duck_sql = parse_one(
+            "SELECT id, ARRAY_SLICE(arr, id, id + 1) FROM t ORDER BY id",
+            read="bigquery",
+        ).sql("duckdb", unsupported_level=ErrorLevel.RAISE)
+        self.assertEqual(
+            self.con.execute(duck_sql).fetchall(),
+            [(0, [10, 20]), (1, [20, 30]), (2, [])],
+            msg=duck_sql,
+        )
+        null_sql = parse_one(
+            "SELECT ARRAY_SLICE([10, 20, 30], CAST(NULL AS INT64), 1), "
+            "ARRAY_SLICE(CAST(NULL AS ARRAY<INT64>), 0, 1)",
+            read="bigquery",
+        ).sql("duckdb", unsupported_level=ErrorLevel.RAISE)
+        self.assertEqual(self.con.execute(null_sql).fetchone(), (None, None), msg=null_sql)
 
-            # Bitwise lower-precedence bounds must be parenthesized before + 1 / - 1
-            con.execute("CREATE TABLE bt AS SELECT [10, 20, 30, 40, 50] AS arr, 1 AS s, 1 AS e")
-            for bq_sql, expected in (
-                ("SELECT ARRAY_SLICE(arr, 0, e & 1) FROM bt", [10, 20]),
-                ("SELECT ARRAY_SLICE(arr, 0, e | 2) FROM bt", [10, 20, 30, 40]),
-                ("SELECT ARRAY_SLICE(arr, s | 1, 3) FROM bt", [20, 30, 40]),
-            ):
-                with self.subTest(bq_sql=bq_sql):
-                    dk = parse_one(bq_sql, read="bigquery").sql(
-                        "duckdb", unsupported_level=ErrorLevel.RAISE
-                    )
-                    row = con.execute(dk).fetchone()
-                    assert row is not None
-                    self.assertEqual(row[0], expected, msg=dk)
-        finally:
-            con.close()
+        # Bitwise lower-precedence bounds must be parenthesized before + 1 / - 1
+        self.con.execute("CREATE TABLE bt AS SELECT [10, 20, 30, 40, 50] AS arr, 1 AS s, 1 AS e")
+        for bq_sql, expected in (
+            ("SELECT ARRAY_SLICE(arr, 0, e & 1) FROM bt", [10, 20]),
+            ("SELECT ARRAY_SLICE(arr, 0, e | 2) FROM bt", [10, 20, 30, 40]),
+            ("SELECT ARRAY_SLICE(arr, s | 1, 3) FROM bt", [20, 30, 40]),
+        ):
+            with self.subTest(bq_sql=bq_sql):
+                dk = parse_one(bq_sql, read="bigquery").sql(
+                    "duckdb", unsupported_level=ErrorLevel.RAISE
+                )
+                row = self.con.execute(dk).fetchone()
+                assert row is not None
+                self.assertEqual(row[0], expected, msg=dk)
 
     def test_bigquery_and_snowflake_array_slice_to_spark_presto(self):
         # BigQuery (0-based, inclusive end) -> Spark/Databricks/Presto/Trino (1-based, length)

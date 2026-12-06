@@ -129,6 +129,7 @@ class Scope:
     _local_columns: list[exp.Column] | None
     _pivots: list[exp.Pivot] | None
     _references: list[tuple[str, exp.Selectable]] | None
+    _preceding_sources: frozenset[str]
 
     def __init__(
         self,
@@ -140,6 +141,7 @@ class Scope:
         lateral_sources: dict[str, exp.Table | Scope] | None = None,
         cte_sources: dict[str, exp.Table | Scope] | None = None,
         can_be_correlated: bool | None = None,
+        preceding_sources: frozenset[str] = frozenset(),
     ) -> None:
         self.expression = expression
         self.sources = sources or {}
@@ -157,6 +159,7 @@ class Scope:
         self.set_operation_scopes: list[Scope] = []
         self.udtf_scopes: list[Scope] = []
         self.can_be_correlated = can_be_correlated
+        self._preceding_sources = preceding_sources
         self.clear_cache()
 
     def clear_column_cache(self) -> None:
@@ -198,6 +201,7 @@ class Scope:
         cte_sources: dict[str, exp.Table | Scope] | None = None,
         lateral_sources: dict[str, exp.Table | Scope] | None = None,
         outer_columns: list[str] | None = None,
+        preceding_sources: frozenset[str] = frozenset(),
     ) -> Scope:
         """Branch from the current scope to a new, inner scope"""
         return Scope(
@@ -210,6 +214,7 @@ class Scope:
             can_be_correlated=self.can_be_correlated
             or scope_type in (ScopeType.SUBQUERY, ScopeType.UDTF),
             outer_columns=outer_columns,
+            preceding_sources=preceding_sources,
         )
 
     def _collect(self) -> None:
@@ -552,13 +557,20 @@ class Scope:
             columns = self._raw_columns
 
             external_columns = [
-                column
-                for scope in itertools.chain(
-                    self.subquery_scopes,
-                    (dts for dts in self.derived_table_scopes if dts.can_be_correlated),
-                )
-                for column in scope.external_columns
+                column for scope in self.subquery_scopes for column in scope.external_columns
             ]
+            if self.derived_table_scopes:
+                for dts in self.derived_table_scopes:
+                    if dts.can_be_correlated:
+                        for column in dts.external_columns:
+                            table = (
+                                column.text("catalog") or column.text("db") or column.text("table")
+                            )
+                            if not table or (
+                                table in dts._preceding_sources
+                                and table not in self.semi_or_anti_join_tables
+                            ):
+                                external_columns.append(column)
             if self.udtf_scopes:
                 for udtf_scope in self.udtf_scopes:
                     for column in udtf_scope.external_columns:
@@ -705,9 +717,9 @@ class Scope:
             list[exp.Column]: Column instances that don't reference sources in the current scope.
         """
         if self._external_columns is None:
-            # Correlated CTEs cannot see this scope's own FROM/JOIN sources, and UDTFs/LATERALs
-            # can only see their preceding non-semi `lateral_sources`, so any other external
-            # columns propagate directly out past this scope's local sources.
+            # Correlated CTEs cannot see this scope's own FROM/JOIN sources, while derived
+            # tables and UDTFs/LATERALs can only see their preceding non-semi siblings, so
+            # any other external columns propagate directly out past this scope's local sources.
             bypass_external_columns: list[exp.Column] | None = None
             if self.cte_scopes:
                 for cte_scope in self.cte_scopes:
@@ -716,6 +728,21 @@ class Scope:
                             bypass_external_columns = list(ext)
                         else:
                             bypass_external_columns.extend(ext)
+            if self.derived_table_scopes:
+                for dts in self.derived_table_scopes:
+                    if dts.can_be_correlated:
+                        for column in dts.external_columns:
+                            table = (
+                                column.text("catalog") or column.text("db") or column.text("table")
+                            )
+                            if table and (
+                                table not in dts._preceding_sources
+                                or table in self.semi_or_anti_join_tables
+                            ):
+                                if bypass_external_columns is None:
+                                    bypass_external_columns = [column]
+                                else:
+                                    bypass_external_columns.append(column)
             if self.udtf_scopes:
                 for udtf_scope in self.udtf_scopes:
                     if udtf_scope.can_be_correlated:
@@ -739,13 +766,25 @@ class Scope:
                 if bypass_external_columns:
                     self._external_columns.extend(bypass_external_columns)
             else:
-                local_source_names = {name for name, _ in self.references}
-                self._external_columns = [
-                    c
-                    for c in self.columns
-                    if c.text("table") not in local_source_names
-                    and c.text("table") not in self.semi_or_anti_join_tables
-                ]
+                semi_anti = self.semi_or_anti_join_tables
+                if semi_anti:
+                    local_source_names = {
+                        name for name, _ in self.references if name not in semi_anti
+                    }
+                    self._external_columns = [
+                        c
+                        for c in self.columns
+                        if (table := c.text("table")) not in local_source_names
+                        and (
+                            table not in semi_anti
+                            or _enclosing_semi_join(c, self.expression) != table
+                        )
+                    ]
+                else:
+                    local_source_names = {name for name, _ in self.references}
+                    self._external_columns = [
+                        c for c in self.columns if c.text("table") not in local_source_names
+                    ]
                 if bypass_external_columns:
                     self._external_columns.extend(bypass_external_columns)
 
@@ -880,6 +919,9 @@ class Scope:
         old_name = old_name or ""
         if old_name in self.sources:
             self.sources[new_name] = self.sources.pop(old_name)
+        for dts in self.derived_table_scopes:
+            if old_name in dts._preceding_sources:
+                dts._preceding_sources = (dts._preceding_sources - {old_name}) | {new_name}
 
     def add_source(self, name: str, source: exp.Table | Scope) -> None:
         """Add a source to this scope"""
@@ -1337,6 +1379,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
         # TODO (mypyc): rebind to exp.Expr to avoid DerivedTable/UDTF trait vtable dispatch
         node: exp.Expr = expression
 
+        preceding_sources: frozenset[str] = frozenset()
         if isinstance(expression, exp.UDTF):
             lateral_sources = (
                 {k: v for k, v in sources.items() if k not in semi_anti_sources}
@@ -1347,6 +1390,11 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
             lateral_sources = None
+            preceding_sources = (
+                frozenset(k for k in sources if k not in semi_anti_sources)
+                if semi_anti_sources
+                else frozenset(sources)
+            )
             scope_type = ScopeType.DERIVED_TABLE
             scopes = scope.derived_table_scopes
             if node is not scope.expression and (joins := node.args.get("joins")):
@@ -1370,6 +1418,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
                 lateral_sources=lateral_sources,
                 outer_columns=node.alias_column_names,
                 scope_type=scope_type,
+                preceding_sources=preceding_sources,
             )
         ):
             yield child_scope
@@ -1685,6 +1734,21 @@ def find_in_scope(
         the criteria was found.
     """
     return next(find_all_in_scope(expression, *expression_types), None)
+
+
+def _enclosing_semi_join(node: exp.Expr, scope_expr: exp.Expr) -> str | None:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope_expr:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.Join)
+            and cur.arg_key == "on"
+            and parent.is_semi_or_anti_join
+            and parent.find_ancestor(exp.Select) is scope_expr
+        ):
+            return parent.alias_or_name or None
+        cur = parent
+    return None
 
 
 def _get_source_alias(expression: exp.Expr) -> str:

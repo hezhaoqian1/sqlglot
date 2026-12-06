@@ -6,6 +6,12 @@ from sqlglot import ErrorLevel, exp, parse_one
 
 
 class TestSFS2ArrayPositionAndOverlaps(unittest.TestCase):
+    def setUp(self) -> None:
+        self.con = duckdb.connect()
+
+    def tearDown(self) -> None:
+        self.con.close()
+
     def test_snowflake_array_position_duckdb_live_precedence_and_values(self):
         cases = [
             # Basic 0-based hit & NULL miss
@@ -26,7 +32,7 @@ class TestSFS2ArrayPositionAndOverlaps(unittest.TestCase):
                 duck_sql = parse_one(sf_sql, read="snowflake").sql(
                     "duckdb", unsupported_level=ErrorLevel.RAISE
                 )
-                row = duckdb.execute(duck_sql).fetchone()
+                row = self.con.execute(duck_sql).fetchone()
                 assert row is not None
                 self.assertEqual(row[0], expected, msg=f"duckdb sql: {duck_sql}")
 
@@ -123,6 +129,6 @@ class TestSFS2ArrayPositionAndOverlaps(unittest.TestCase):
             ("SELECT ARRAYS_OVERLAP(ARRAY(1, 2), ARRAY(3, 4))", False),
         ):
             dk = parse_one(sql, read="spark").sql("duckdb")
-            row = duckdb.execute(dk).fetchone()
+            row = self.con.execute(dk).fetchone()
             assert row is not None
             self.assertEqual(row[0], expected, msg=dk)
