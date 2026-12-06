@@ -7389,22 +7389,43 @@ class Parser:
                 )
             elif token_type == TokenType.DQMARK:
                 self._advance()
+                comments = self._prev_comments
+                if comments:
+                    self._prev_comments = []
                 this = self.expression(
-                    exp.Coalesce(this=this, expressions=ensure_list(self._parse_term()))
+                    exp.Coalesce(this=this, expressions=ensure_list(self._parse_term())),
+                    comments=comments,
                 )
             elif token_type == TokenType.LT and self._next.token_type == TokenType.LT:
-                self._advance(2)
+                self._advance()
+                comments = list(self._prev_comments) if self._prev_comments else []
+                self._advance()
+                if self._prev_comments:
+                    comments.extend(self._prev_comments)
+                    self._prev_comments = []
                 this = self.expression(
-                    exp.BitwiseLeftShift(this=this, expression=self._parse_term())
+                    exp.BitwiseLeftShift(this=this, expression=self._parse_term()),
+                    comments=comments or None,
                 )
             elif token_type == TokenType.GT and self._next.token_type == TokenType.GT:
-                self._advance(2)
+                self._advance()
+                comments = list(self._prev_comments) if self._prev_comments else []
+                self._advance()
+                if self._prev_comments:
+                    comments.extend(self._prev_comments)
+                    self._prev_comments = []
                 this = self.expression(
-                    exp.BitwiseRightShift(this=this, expression=self._parse_term())
+                    exp.BitwiseRightShift(this=this, expression=self._parse_term()),
+                    comments=comments or None,
                 )
             elif self.JSON_OPERATORS and token_type in self.JSON_OPERATORS:
                 self._advance()
+                comments = self._prev_comments
+                if comments:
+                    self._prev_comments = []
                 this = self.JSON_OPERATORS[token_type](self, this, self._parse_term())
+                if comments and this:
+                    this.add_comments(comments)
             else:
                 break
 
@@ -8161,6 +8182,7 @@ class Parser:
         self,
         this: exp.Expr | None,
         path_parts: list[exp.JSONPathPart],
+        comments: list[str] | None = None,
     ) -> tuple[exp.Expr | None, list[exp.JSONPathPart]]:
         if len(path_parts) > 1:
             this = self.expression(
@@ -8169,7 +8191,8 @@ class Parser:
                     expression=exp.JSONPath(expressions=path_parts),
                     variant_extract=True,
                     requires_json=self.JSON_EXTRACT_REQUIRES_JSON_EXPRESSION,
-                )
+                ),
+                comments=comments or None,
             )
             path_parts = [exp.JSONPathRoot()]
 
@@ -8177,58 +8200,108 @@ class Parser:
 
     def _parse_colon_as_variant_extract(self, this: exp.Expr | None) -> exp.Expr | None:
         path_parts: list[exp.JSONPathPart] = [exp.JSONPathRoot()]
+        extract_comments: list[str] = []
 
         while self._match(TokenType.COLON):
+            colon_comments = self._prev_comments
+            if colon_comments:
+                self._prev_comments = []
+
             if not self.COLON_CHAIN_IS_SINGLE_EXTRACT:
-                this, path_parts = self._build_json_extract(this, path_parts)
+                this, path_parts = self._build_json_extract(this, path_parts, extract_comments)
+                extract_comments = []
+
+            if colon_comments:
+                extract_comments.extend(colon_comments)
 
             key = self._parse_id_var(any_token=True, tokens=(TokenType.SELECT,))
 
             if key:
                 quoted = isinstance(key, exp.Identifier) and key.quoted
                 path_parts.append(exp.JSONPathKey(this=key.name, quoted=quoted))
+                if key.comments:
+                    extract_comments.extend(key.comments)
 
             while True:
                 if self._match(TokenType.DOT):
+                    dot_comments = self._prev_comments
+                    if dot_comments:
+                        extract_comments.extend(dot_comments)
+                        self._prev_comments = []
                     next_key = self._parse_id_var(any_token=True, tokens=(TokenType.SELECT,))
 
                     if next_key:
                         quoted = isinstance(next_key, exp.Identifier) and next_key.quoted
                         path_parts.append(exp.JSONPathKey(this=next_key.name, quoted=quoted))
+                        if next_key.comments:
+                            extract_comments.extend(next_key.comments)
                 elif self._match(TokenType.L_BRACKET):
+                    lbracket_comments = self._prev_comments
+                    if lbracket_comments:
+                        self._prev_comments = []
+
                     bracket_expr = self._parse_bracket_key_value()
 
                     if not self._match(TokenType.R_BRACKET):
                         self.raise_error("Expected ]")
 
-                    if bracket_expr:
+                    rbracket_comments = self._prev_comments
+                    if rbracket_comments:
+                        self._prev_comments = []
+
+                    if bracket_expr and (
+                        bracket_expr.is_string or bracket_expr.is_star or bracket_expr.is_number
+                    ):
+                        if lbracket_comments:
+                            extract_comments.extend(lbracket_comments)
+                        if bracket_expr.comments:
+                            extract_comments.extend(bracket_expr.comments)
+                        if rbracket_comments:
+                            extract_comments.extend(rbracket_comments)
                         if bracket_expr.is_string:
                             path_parts.append(exp.JSONPathKey(this=bracket_expr.name, quoted=True))
                         elif bracket_expr.is_star:
                             path_parts.append(exp.JSONPathSubscript(this=exp.JSONPathWildcard()))
-                        elif bracket_expr.is_number:
-                            path_parts.append(exp.JSONPathSubscript(this=bracket_expr.to_py()))
                         else:
-                            this, path_parts = self._build_json_extract(this, path_parts)
+                            path_parts.append(exp.JSONPathSubscript(this=bracket_expr.to_py()))
+                    elif bracket_expr:
+                        this, path_parts = self._build_json_extract(
+                            this, path_parts, extract_comments
+                        )
+                        extract_comments = []
 
-                            this = self.expression(
-                                exp.Bracket(
-                                    this=this, expressions=[bracket_expr], json_access=True
-                                ),
-                            )
+                        bracket_comments = [
+                            *(lbracket_comments or ()),
+                            *(rbracket_comments or ()),
+                        ]
+                        this = self.expression(
+                            exp.Bracket(this=this, expressions=[bracket_expr], json_access=True),
+                            comments=bracket_comments or None,
+                        )
+                    else:
+                        if lbracket_comments:
+                            extract_comments.extend(lbracket_comments)
+                        if rbracket_comments:
+                            extract_comments.extend(rbracket_comments)
 
                 elif self._match(TokenType.DCOLON):
-                    this, path_parts = self._build_json_extract(this, path_parts)
+                    cast_comments = self._prev_comments
+                    if cast_comments:
+                        self._prev_comments = []
+                    this, path_parts = self._build_json_extract(this, path_parts, extract_comments)
+                    extract_comments = []
 
                     cast_type = self._parse_types()
                     if cast_type:
-                        this = self.expression(exp.Cast(this=this, to=cast_type))
+                        this = self.expression(
+                            exp.Cast(this=this, to=cast_type), comments=cast_comments or None
+                        )
                     else:
                         self.raise_error("Expected type after '::'")
                 else:
                     break
 
-        this, _ = self._build_json_extract(this, path_parts)
+        this, _ = self._build_json_extract(this, path_parts, extract_comments)
 
         return this
 
@@ -8252,8 +8325,15 @@ class Parser:
                 dot_comments = self._prev_comments
                 if dot_comments:
                     self._prev_comments = []
+                op_comments = None
+            elif op:
+                dot_comments = None
+                op_comments = self._prev_comments
+                if op_comments:
+                    self._prev_comments = []
             else:
                 dot_comments = None
+                op_comments = None
 
             if op_token in cast_column_operators:
                 field = self._parse_dcolon()
@@ -8304,6 +8384,8 @@ class Parser:
 
             if op:
                 this = op(self, this, field)
+                if op_comments and this:
+                    this.add_comments(op_comments)
             elif isinstance(this, exp.Column) and not this.args.get("catalog"):
                 this = self.expression(
                     exp.Column(

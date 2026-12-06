@@ -3560,8 +3560,14 @@ def json_extract_segments(
                 segments.append(path)
 
         if op:
+            if segments and expression.comments:
+                op_sql = self.maybe_comment(op, comments=expression.comments)
+                head = f"{self.sql(expression.this)} {op_sql} {segments[0]}"
+                return f" {op} ".join([head, *segments[1:]])
             return f" {op} ".join([self.sql(expression.this), *segments])
-        return self.func(name, expression.this, *segments)
+        return self.maybe_comment(
+            self.func(name, expression.this, *segments), comments=expression.comments
+        )
 
     return _json_extract_segments
 
