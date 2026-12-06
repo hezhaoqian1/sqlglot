@@ -582,6 +582,7 @@ class PrestoGenerator(generator.Generator):
     SUPPORTS_DECODE_CASE = False
     SUPPORTS_MULTI_ARG_CHR = False
     SUPPORTS_TEMPORAL_PRECISION = False
+    ANY_VALUE_IGNORES_NULLS = True
     # https://github.com/prestodb/presto/issues/8200
     SUPPORTS_LEFT_JOIN_UNNEST = False
 

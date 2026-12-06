@@ -484,13 +484,32 @@ class HiveGenerator(generator.Generator):
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         this = expression.this
+        while isinstance(this, exp.IgnoreNulls):
+            this = this.this
         if isinstance(this, self.IGNORE_NULLS_FUNCS):
             return self.func(this.sql_name(), this.this, exp.true())
+        if isinstance(this, exp.AnyValue):
+            return (
+                self.func("FIRST", this.this, exp.true())
+                if this.this is not None
+                else self.func("FIRST")
+            )
+        if isinstance(this, exp.Filter):
+            inner_filter = this.this
+            while isinstance(inner_filter, exp.IgnoreNulls):
+                inner_filter = inner_filter.this
+            if isinstance(inner_filter, exp.AnyValue):
+                copied_filter = this.copy()
+                copied_filter.set("this", exp.IgnoreNulls(this=inner_filter.copy()))
+                copied_filter.parent = expression.parent
+                copied_filter.arg_key = expression.arg_key
+                copied_filter.index = expression.index
+                return self.sql(copied_filter)
         inner: exp.Expr | None = this
         while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
             inner = inner.this
         if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
-            return self.sql(this)
+            return self.sql(expression.this)
 
         return super().ignorenulls_sql(expression)
 

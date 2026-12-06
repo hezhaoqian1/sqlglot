@@ -221,6 +221,7 @@ class ClickHouseGenerator(generator.Generator):
     LIMIT_SUPPORTS_WITH_TIES = True
     EXTRACT_DOW_IS_ZERO_BASED = False
     EXTRACT_ISODOW_SUPPORTED = False
+    ANY_VALUE_IGNORES_NULLS = True
 
     STRING_TYPE_MAPPING: t.ClassVar = {
         exp.DType.BLOB: "String",
