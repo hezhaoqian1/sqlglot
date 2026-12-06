@@ -21,12 +21,30 @@ class TestOptElim2CteAndLateral(unittest.TestCase):
             INSERT INTO b VALUES (1, 100), (2, 200);
             CREATE TABLE c (id INT, x INT);
             INSERT INTO c VALUES (1, 5), (2, 6);
+            CREATE TABLE t (x INT, y INT);
+            INSERT INTO t VALUES (1, 10), (2, 20);
+            CREATE TABLE u (z INT);
+            INSERT INTO u VALUES (99);
+            CREATE TABLE ta (id INT, x INT, arr INT[]);
+            INSERT INTO ta VALUES (1, 10, [1, 2]), (2, 20, [3]), (3, 30, []);
+            CREATE TABLE ua (id INT, z INT, arr INT[]);
+            INSERT INTO ua VALUES (1, 100, [7, 8]), (2, 200, [9]);
+            CREATE TABLE u_noarr (id INT, z INT);
+            INSERT INTO u_noarr VALUES (1, 100), (2, 200);
+            CREATE TABLE ts (id INT, items STRUCT(k INT, vals INT[])[]);
+            INSERT INTO ts VALUES (1, [{'k': 1, 'vals': [10, 20]}, {'k': 2, 'vals': [30]}]), (2, []);
             """
         )
         self.schema = {
             "a": {"id": "INT", "x": "INT"},
             "b": {"id": "INT", "v": "INT"},
             "c": {"id": "INT", "x": "INT"},
+            "t": {"x": "INT", "y": "INT"},
+            "u": {"z": "INT"},
+            "ta": {"id": "INT", "x": "INT", "arr": "ARRAY<INT>"},
+            "ua": {"id": "INT", "z": "INT", "arr": "ARRAY<INT>"},
+            "u_noarr": {"id": "INT", "z": "INT"},
+            "ts": {"id": "INT", "items": "ARRAY<STRUCT<k INT, vals ARRAY<INT>>>"},
         }
 
     def tearDown(self) -> None:
@@ -234,6 +252,377 @@ class TestOptElim2CteAndLateral(unittest.TestCase):
         for label, sql in cases:
             with self.subTest(label=label):
                 self._assert_duckdb_parity(sql)
+
+    def test_2b_duckdb_implicit_lateral_derived_tables_not_hoisted(self) -> None:
+        cases = [
+            (
+                "simple_qualified_lateral_derived",
+                "SELECT t.x, d.val FROM t, (SELECT t.x + 1 AS val) AS d ORDER BY t.x",
+            ),
+            (
+                "simple_unqualified_fromless_lateral_derived",
+                "SELECT t.x, d.val FROM t, (SELECT x + 1 AS val) AS d ORDER BY t.x",
+            ),
+            (
+                "unqualified_outer_with_local_lateral_alias",
+                "SELECT t.x, d.doubled FROM t, "
+                "(SELECT x + 1 AS val, val * 2 AS doubled) AS d ORDER BY t.x",
+            ),
+            (
+                "nested_derived_referencing_inner_preceding_sibling",
+                "SELECT t.x, d1.val FROM t, "
+                "(SELECT d2.val FROM u AS t, (SELECT t.z AS val) AS d2) AS d1 ORDER BY t.x",
+            ),
+            (
+                "nested_derived_referencing_outer_past_later_same_alias",
+                "SELECT t.x, d1.val FROM t, "
+                "(SELECT d2.val FROM (SELECT t.x AS val) AS d2, u AS t) AS d1 ORDER BY t.x",
+            ),
+            (
+                "nested_derived_referencing_outer_past_right_join_lhs",
+                "SELECT t.x, d1.val FROM t, "
+                "(SELECT d2.val FROM u AS t RIGHT JOIN (SELECT t.x AS val) AS d2 ON TRUE) AS d1 "
+                "ORDER BY t.x",
+            ),
+            (
+                "union_all_lateral_derived",
+                "SELECT t.x, d.val FROM t JOIN "
+                "(SELECT t.x AS val UNION ALL SELECT t.y AS val) AS d ON TRUE "
+                "ORDER BY t.x, d.val",
+            ),
+            (
+                "local_cte_inside_lateral_derived",
+                "SELECT t.x, d.val FROM t JOIN "
+                "(WITH cte AS (SELECT t.x AS val) SELECT cte.val FROM cte) AS d ON TRUE "
+                "ORDER BY t.x",
+            ),
+            (
+                "local_cte_inside_lateral_derived_past_inner_same_alias",
+                "SELECT t.x, d.val FROM t JOIN "
+                "(WITH cte AS (SELECT t.x AS val) SELECT cte.val FROM u AS t, cte) AS d ON TRUE "
+                "ORDER BY t.x",
+            ),
+            (
+                "scalar_subquery_inside_lateral_derived",
+                "SELECT t.x, d.val FROM t, "
+                "(SELECT (SELECT MAX(u.z) + t.x FROM u) AS val) AS d ORDER BY t.x",
+            ),
+            (
+                "explicit_lateral_inside_derived_referencing_outer",
+                "SELECT t.x, d1.val FROM t, "
+                "(SELECT d2.val FROM LATERAL (SELECT t.x AS val) AS d2, u AS t) AS d1 ORDER BY t.x",
+            ),
+            (
+                "right_join_nested_rhs_sibling_lateral_derived",
+                "SELECT d.val FROM a RIGHT JOIN "
+                "(u JOIN (SELECT u.z + 1 AS val) AS d ON TRUE) ON FALSE ORDER BY d.val NULLS LAST",
+            ),
+            (
+                "table_column_whole_row_lateral_derived",
+                "SELECT t.x, d.row_t.y AS ry FROM t, (SELECT t AS row_t) AS d ORDER BY t.x",
+            ),
+            (
+                "case_folded_upper_alias_lateral_derived",
+                "SELECT T.x, d.val FROM t AS T, (SELECT t.x + 1 AS val) AS d ORDER BY T.x",
+            ),
+            (
+                "case_folded_upper_ref_lateral_derived",
+                "SELECT t.x, d.val FROM t, (SELECT T.x + 1 AS val) AS d ORDER BY t.x",
+            ),
+            (
+                "subquery_attached_with_inside_lateral_derived",
+                "SELECT t.x, d1.val FROM t, ("
+                "  SELECT (WITH cte AS (SELECT t.x AS val) (SELECT cte.val FROM cte) LIMIT 1) AS val"
+                ") AS d1 ORDER BY t.x",
+            ),
+            (
+                "union_all_order_by_limit_lateral_derived",
+                "SELECT t.x, d.val FROM t, "
+                "(SELECT t.x AS val UNION ALL SELECT t.y AS val ORDER BY val DESC LIMIT 1) AS d "
+                "ORDER BY t.x, d.val",
+            ),
+            (
+                "semi_join_on_subquery_inside_lateral_derived",
+                "SELECT t.x, d.z FROM t, ("
+                "  SELECT u.z FROM u SEMI JOIN a AS t ON EXISTS (SELECT 1 WHERE t.x = 10)"
+                ") AS d ORDER BY t.x, d.z",
+            ),
+            (
+                "where_and_having_select_alias_vs_outer_col",
+                "SELECT t.x, d.val FROM t, (SELECT 99 AS x, 1 AS val WHERE x = 1) AS d ORDER BY t.x",
+            ),
+            (
+                "correlated_exists_outer_alias_not_over_shadowed_by_derived_sibling",
+                "SELECT t.x FROM t WHERE EXISTS ("
+                "  SELECT 1 FROM (SELECT d2.val FROM u AS t JOIN (SELECT t.x AS val) AS d2 ON TRUE) AS d1"
+                ") ORDER BY t.x",
+            ),
+        ]
+        for label, sql in cases:
+            with self.subTest(label=label):
+                if label == "correlated_exists_outer_alias_not_over_shadowed_by_derived_sibling":
+                    # Standalone eliminate_subqueries must stay conservative under can_be_correlated=True
+                    expected = self.con.execute(sql).fetchall()
+                    es = eliminate_ctes(eliminate_subqueries(parse_one(sql, read="duckdb"))).sql(
+                        "duckdb"
+                    )
+                    self.assertEqual(self.con.execute(es).fetchall(), expected, es)
+                else:
+                    self._assert_duckdb_parity(sql)
+
+        # Shadowed outer unqualified columns (SHADOWED_OUTER_META) and unqualified outer refs
+        # alongside a local FROM source are qualified/tagged by optimize().
+        for label, sql in (
+            (
+                "shadowed_outer_scalar_subquery_meta",
+                "SELECT t.x, d.val FROM t, (SELECT (SELECT x FROM u AS t LIMIT 1) AS val) AS d "
+                "ORDER BY t.x",
+            ),
+            (
+                "unqualified_outer_col_with_local_from_table",
+                "SELECT t.x, d.val FROM t, (SELECT x + z AS val FROM u) AS d ORDER BY t.x",
+            ),
+        ):
+            with self.subTest(label=label):
+                expected = self.con.execute(sql).fetchall()
+                opt_sql = optimize(
+                    parse_one(sql, read="duckdb"), schema=self.schema, dialect="duckdb"
+                ).sql("duckdb")
+                self.assertEqual(self.con.execute(opt_sql).fetchall(), expected, opt_sql)
+
+        # Positive control: self-contained outer derived table (whose inner d2 references inner u AS t)
+        # can still be hoisted to a root CTE while keeping d2 inline inside d1.
+        self_contained = eliminate_subqueries(
+            parse_one(
+                "SELECT t.x, d1.val FROM t, "
+                "(SELECT d2.val FROM u AS t, (SELECT t.z AS val) AS d2) AS d1",
+                read="duckdb",
+            )
+        )
+        root_with = self_contained.args.get("with_")
+        self.assertIsNotNone(root_with)
+        self.assertEqual([cte.alias for cte in root_with.expressions], ["d1"])
+
+        # Positive control: optimize() expands local lateral column aliases so d is still hoisted,
+        # while schema-less standalone eliminate_subqueries() stays conservative on bare identifiers.
+        local_alias_sql = (
+            "SELECT t.x, d.val FROM t, (SELECT 1 AS k, k + 1 AS val) AS d ORDER BY t.x"
+        )
+        local_alias_opt = optimize(
+            parse_one(local_alias_sql, read="duckdb"), schema=self.schema, dialect="duckdb"
+        )
+        self.assertEqual(
+            self.con.execute(local_alias_opt.sql("duckdb")).fetchall(),
+            self.con.execute(local_alias_sql).fetchall(),
+        )
+        local_alias_es = eliminate_subqueries(parse_one(local_alias_sql, read="duckdb"))
+        self.assertIsNone(local_alias_es.args.get("with_"))
+
+    def test_2b_nested_lateral_and_unnest_duckdb_parity(self) -> None:
+        cases = [
+            (
+                "derived_unnest_outer_arr",
+                "SELECT ta.id, d.v FROM ta, (SELECT v FROM UNNEST(ta.arr) AS _(v)) AS d "
+                "ORDER BY ta.id, d.v",
+            ),
+            (
+                "derived_unnest_then_nested_derived",
+                "SELECT ta.id, d.v, d.w FROM ta, ("
+                "  SELECT u1.v, d2.w FROM UNNEST(ta.arr) AS u1(v), "
+                "  (SELECT u1.v + ta.x AS w) AS d2"
+                ") AS d ORDER BY ta.id, d.v",
+            ),
+            (
+                "outer_unnest_then_derived",
+                "SELECT ta.id, u1.v, d.w FROM ta, UNNEST(ta.arr) AS u1(v), "
+                "(SELECT u1.v * 10 AS w) AS d ORDER BY ta.id, u1.v",
+            ),
+            (
+                "derived_with_chained_lateral_and_unnest",
+                "SELECT ta.id, d.v, d.s FROM ta, ("
+                "  SELECT u1.v, l2.s FROM UNNEST(ta.arr) AS u1(v), "
+                "  LATERAL (SELECT u1.v + l3.k AS s FROM LATERAL (SELECT ta.x + u1.v AS k) AS l3) AS l2"
+                ") AS d ORDER BY ta.id, d.v",
+            ),
+            (
+                "double_nested_unnest_with_derived",
+                "SELECT ta.id, d.v, d.v2 FROM ta, ("
+                "  SELECT u1.v, d2.v2 FROM UNNEST(ta.arr) AS u1(v), "
+                "  (SELECT u2.v2 FROM UNNEST([u1.v, u1.v + ta.x]) AS u2(v2)) AS d2"
+                ") AS d ORDER BY ta.id, d.v, d.v2",
+            ),
+            (
+                "unnest_outer_past_later_same_alias",
+                "SELECT t.id, d.v, d.z FROM ta AS t, ("
+                "  SELECT u1.v, t.z FROM UNNEST(t.arr) AS u1(v), ua AS t"
+                ") AS d ORDER BY t.id, d.v, d.z",
+            ),
+            (
+                "unnest_inner_preceding_same_alias",
+                "SELECT t.id, d.v FROM ta AS t, ("
+                "  SELECT u1.v FROM ua AS t, UNNEST(t.arr) AS u1(v)"
+                ") AS d ORDER BY t.id, d.v",
+            ),
+            (
+                "lateral_with_cte_referencing_unnest_and_outer",
+                "SELECT ta.id, u1.v, d.w FROM ta, UNNEST(ta.arr) AS u1(v), "
+                "(WITH cte AS (SELECT u1.v + ta.x AS w) SELECT cte.w FROM cte) AS d "
+                "ORDER BY ta.id, u1.v",
+            ),
+            (
+                "lateral_union_all_with_unnest",
+                "SELECT ta.id, d.v FROM ta, LATERAL ("
+                "  SELECT u1.v FROM UNNEST(ta.arr) AS u1(v) "
+                "  UNION ALL "
+                "  SELECT d2.v FROM (SELECT ta.x AS v) AS d2"
+                ") AS d ORDER BY ta.id, d.v",
+            ),
+            (
+                "left_join_derived_unnest_empty_array",
+                "SELECT ta.id, d.v FROM ta LEFT JOIN "
+                "(SELECT u1.v FROM UNNEST(ta.arr) AS u1(v)) AS d ON TRUE "
+                "ORDER BY ta.id, d.v NULLS LAST",
+            ),
+            (
+                "right_join_rhs_unnest_and_derived",
+                "SELECT d.w FROM ta RIGHT JOIN ("
+                "  ua JOIN UNNEST(ua.arr) AS u1(v) ON TRUE "
+                "  JOIN (SELECT u1.v + ua.z AS w) AS d ON TRUE"
+                ") ON FALSE ORDER BY d.w NULLS LAST",
+            ),
+            (
+                "unnest_inside_derived_past_right_join_same_alias",
+                "SELECT t.id, d1.v FROM ta AS t, ("
+                "  SELECT d2.v FROM u_noarr AS t RIGHT JOIN "
+                "  (SELECT u1.v FROM UNNEST(t.arr) AS u1(v)) AS d2 ON TRUE"
+                ") AS d1 ORDER BY t.id, d1.v NULLS LAST",
+            ),
+            (
+                "explicit_lateral_unnest_past_right_join_same_alias",
+                "SELECT t.id, d1.v FROM ta AS t, ("
+                "  SELECT u1.v FROM u_noarr AS t RIGHT JOIN "
+                "  LATERAL UNNEST(t.arr) AS u1(v) ON TRUE"
+                ") AS d1 ORDER BY t.id, d1.v NULLS LAST",
+            ),
+            (
+                "direct_unnest_past_right_join_same_alias",
+                "SELECT t.id, d1.v FROM ta AS t, ("
+                "  SELECT u1.v FROM u_noarr AS t RIGHT JOIN "
+                "  UNNEST(t.arr) AS u1(v) ON TRUE"
+                ") AS d1 ORDER BY t.id, d1.v NULLS LAST",
+            ),
+            (
+                "explicit_lateral_subquery_past_right_join_same_alias",
+                "SELECT t.id, d1.v FROM ta AS t, ("
+                "  SELECT l.v FROM u_noarr AS t RIGHT JOIN "
+                "  LATERAL (SELECT t.x AS v) AS l ON TRUE"
+                ") AS d1 ORDER BY t.id, d1.v NULLS LAST",
+            ),
+            (
+                "nested_struct_array_unnest_and_lateral",
+                "SELECT ts.id, d.k, d.v FROM ts, ("
+                "  SELECT e.item.k AS k, l.v FROM UNNEST(ts.items) AS e(item), "
+                "  LATERAL (SELECT v FROM (SELECT u2.v FROM UNNEST(e.item.vals) AS u2(v)) AS d2) AS l"
+                ") AS d ORDER BY ts.id, d.k, d.v",
+            ),
+            (
+                "tvf_range_and_unnest_in_derived",
+                "SELECT ta.id, d.r, d.v FROM ta, ("
+                "  SELECT rg.r, u1.v FROM RANGE(1, ta.id + 1) AS rg(r), "
+                "  (SELECT u1.v FROM UNNEST(ta.arr) AS u1(v) WHERE u1.v >= rg.r) AS u1"
+                ") AS d ORDER BY ta.id, d.r, d.v",
+            ),
+            (
+                "exists_subquery_with_unnest_inside_derived",
+                "SELECT ta.id, d.z FROM ta, ("
+                "  SELECT u_noarr.z FROM u_noarr "
+                "  WHERE EXISTS (SELECT 1 FROM UNNEST(ta.arr) AS u1(v) WHERE u1.v = u_noarr.id)"
+                ") AS d ORDER BY ta.id, d.z",
+            ),
+            (
+                "three_deep_derived_lateral_cte_unnest",
+                "SELECT ta.id, d1.total FROM ta, ("
+                "  SELECT l.total FROM LATERAL ("
+                "    WITH cte AS (SELECT u1.v FROM UNNEST(ta.arr) AS u1(v)) "
+                "    SELECT d2.total FROM (SELECT SUM(cte.v) + ta.x AS total FROM cte) AS d2"
+                "  ) AS l"
+                ") AS d1 ORDER BY ta.id",
+            ),
+            (
+                "chained_sibling_unnest_and_derived",
+                "SELECT ta.id, d.a, d.b FROM ta, ("
+                "  SELECT u1.a, u2.b FROM UNNEST(ta.arr) AS u1(a), "
+                "  LATERAL UNNEST([u1.a, u1.a * 10]) AS u2(b), "
+                "  (SELECT u2.b + u1.a AS c) AS d2 WHERE d2.c > 2"
+                ") AS d ORDER BY ta.id, d.a, d.b",
+            ),
+            (
+                "full_join_rhs_group_unnest_and_lateral",
+                "SELECT d.w FROM u_noarr FULL JOIN ("
+                "  ta JOIN LATERAL (SELECT u1.v + ta.x AS w FROM UNNEST(ta.arr) AS u1(v)) AS l ON TRUE "
+                "  JOIN (SELECT l.w * 2 AS w) AS d ON TRUE"
+                ") ON FALSE ORDER BY d.w NULLS LAST",
+            ),
+            (
+                "select_list_unnest_in_derived",
+                "SELECT ta.id, d.v FROM ta, (SELECT UNNEST(ta.arr) + ta.x AS v) AS d "
+                "ORDER BY ta.id, d.v",
+            ),
+            (
+                "derived_inside_explicit_lateral_with_unnest",
+                "SELECT ta.id, l.w FROM ta, LATERAL ("
+                "  SELECT d2.v + 1 AS w FROM (SELECT u1.v FROM UNNEST(ta.arr) AS u1(v)) AS d2"
+                ") AS l ORDER BY ta.id, l.w",
+            ),
+            (
+                "unqualified_unnest_in_derived",
+                "SELECT ta.id, d.v FROM ta, (SELECT u1.v FROM UNNEST(arr) AS u1(v)) AS d "
+                "ORDER BY ta.id, d.v",
+            ),
+            (
+                "unqualified_scalar_subquery_on_outer_unnest",
+                "SELECT ta.id, u1.v, d.s FROM ta, UNNEST(ta.arr) AS u1(v), "
+                "(SELECT (SELECT v + x) AS s) AS d ORDER BY ta.id, u1.v",
+            ),
+            (
+                "semi_join_with_unnest_inside_derived",
+                "SELECT ta.id, d.z FROM ta, ("
+                "  SELECT u_noarr.z FROM u_noarr SEMI JOIN UNNEST(ta.arr) AS u1(v) ON u1.v = u_noarr.id"
+                ") AS d ORDER BY ta.id, d.z",
+            ),
+            (
+                "case_folded_lateral_unnest_alias",
+                "SELECT ta.id, d.w FROM ta, UNNEST(ta.arr) AS U1(v), "
+                "(SELECT u1.v + ta.x AS w) AS d ORDER BY ta.id, d.w",
+            ),
+        ]
+        for label, sql in cases:
+            with self.subTest(label=label):
+                self._assert_duckdb_parity(sql)
+
+        # Unqualified UNNEST(arr) alongside a local FROM table requires schema qualification via optimize()
+        unqual_with_from = (
+            "SELECT ta.id, d.z, d.v FROM ta, "
+            "(SELECT u_noarr.z, u1.v FROM u_noarr, UNNEST(arr) AS u1(v)) AS d "
+            "ORDER BY ta.id, d.z, d.v"
+        )
+        expected = self.con.execute(unqual_with_from).fetchall()
+        opt_sql = optimize(
+            parse_one(unqual_with_from, read="duckdb"), schema=self.schema, dialect="duckdb"
+        ).sql("duckdb")
+        self.assertEqual(self.con.execute(opt_sql).fetchall(), expected, opt_sql)
+
+        # Positive control: self-contained UNNEST on inner preceding sibling can still be hoisted
+        self_contained_unnest = eliminate_subqueries(
+            parse_one(
+                "SELECT t.id, d.v FROM ta AS t, "
+                "(SELECT u1.v FROM ua AS t, UNNEST(t.arr) AS u1(v)) AS d",
+                read="duckdb",
+            )
+        )
+        root_with = self_contained_unnest.args.get("with_")
+        self.assertIsNotNone(root_with)
+        self.assertEqual([cte.alias for cte in root_with.expressions], ["d"])
 
 
 if __name__ == "__main__":

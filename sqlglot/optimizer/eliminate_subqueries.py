@@ -7,6 +7,7 @@ from collections import defaultdict
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
 from sqlglot.optimizer.helpers import (
+    SHADOWED_OUTER_META,
     enclosing_semi_join,
     is_lambda_param,
     unqualified_tvf_columns,
@@ -266,24 +267,121 @@ def _matches_local_source(
     return False
 
 
-def _matches_lateral_source(udtf: Scope, col: exp.Column | exp.TableColumn) -> bool:
-    semi_anti = udtf.parent.semi_or_anti_join_tables if udtf.parent else ()
+def _matches_named_sources(
+    allowed: t.Collection[str],
+    sources: t.Mapping[str, t.Any],
+    semi_anti: t.Collection[str],
+    col: exp.Column | exp.TableColumn,
+    *,
+    case_insensitive: bool = False,
+) -> bool:
     if isinstance(col, exp.TableColumn) or not col.db:
         name = col.name if isinstance(col, exp.TableColumn) else col.table
-        return name in udtf.lateral_sources and name not in semi_anti
+        if name in allowed and name not in semi_anti:
+            return True
+        if not case_insensitive:
+            return False
+        name_lower = name.lower()
+        return any(k.lower() == name_lower and k not in semi_anti for k in allowed)
 
     root_name = col.parts[0].name
-    if root_name in udtf.lateral_sources and root_name not in semi_anti:
+    if root_name in allowed and root_name not in semi_anti:
         return True
+    if case_insensitive:
+        root_lower = root_name.lower()
+        if any(k.lower() == root_lower and k not in semi_anti for k in allowed):
+            return True
+        target = (col.catalog.lower(), col.db.lower(), col.table.lower())
+        return any(
+            name in allowed
+            and name not in semi_anti
+            and isinstance(src, exp.Table)
+            and (src.catalog.lower(), src.db.lower(), src.alias_or_name.lower()) == target
+            for name, src in sources.items()
+        )
     return any(
-        name not in semi_anti
+        name in allowed
+        and name not in semi_anti
         and isinstance(src, exp.Table)
         and (src.catalog, src.db, src.alias_or_name) == (col.catalog, col.db, col.table)
-        for name, src in udtf.lateral_sources.items()
+        for name, src in sources.items()
     )
 
 
-def _is_internal_source(child: Scope, scope: Scope, col: exp.Column | exp.TableColumn) -> bool:
+def _matches_lateral_source(
+    udtf: Scope, col: exp.Column | exp.TableColumn, *, case_insensitive: bool = False
+) -> bool:
+    if not udtf.lateral_sources:
+        return False
+    semi_anti = udtf.parent.semi_or_anti_join_tables if udtf.parent else ()
+    return _matches_named_sources(
+        udtf.lateral_sources,
+        udtf.lateral_sources,
+        semi_anti,
+        col,
+        case_insensitive=case_insensitive,
+    )
+
+
+def _matches_preceding_source(
+    dt: Scope, col: exp.Column | exp.TableColumn, *, case_insensitive: bool = False
+) -> bool:
+    parent = dt.parent
+    if not parent or not dt._preceding_sources:
+        return False
+    return _matches_named_sources(
+        dt._preceding_sources,
+        parent.sources,
+        parent.semi_or_anti_join_tables,
+        col,
+        case_insensitive=case_insensitive,
+    )
+
+
+def _has_enclosing_preceding_source(scope: Scope, root: Scope) -> bool:
+    cur: Scope | None = scope
+    while cur is not None and cur is not root:
+        if (
+            cur.is_derived_table
+            and cur._preceding_sources
+            and cur.parent is not None
+            and (
+                not (sa := cur.parent.semi_or_anti_join_tables)
+                or not cur._preceding_sources.issubset(sa)
+            )
+        ):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _matches_enclosing_source(scope: Scope, root: Scope, col: exp.Column | exp.TableColumn) -> bool:
+    cur: Scope | None = scope
+    while cur is not None and cur is not root:
+        if cur.is_derived_table and _matches_preceding_source(cur, col, case_insensitive=True):
+            return True
+        parent = cur.parent
+        if parent is None:
+            break
+        if cur.is_udtf and _matches_lateral_source(cur, col, case_insensitive=True):
+            return True
+        if (
+            cur.is_subquery
+            and not parent.is_udtf
+            and _matches_local_source(parent, col, enclosing_semi_join(cur.expression, parent))
+        ):
+            return True
+        cur = parent
+    return False
+
+
+def _is_internal_source(
+    child: Scope,
+    scope: Scope,
+    col: exp.Column | exp.TableColumn,
+    *,
+    implicit_lateral: bool = False,
+) -> bool:
     if _matches_local_source(child, col, enclosing_semi_join(col, child)):
         return True
     if child is not scope and child.is_udtf and _matches_lateral_source(child, col):
@@ -292,7 +390,10 @@ def _is_internal_source(child: Scope, scope: Scope, col: exp.Column | exp.TableC
     cur = child
     while cur is not scope and cur.parent is not None:
         parent = cur.parent
-        if cur.is_subquery:
+        if implicit_lateral and cur.is_derived_table:
+            if _matches_preceding_source(cur, col):
+                return True
+        elif cur.is_subquery:
             if parent.is_udtf:
                 if _matches_lateral_source(parent, col):
                     return True
@@ -358,7 +459,8 @@ def _unqualified_having_or_qualify_cols(scope: Scope) -> list[exp.Column]:
 
 
 def _has_external_correlation(scope: Scope, root: Scope) -> bool:
-    if not scope.can_be_correlated:
+    implicit_lateral = not scope.can_be_correlated
+    if implicit_lateral and not _has_enclosing_preceding_source(scope, root):
         return False
 
     has_lost_outer: bool | None = None
@@ -380,35 +482,74 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
     stack = [scope]
     while stack:
         cur = stack.pop()
-        if cur is not scope and cur.is_cte:
-            cte = _find_cte(cur.expression)
-            if cte and cte.parent is None:
-                continue
+        if cur is not scope:
+            if cur.is_cte:
+                cte = _find_cte(cur.expression)
+                if cte and cte.parent is None:
+                    continue
+            elif cur.is_derived_table:
+                parent_node = cur.expression.parent
+                while isinstance(parent_node, exp.Subquery):
+                    parent_node = parent_node.parent
+                if parent_node is None or (
+                    isinstance(parent_node, exp.CTE) and parent_node.parent is None
+                ):
+                    continue
+
+        stop = cur.parent.expression if cur.parent else None
+        wrapper: exp.Expr = cur.expression
+        while (
+            wrapper.arg_key == "this"
+            and isinstance(wrapper.parent, exp.Subquery)
+            and wrapper.parent is not stop
+        ):
+            wrapper = wrapper.parent
+            sub_with = wrapper.args.get("with_")
+            if isinstance(sub_with, exp.With):
+                for sub_col in sub_with.find_all(exp.Column, exp.TableColumn):
+                    if sub_col.meta_get(SHADOWED_OUTER_META):
+                        return True
+                    if isinstance(sub_col, exp.Column) and not sub_col.table:
+                        if not is_lambda_param(sub_col, sub_with):
+                            return True
+                    elif isinstance(
+                        sub_col, (exp.Column, exp.TableColumn)
+                    ) and _matches_enclosing_source(scope, root, sub_col):
+                        return True
 
         unqualified_names: set[str] = set()
         col_index = cur.column_index
         for col in cur.columns:
             if id(col) not in col_index:
                 continue
+            if col.meta_get(SHADOWED_OUTER_META):
+                return True
             if col.table:
-                if not _is_internal_source(cur, scope, col):
+                if not _is_internal_source(cur, scope, col, implicit_lateral=implicit_lateral) and (
+                    not implicit_lateral or _matches_enclosing_source(scope, root, col)
+                ):
                     return True
             else:
                 unqualified_names.add(col.name.lower())
 
         for table_col in cur.table_columns:
-            if not _is_internal_source(cur, scope, table_col):
+            if table_col.meta_get(SHADOWED_OUTER_META):
+                return True
+            if not _is_internal_source(
+                cur, scope, table_col, implicit_lateral=implicit_lateral
+            ) and (not implicit_lateral or _matches_enclosing_source(scope, root, table_col)):
                 return True
 
         for extra_col in itertools.chain(
             _unqualified_having_or_qualify_cols(cur), unqualified_tvf_columns(cur)
         ):
+            if extra_col.meta_get(SHADOWED_OUTER_META):
+                return True
             unqualified_names.add(extra_col.name.lower())
 
         if unqualified_names and (
-            _loses_outer()
-            or not _has_internal_from_source(cur, scope)
-            or _loses_select_alias(unqualified_names)
+            not _has_internal_from_source(cur, scope)
+            or (not implicit_lateral and (_loses_outer() or _loses_select_alias(unqualified_names)))
         ):
             return True
 
@@ -419,7 +560,7 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
             cur.udtf_scopes,
             cur.set_operation_scopes,
         ):
-            if child.can_be_correlated:
+            if implicit_lateral or child.can_be_correlated:
                 stack.append(child)
 
     return False

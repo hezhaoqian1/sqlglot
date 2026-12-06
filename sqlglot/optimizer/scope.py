@@ -1386,11 +1386,21 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
         preceding_sources: frozenset[str] = frozenset()
         if isinstance(expression, exp.UDTF):
-            lateral_sources = (
-                {k: v for k, v in sources.items() if k not in semi_anti_sources}
-                if semi_anti_sources
-                else sources
-            )
+            rhs_root = _innermost_right_or_full_join_rhs(expression, scope.expression)
+            if rhs_root is not None:
+                lateral_sources: dict[str, exp.Table | Scope] | None = {
+                    k: v
+                    for k, v in sources.items()
+                    if (semi_anti_sources is None or k not in semi_anti_sources)
+                    and (src_node := source_nodes.get(k)) is not None
+                    and _is_descendant_of(src_node, rhs_root, scope.expression)
+                }
+            else:
+                lateral_sources = (
+                    {k: v for k, v in sources.items() if k not in semi_anti_sources}
+                    if semi_anti_sources
+                    else sources
+                )
             scope_type = ScopeType.UDTF
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
