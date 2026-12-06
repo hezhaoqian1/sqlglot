@@ -16,6 +16,7 @@ from sqlglot.dialects.dialect import (
     datestrtodate_sql,
     if_sql,
     left_to_substring_sql,
+    logical_agg_to_max_min,
     max_or_greatest,
     min_or_least,
     no_ilike_sql,
@@ -330,6 +331,8 @@ class HiveGenerator(generator.Generator):
         exp.JSONExtractScalar: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
         exp.JSONFormat: rename_func("TO_JSON"),
         exp.Left: left_to_substring_sql,
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, cast_bool=True),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, cast_bool=True),
         exp.Map: var_map_sql,
         exp.Max: max_or_greatest,
         exp.MD5Digest: lambda self, e: self.func("UNHEX", self.func("MD5", e.this)),
@@ -480,6 +483,8 @@ class HiveGenerator(generator.Generator):
         this = expression.this
         if isinstance(this, self.IGNORE_NULLS_FUNCS):
             return self.func(this.sql_name(), this.this, exp.true())
+        if isinstance(this, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(this)
 
         return super().ignorenulls_sql(expression)
 

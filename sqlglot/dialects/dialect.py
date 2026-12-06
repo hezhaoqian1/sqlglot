@@ -2533,6 +2533,7 @@ def build_logical_agg_max_min(
     expression: exp.LogicalOr | exp.LogicalAnd,
     *,
     case_when: bool = False,
+    cast_bool: bool = False,
     filter_cond: exp.Expr | None = None,
 ) -> exp.Expr:
     agg_cls: type[exp.Max] | type[exp.Min] = (
@@ -2556,8 +2557,12 @@ def build_logical_agg_max_min(
         while isinstance(inner, exp.IgnoreNulls) and isinstance(inner.this, exp.Expr):
             arg = inner.this
             inner = arg.unnest()
-        if isinstance(inner, (exp.Boolean, *_LOGICAL_AGG_PREDICATE_TYPES)):
+        if isinstance(inner, (exp.Boolean, *_LOGICAL_AGG_PREDICATE_TYPES)) or (
+            cast_bool and inner.is_type(exp.DType.BOOLEAN)
+        ):
             val = arg.copy()
+        elif cast_bool:
+            val = exp.cast(arg.copy(), exp.DType.BOOLEAN)
         else:
             val = exp.NEQ(this=arg.copy(), expression=exp.Literal.number(0))
         if filter_cond is not None:
@@ -2574,8 +2579,9 @@ def logical_agg_to_max_min(
     expression: exp.LogicalOr | exp.LogicalAnd,
     *,
     case_when: bool = False,
+    cast_bool: bool = False,
 ) -> str:
-    return self.sql(build_logical_agg_max_min(expression, case_when=case_when))
+    return self.sql(build_logical_agg_max_min(expression, case_when=case_when, cast_bool=cast_bool))
 
 
 def trim_sql(self: Generator, expression: exp.Trim, default_trim_type: str = "") -> str:
