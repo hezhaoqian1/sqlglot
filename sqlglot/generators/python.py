@@ -132,6 +132,17 @@ def _is_sql(self: generator.Generator, e: exp.Is) -> str:
     return sql
 
 
+def _coalesce_sql(self: generator.Generator, e: exp.Coalesce) -> str:
+    args = [arg for arg in (e.this, *e.expressions) if arg is not None]
+    lambdas = ", ".join(f"lambda: {self.sql(arg)}" for arg in args)
+    return f"COALESCE({lambdas})"
+
+
+def _if_sql(self: generator.Generator, e: exp.If) -> str:
+    false_sql = self.sql(e, "false") or "None"
+    return f"IF({self.sql(e, 'this')}, lambda: {self.sql(e, 'true')}, lambda: {false_sql})"
+
+
 def _div_sql(self: generator.Generator, e: exp.Div) -> str:
     denominator = self.sql(e, "expression")
 
@@ -179,6 +190,7 @@ class PythonGenerator(generator.Generator):
             f"CAST({self.sql(e.this)}, exp.DType."
             f"{e.to.this.name if isinstance(e.to.this, exp.DType) else exp.DType.USERDEFINED.name})"
         ),
+        exp.Coalesce: _coalesce_sql,
         exp.Column: lambda self, e: f"scope[{self.sql(e, 'table') or None}][{self.sql(e.this)}]",
         exp.Concat: lambda self, e: self.func(
             "SAFECONCAT" if e.args.get("safe") else "CONCAT", *e.expressions
@@ -189,6 +201,7 @@ class PythonGenerator(generator.Generator):
         exp.DPipe: _dpipe_sql,
         exp.Escape: _escape_sql,
         exp.Extract: lambda self, e: f"EXTRACT('{e.name.lower()}', {self.sql(e, 'expression')})",
+        exp.If: _if_sql,
         exp.ILike: _like_sql,
         exp.In: lambda self, e: self.func("IN", e.this, *e.expressions),
         exp.Interval: lambda self, e: f"INTERVAL({self.sql(e.this)}, '{self.sql(e.unit)}')",

@@ -7,9 +7,12 @@ import unittest
 import duckdb
 import numpy as np
 
+import sqlglot
+from sqlglot import planner
 from sqlglot.errors import ExecuteError
 from sqlglot.executor import execute
 from sqlglot.executor.env import null_safe_eq
+from sqlglot.executor.python import PythonExecutor
 from sqlglot.executor.table import Table
 
 
@@ -294,6 +297,36 @@ class TestOptExec8EnvGenPlanner(unittest.TestCase):
         with self.assertRaises(ExecuteError) as ctx:
             execute("SELECT CAST('not_a_bool' AS BOOLEAN)")
         self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+    def test_5_lazy_coalesce_short_circuit(self) -> None:
+        # Must not evaluate later arguments once an earlier argument is non-NULL
+        self._assert_matches_duckdb("SELECT COALESCE(NULL, 1, 1 / 0) AS r")
+        self._assert_matches_duckdb(
+            "SELECT id, COALESCE(n, 10 / 0) AS r FROM b WHERE id IN (1, 2, 4) ORDER BY id"
+        )
+        # Positive control: all-NULL COALESCE returns NULL; non-NULL fallback evaluates normally
+        self._assert_matches_duckdb("SELECT COALESCE(NULL, NULL) AS r")
+        self._assert_matches_duckdb("SELECT id, COALESCE(a, b, -1) AS r FROM t ORDER BY id")
+        # Falsy non-NULL values (0, FALSE, '') must short-circuit without evaluating later args
+        self._assert_matches_duckdb(
+            "SELECT COALESCE(0, 1 / 0) AS r1, COALESCE(FALSE, 1 / 0 = 1) AS r2, "
+            "COALESCE('', CAST(1 / 0 AS VARCHAR)) AS r3, IF(TRUE, 1, 1 / 0) AS r4"
+        )
+        # COALESCE wrapping an aggregate also short-circuits
+        self._assert_matches_duckdb("SELECT COALESCE(SUM(n), 1 / 0) AS r FROM b")
+        # Each COALESCE argument is evaluated at most once (no double evaluation)
+        calls: list[str] = []
+
+        def tick(tag: str, val: t.Any) -> t.Any:
+            calls.append(tag)
+            return val
+
+        plan = planner.Plan(
+            sqlglot.parse_one("SELECT COALESCE(TICK('a', NULL), TICK('b', 42), TICK('c', 99))")
+        )
+        res = PythonExecutor(env={"TICK": tick}).execute(plan).rows
+        self.assertEqual(res, [(42,)])
+        self.assertEqual(calls, ["a", "b"])
 
     def test_8_empty_table_schema_inference(self) -> None:
         # Empty Table instance with column metadata and NO explicit schema must not raise IndexError

@@ -79,6 +79,19 @@ def sql_is_bool(this: t.Any, other: t.Any) -> bool:
     return this is not None and bool(this) is bool(other)
 
 
+def sql_coalesce(*args: t.Any) -> t.Any:
+    for arg in args:
+        value = arg() if callable(arg) else arg
+        if value is not None:
+            return value
+    return None
+
+
+def sql_if(predicate: t.Any, true: t.Any, false: t.Any = None) -> t.Any:
+    branch = true if predicate else false
+    return branch() if callable(branch) else branch
+
+
 def distinct_key(value: t.Any) -> t.Any:
     if value is None:
         return None
@@ -679,7 +692,7 @@ ENV = {
     "BITWISEXOR": null_if_any(lambda this, e: this ^ e),
     "CASE": sql_case,
     "CAST": cast,
-    "COALESCE": lambda *args: next((a for a in args if a is not None), None),
+    "COALESCE": sql_coalesce,
     "CONCAT": null_if_any(lambda *args: "".join(args)),
     "SAFECONCAT": null_if_any(lambda *args: "".join(str(arg) for arg in args)),
     "CONCATWS": concat_ws,
@@ -691,7 +704,7 @@ ENV = {
     "EXTRACT": null_if_any(lambda this, e: getattr(e, this)),
     "GT": null_if_any(lambda this, e: bool(this > e)),
     "GTE": null_if_any(lambda this, e: bool(this >= e)),
-    "IF": lambda predicate, true, false: true if predicate else false,
+    "IF": sql_if,
     "IN": sql_in,
     "INT": null_if_any(int),
     "INTDIV": intdiv,
