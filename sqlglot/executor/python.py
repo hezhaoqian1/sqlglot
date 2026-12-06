@@ -1,4 +1,5 @@
 import collections
+from decimal import Decimal
 import itertools
 import math
 
@@ -12,6 +13,79 @@ from sqlglot.generators.python import PythonGenerator
 from sqlglot.optimizer.scope import build_scope
 
 SUBQUERY_NODES = (exp.Subquery, exp.Exists, exp.All, exp.Any)
+_NO_MATCH = object()
+
+
+def _make_hashable(value):
+    if isinstance(value, (int, str, bytes)):
+        return value
+    if isinstance(value, float):
+        return _NO_MATCH if math.isnan(value) else value
+    if isinstance(value, Decimal):
+        return _NO_MATCH if value.is_nan() else value
+    if isinstance(value, list):
+        items = []
+        for item in value:
+            hashed = _make_hashable(item)
+            if hashed is _NO_MATCH:
+                return _NO_MATCH
+            items.append(hashed)
+        return (list, tuple(items))
+    if isinstance(value, tuple):
+        items = []
+        for item in value:
+            hashed = _make_hashable(item)
+            if hashed is _NO_MATCH:
+                return _NO_MATCH
+            items.append(hashed)
+        return (tuple, tuple(items))
+    if isinstance(value, dict):
+        items = []
+        for k, v in value.items():
+            hk = _make_hashable(k)
+            if hk is _NO_MATCH:
+                return _NO_MATCH
+            hv = _make_hashable(v)
+            if hv is _NO_MATCH:
+                return _NO_MATCH
+            items.append((hk, hv))
+        return (dict, frozenset(items))
+    if isinstance(value, (set, frozenset)):
+        items = []
+        for item in value:
+            hashed = _make_hashable(item)
+            if hashed is _NO_MATCH:
+                return _NO_MATCH
+            items.append(hashed)
+        return (set, frozenset(items))
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if value is not None and value != value:
+        return _NO_MATCH
+    return value
+
+
+def _hash_join_key(key):
+    result = []
+    for value in key:
+        if value is None:
+            return _NO_MATCH
+        hashed = _make_hashable(value)
+        if hashed is _NO_MATCH:
+            return _NO_MATCH
+        result.append(hashed)
+    return tuple(result)
+
+
+class _CteBinding:
+    __slots__ = ("token", "plan", "outer_scope", "cte_env", "table")
+
+    def __init__(self, token, plan, outer_scope, cte_env):
+        self.token = token
+        self.plan = plan
+        self.outer_scope = outer_scope
+        self.cte_env = cte_env
+        self.table = None
 
 
 class PythonExecutor:
@@ -20,8 +94,12 @@ class PythonExecutor:
         self.env = {**ENV, **(env or {})}
         self.tables = tables or {}
         self._subquery_plans = {}
+        self._subquery_free_tables = {}
         self._plan_names_by_sql = {}
-        self._ctes = None
+        self._cte_plans = {}
+        self._scan_cte_env = {}
+        self._subquery_cte_env = {}
+        self._next_cte_token = 0
         self._outer_scope = None
         self.env.update(
             SUBQUERY_COMPARISON=self._subquery_comparison,
@@ -29,21 +107,96 @@ class PythonExecutor:
             SUBQUERY_SCALAR=self._subquery_scalar,
         )
 
-    def execute(self, plan, outer_scope=None):
-        ctes, scope = self._ctes, self._outer_scope
-        self._ctes, self._outer_scope = plan.ctes, outer_scope
-        try:
-            return self._execute(plan)
-        finally:
-            self._ctes, self._outer_scope = ctes, scope
+    def execute(self, plan, outer_scope=None, cte_env=None):
+        prev_scan_env = self._scan_cte_env
+        prev_subquery_env = self._subquery_cte_env
+        prev_scope = self._outer_scope
+        base_cte_env = prev_subquery_env if cte_env is None else cte_env
+        step_cte_envs = {}
 
-    def _execute(self, plan):
+        if plan.ctes is not None:
+            local_cte_env = dict(base_cte_env)
+            cte_preceding_env = {}
+            for cte in plan.ctes.expressions:
+                cte_name = cte.alias
+                preceding_env = dict(local_cte_env)
+                cte_preceding_env[cte_name] = preceding_env
+                cte_plan = self._get_cte_plan(cte.this)
+                self._next_cte_token += 1
+                local_cte_env[cte_name] = _CteBinding(
+                    self._next_cte_token,
+                    cte_plan,
+                    outer_scope,
+                    preceding_env,
+                )
+            step_cte_envs = self._map_cte_step_envs(plan, cte_preceding_env)
+        else:
+            local_cte_env = base_cte_env
+
+        self._scan_cte_env = base_cte_env
+        self._subquery_cte_env = local_cte_env
+        self._outer_scope = outer_scope
+        try:
+            return self._execute(plan, local_cte_env, step_cte_envs)
+        finally:
+            self._scan_cte_env = prev_scan_env
+            self._subquery_cte_env = prev_subquery_env
+            self._outer_scope = prev_scope
+
+    def _get_cte_plan(self, expr):
+        sql = expr.sql()
+        plan = self._cte_plans.get(sql)
+        if plan is None:
+            plan = self._cte_plans[sql] = planner.Plan(expr)
+        return plan
+
+    @staticmethod
+    def _map_cte_step_envs(plan, cte_preceding_env):
+        cte_roots = {}
+        for node in plan.dag:
+            if (
+                isinstance(node, planner.Scan)
+                and isinstance(node.source, exp.Table)
+                and not node.source.db
+                and not node.source.catalog
+                and node.source.name in cte_preceding_env
+            ):
+                for dep in node.dependencies:
+                    if dep.name == node.source.name:
+                        cte_roots[dep] = node.source.name
+
+        step_cte_envs = {}
+        for root, cte_name in cte_roots.items():
+            env = cte_preceding_env[cte_name]
+            stack = [root]
+            while stack:
+                step = stack.pop()
+                if step in step_cte_envs:
+                    continue
+                step_cte_envs[step] = env
+                for dep in step.dependencies:
+                    if dep not in cte_roots:
+                        stack.append(dep)
+        return step_cte_envs
+
+    def _resolve_cte(self, binding):
+        if binding.table is None:
+            binding.table = self.execute(
+                binding.plan,
+                outer_scope=binding.outer_scope,
+                cte_env=binding.cte_env,
+            )
+        return binding.table
+
+    def _execute(self, plan, default_cte_env=None, step_cte_envs=None):
         finished = set()
         queue = set(plan.leaves)
         contexts = {}
 
         while queue:
             node = queue.pop()
+            if step_cte_envs:
+                self._subquery_cte_env = step_cte_envs.get(node, default_cte_env)
             try:
                 if isinstance(node, planner.SetOperation):
                     left_table = (
@@ -89,8 +242,8 @@ class PythonExecutor:
                         raise NotImplementedError
 
                 if node.offset:
-                    table = contexts[node].tables[node.name]
-                    table.rows = table.rows[node.offset :]
+                    for table in set(contexts[node].tables.values()):
+                        table.rows = table.rows[node.offset :]
 
                 finished.add(node)
 
@@ -137,11 +290,30 @@ class PythonExecutor:
 
     def _compile_subquery(self, subquery):
         query = subquery.this.unnest()
-        scope = build_scope(query)
+        wrapper_scope = build_scope(exp.select(query.copy().subquery()))
+        sub_scope = (
+            wrapper_scope.subquery_scopes[0]
+            if wrapper_scope and wrapper_scope.subquery_scopes
+            else None
+        )
+        outer_columns = list(dict.fromkeys(sub_scope.external_columns)) if sub_scope else []
+        free_tables = (
+            tuple(
+                dict.fromkeys(
+                    source.name
+                    for s in sub_scope.traverse()
+                    for source in s.sources.values()
+                    if isinstance(source, exp.Table)
+                    and source.name
+                    and not source.db
+                    and not source.catalog
+                )
+            )
+            if sub_scope
+            else ()
+        )
 
-        outer_columns = list(scope.external_columns if scope else [])
-
-        plan = self._register_subquery(query)
+        plan = self._register_subquery(query, free_tables)
         parent = subquery.parent
 
         if isinstance(subquery, exp.Exists):
@@ -168,35 +340,44 @@ class PythonExecutor:
         if not isinstance(comparison, (exp.Binary, exp.In)):
             raise ExecuteError(f"Unsupported {quantifier} subquery: expected a comparison")
 
+        op_name = op or comparison.key.upper()
+        if op is None and comparison.args.get("negate"):
+            op_name = f"NOT {op_name}"
+
         return comparison, exp.func(
             "SUBQUERY_COMPARISON",
             comparison.this,
             plan,
             exp.var("scope"),
-            exp.Literal.string(op or comparison.key.upper()),
+            exp.Literal.string(op_name),
             exp.Literal.string(quantifier),
             *outer_columns,
             copy=False,
         )
 
-    def _register_subquery(self, query):
-        if self._ctes is not None and not query.args.get("with_"):
-            query.set("with_", self._ctes)
-
+    def _register_subquery(self, query, free_tables=()):
         sql = query.sql()
         name = self._plan_names_by_sql.get(sql)
 
         if name is None:
             name = self._plan_names_by_sql[sql] = f"_sq_{len(self._subquery_plans)}"
             self._subquery_plans[name] = (planner.Plan(query), {})
+            self._subquery_free_tables[name] = free_tables
 
         return exp.Literal.string(name)
 
     def _subquery_table(self, plan_name, scope, args):
         plan, cache = self._subquery_plans[plan_name]
+        cte_env = self._subquery_cte_env
+        free_tables = self._subquery_free_tables[plan_name]
+        if cte_env and free_tables:
+            cte_key = tuple((name, cte_env[name].token) for name in free_tables if name in cte_env)
+            cache_key = (args, cte_key) if cte_key else args
+        else:
+            cache_key = args
 
         try:
-            return cache[args]
+            return cache[cache_key]
         except KeyError:
             pass
         except TypeError:  # an unhashable correlated value can't be memoized
@@ -205,7 +386,7 @@ class PythonExecutor:
         table = self.execute(plan, scope)
 
         if cache is not None:
-            cache[args] = table
+            cache[cache_key] = table
 
         return table
 
@@ -221,7 +402,8 @@ class PythonExecutor:
         return rows[0][0] if rows else None
 
     def _subquery_comparison(self, value, plan_name, scope, op, quantifier, *args):
-        compare = self.env[op]
+        negate = op.startswith("NOT ")
+        compare = self.env[op[4:] if negate else op]
         is_any = quantifier == "ANY"
         saw_null = False
 
@@ -230,8 +412,10 @@ class PythonExecutor:
 
             if result is None:
                 saw_null = True
-            elif bool(result) is is_any:
-                return is_any
+            else:
+                matched = not bool(result) if negate else bool(result)
+                if matched is is_any:
+                    return is_any
 
         return None if saw_null else not is_any
 
@@ -252,16 +436,31 @@ class PythonExecutor:
 
     def scan(self, step, context):
         source = step.source
+        is_qualified_table = isinstance(source, exp.Table) and bool(source.db or source.catalog)
 
         if source and isinstance(source, exp.Expr):
             source = source.name or source.alias
 
         if source is None:
             context, table_iter = self.static()
-        elif source in context:
+        elif source in context or (not is_qualified_table and source in self._scan_cte_env):
+            if source in context:
+                table = context.tables[source]
+            else:
+                table = self._resolve_cte(self._scan_cte_env[source])
             if not step.projections and not step.condition:
-                return self.context({step.name: context.tables[source]})
-            table_iter = context.table_iter(source)
+                rows = (
+                    table.rows[: step.offset + step.limit]
+                    if not math.isinf(step.limit)
+                    else list(table.rows)
+                )
+                return self.context({step.name: Table(table.columns, rows, table.column_range)})
+            source_alias = (
+                step.source.alias_or_name if isinstance(step.source, exp.Expr) else source
+            )
+            isolated = Table(table.columns, table.rows, table.column_range)
+            context = self.context({source_alias or source: isolated})
+            table_iter = context.table_iter(source_alias or source)
         else:
             context, table_iter = self.scan_table(step)
 
@@ -291,6 +490,7 @@ class PythonExecutor:
 
     def scan_table(self, step):
         table = self.tables.find(step.source)
+        table = Table(table.columns, table.rows, table.column_range)
         context = self.context({step.source.alias_or_name: table})
         return context, iter(table)
 
@@ -374,7 +574,7 @@ class PythonExecutor:
             return True
 
         condition_context.set_row(row)
-        return condition_context.eval(condition) is True
+        return bool(condition_context.eval(condition))
 
     def nested_loop_join(self, join, source_context, join_context, condition, condition_context):
         source_rows = source_context.table.rows
@@ -417,12 +617,12 @@ class PythonExecutor:
         results = collections.defaultdict(lambda: ([], []))
 
         for index, (reader, ctx) in enumerate(source_context):
-            key = ctx.eval_tuple(source_key)
-            if all(value is not None for value in key):
+            key = _hash_join_key(ctx.eval_tuple(source_key))
+            if key is not _NO_MATCH:
                 results[key][0].append((index, reader.row))
         for index, (reader, ctx) in enumerate(join_context):
-            key = ctx.eval_tuple(join_key)
-            if all(value is not None for value in key):
+            key = _hash_join_key(ctx.eval_tuple(join_key))
+            if key is not _NO_MATCH:
                 results[key][1].append((index, reader.row))
 
         kind = join.get("kind") or ""
@@ -506,22 +706,38 @@ class PythonExecutor:
             for reader, ctx in context:
                 operand_table.append(ctx.eval_tuple(operands))
 
-            for i, (a, b) in enumerate(zip(context.table.rows, operand_table.rows)):
-                context.table.rows[i] = a + b
-
             width = len(context.columns)
-            context.add_columns(*operand_table.columns)
+            all_columns = context.columns + operand_table.columns
+            rows = [a + b for a, b in zip(context.table.rows, operand_table.rows)]
 
             operand_table = Table(
-                context.columns,
-                context.table.rows,
+                all_columns,
+                rows,
                 range(width, width + len(operand_table.columns)),
             )
 
             context = self.context(
                 {
+                    **{
+                        name: Table(
+                            all_columns,
+                            rows,
+                            table.column_range
+                            if table.column_range is not None
+                            else range(0, width),
+                        )
+                        for name, table in context.tables.items()
+                        if name is not None
+                    },
                     None: operand_table,
-                    **context.tables,
+                }
+            )
+        elif group_by:
+            rows = list(context.table.rows)
+            context = self.context(
+                {
+                    name: Table(table.columns, rows, table.column_range)
+                    for name, table in context.tables.items()
                 }
             )
 
