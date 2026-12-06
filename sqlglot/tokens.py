@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import typing as t
 
 from sqlglot import tokenizer_core
@@ -27,6 +28,91 @@ except ImportError:
 
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import DialectType
+
+_K = t.TypeVar("_K")
+_V = t.TypeVar("_V")
+_TRACKED_ID_COUNTER = itertools.count(1)
+
+
+def _bump_version(method: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
+    def _wrapped(self: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        res = method(self, *args, **kwargs)
+        if res is not NotImplemented:
+            self._version += 1
+        return res
+
+    return _wrapped
+
+
+class _TrackedDict(dict[_K, _V]):
+    """dict subclass with an O(1) mutation counter for tokenizer table caching."""
+
+    __slots__ = ("_id", "_version")
+    _id: int
+    _version: int
+
+    def __new__(cls, *args: t.Any, **kwargs: t.Any) -> _TrackedDict[_K, _V]:
+        obj = super().__new__(cls)
+        obj._id = next(_TRACKED_ID_COUNTER)
+        obj._version = 0
+        return obj
+
+    def __getstate__(self) -> None:
+        return None
+
+    def copy(self) -> dict[_K, _V]:
+        return dict(self)
+
+
+for _name in (
+    "__setitem__",
+    "__delitem__",
+    "pop",
+    "popitem",
+    "clear",
+    "update",
+    "setdefault",
+    "__ior__",
+):
+    setattr(_TrackedDict, _name, _bump_version(getattr(dict, _name)))
+
+
+class _TrackedSet(set[_K]):
+    """set subclass with an O(1) mutation counter for tokenizer table caching."""
+
+    __slots__ = ("_id", "_version")
+    _id: int
+    _version: int
+
+    def __new__(cls, *args: t.Any, **kwargs: t.Any) -> _TrackedSet[_K]:
+        obj = super().__new__(cls)
+        obj._id = next(_TRACKED_ID_COUNTER)
+        obj._version = 0
+        return obj
+
+    def __getstate__(self) -> None:
+        return None
+
+    def copy(self) -> set[_K]:
+        return set(self)
+
+
+for _name in (
+    "add",
+    "remove",
+    "discard",
+    "pop",
+    "clear",
+    "update",
+    "intersection_update",
+    "difference_update",
+    "symmetric_difference_update",
+    "__ior__",
+    "__iand__",
+    "__isub__",
+    "__ixor__",
+):
+    setattr(_TrackedSet, _name, _bump_version(getattr(set, _name)))
 
 
 def _convert_quotes(arr: list[str | tuple[str, str]]) -> dict[str, str]:
@@ -81,51 +167,67 @@ class _TokenizerBase:
     _IDENTIFIER_ESCAPES: t.ClassVar[set[str]]
     _COMMENTS: t.ClassVar[dict[str, str | None]]
     _KEYWORD_TRIE: t.ClassVar[dict[str | int, object]]
+    _CORE_TABLES_CACHE: t.ClassVar[dict[t.Any, tokenizer_core._CoreTables]]
 
     @classmethod
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
         super().__init_subclass__(**kwargs)
-        cls._QUOTES = _convert_quotes(cls.QUOTES)
-        cls._IDENTIFIERS = _convert_quotes(cls.IDENTIFIERS)
-        cls._FORMAT_STRINGS = {
-            **{
-                p + s: (e, TokenType.NATIONAL_STRING)
-                for s, e in cls._QUOTES.items()
-                for p in ("n", "N")
-            },
-            **_quotes_to_format(TokenType.BIT_STRING, cls.BIT_STRINGS),
-            **_quotes_to_format(TokenType.BYTE_STRING, cls.BYTE_STRINGS),
-            **_quotes_to_format(TokenType.HEX_STRING, cls.HEX_STRINGS),
-            **_quotes_to_format(TokenType.NATIONAL_RAW_STRING, cls.NATIONAL_RAW_STRINGS),
-            **_quotes_to_format(TokenType.RAW_STRING, cls.RAW_STRINGS),
-            **_quotes_to_format(TokenType.HEREDOC_STRING, cls.HEREDOC_STRINGS),
-            **_quotes_to_format(TokenType.UNICODE_STRING, cls.UNICODE_STRINGS),
-            **_quotes_to_format(TokenType.UNICODE_IDENTIFIER, cls.UNICODE_IDENTIFIERS),
-        }
+        for attr in ("SINGLE_TOKENS", "KEYWORDS"):
+            val = getattr(cls, attr, None)
+            if type(val) is dict:
+                setattr(cls, attr, _TrackedDict(val))
+        for attr in ("COMMANDS", "VAR_SINGLE_TOKENS"):
+            val = getattr(cls, attr, None)
+            if type(val) is set:
+                setattr(cls, attr, _TrackedSet(val))
+        cls._QUOTES = _TrackedDict(_convert_quotes(cls.QUOTES))
+        cls._IDENTIFIERS = _TrackedDict(_convert_quotes(cls.IDENTIFIERS))
+        cls._FORMAT_STRINGS = _TrackedDict(
+            {
+                **{
+                    p + s: (e, TokenType.NATIONAL_STRING)
+                    for s, e in cls._QUOTES.items()
+                    for p in ("n", "N")
+                },
+                **_quotes_to_format(TokenType.BIT_STRING, cls.BIT_STRINGS),
+                **_quotes_to_format(TokenType.BYTE_STRING, cls.BYTE_STRINGS),
+                **_quotes_to_format(TokenType.HEX_STRING, cls.HEX_STRINGS),
+                **_quotes_to_format(TokenType.NATIONAL_RAW_STRING, cls.NATIONAL_RAW_STRINGS),
+                **_quotes_to_format(TokenType.RAW_STRING, cls.RAW_STRINGS),
+                **_quotes_to_format(TokenType.HEREDOC_STRING, cls.HEREDOC_STRINGS),
+                **_quotes_to_format(TokenType.UNICODE_STRING, cls.UNICODE_STRINGS),
+                **_quotes_to_format(TokenType.UNICODE_IDENTIFIER, cls.UNICODE_IDENTIFIERS),
+            }
+        )
         if not any(
             "BYTE_STRING_ESCAPES" in k.__dict__ for k in cls.__mro__ if k.__module__ != __name__
         ):
             cls.BYTE_STRING_ESCAPES = cls.STRING_ESCAPES.copy()
-        cls._STRING_ESCAPES = set(cls.STRING_ESCAPES)
+        cls._STRING_ESCAPES = _TrackedSet(cls.STRING_ESCAPES)
         cls._BYTE_STRING_ESCAPES = set(cls.BYTE_STRING_ESCAPES)
-        cls._IDENTIFIER_ESCAPES = set(cls.IDENTIFIER_ESCAPES)
-        cls._COMMENTS = {
-            **{c: None for c in cls.COMMENTS if isinstance(c, str)},
-            **{c[0]: c[1] for c in cls.COMMENTS if not isinstance(c, str)},
-            "{#": "#}",  # Ensure Jinja comments are tokenized correctly in all dialects
-        }
+        cls._IDENTIFIER_ESCAPES = _TrackedSet(cls.IDENTIFIER_ESCAPES)
+        cls._COMMENTS = _TrackedDict(
+            {
+                **{c: None for c in cls.COMMENTS if isinstance(c, str)},
+                **{c[0]: c[1] for c in cls.COMMENTS if not isinstance(c, str)},
+                "{#": "#}",  # Ensure Jinja comments are tokenized correctly in all dialects
+            }
+        )
         if cls.HINT_START in cls.KEYWORDS:
             cls._COMMENTS[cls.HINT_START] = "*/"
-        cls._KEYWORD_TRIE = new_trie(
-            key.upper()
-            for key in (
-                *cls.KEYWORDS,
-                *cls._COMMENTS,
-                *cls._QUOTES,
-                *cls._FORMAT_STRINGS,
+        cls._KEYWORD_TRIE = _TrackedDict(
+            new_trie(
+                key.upper()
+                for key in (
+                    *cls.KEYWORDS,
+                    *cls._COMMENTS,
+                    *cls._QUOTES,
+                    *cls._FORMAT_STRINGS,
+                )
+                if " " in key or any(single in key for single in cls.SINGLE_TOKENS)
             )
-            if " " in key or any(single in key for single in cls.SINGLE_TOKENS)
         )
+        cls._CORE_TABLES_CACHE = {}
 
 
 class Tokenizer(_TokenizerBase):
@@ -579,6 +681,92 @@ class Tokenizer(_TokenizerBase):
         self.dialect = Dialect.get_or_raise(dialect)
         self._core = self._init_core()
 
+    def _get_tables(self) -> tokenizer_core._CoreTables | None:
+        single_tokens = self.SINGLE_TOKENS
+        keywords = self.KEYWORDS
+        quotes = self._QUOTES
+        format_strings = self._FORMAT_STRINGS
+        identifiers = self._IDENTIFIERS
+        comments = self._COMMENTS
+        string_escapes = self._STRING_ESCAPES
+        identifier_escapes = self._IDENTIFIER_ESCAPES
+        commands = self.COMMANDS
+        var_single_tokens = self.VAR_SINGLE_TOKENS
+        keyword_trie = self._KEYWORD_TRIE
+        if not (
+            type(single_tokens) is _TrackedDict
+            and type(keywords) is _TrackedDict
+            and type(quotes) is _TrackedDict
+            and type(format_strings) is _TrackedDict
+            and type(identifiers) is _TrackedDict
+            and type(comments) is _TrackedDict
+            and type(string_escapes) is _TrackedSet
+            and type(identifier_escapes) is _TrackedSet
+            and type(commands) is _TrackedSet
+            and type(var_single_tokens) is _TrackedSet
+            and type(keyword_trie) is _TrackedDict
+        ):
+            return None
+
+        unescaped = self.dialect.UNESCAPED_SEQUENCES
+        has_str_bs = bool(unescaped or "\\" in string_escapes)
+        has_ident_bs = bool(unescaped or "\\" in identifier_escapes)
+        has_non_bs_unesc = bool(unescaped) and any(not k.startswith("\\") for k in unescaped)
+        key = (
+            single_tokens._id,
+            single_tokens._version,
+            keywords._id,
+            keywords._version,
+            quotes._id,
+            quotes._version,
+            format_strings._id,
+            format_strings._version,
+            identifiers._id,
+            identifiers._version,
+            comments._id,
+            comments._version,
+            string_escapes._id,
+            string_escapes._version,
+            identifier_escapes._id,
+            identifier_escapes._version,
+            commands._id,
+            commands._version,
+            var_single_tokens._id,
+            var_single_tokens._version,
+            keyword_trie._id,
+            keyword_trie._version,
+            self.NUMBERS_CAN_HAVE_DECIMALS,
+            has_str_bs,
+            has_ident_bs,
+            has_non_bs_unesc,
+        )
+        cache = type(self)._CORE_TABLES_CACHE
+        tables = cache.get(key)
+        if tables is not None:
+            return tables
+
+        tables = tokenizer_core._build_core_tables(
+            single_tokens,
+            keywords,
+            quotes,
+            format_strings,
+            identifiers,
+            comments,
+            string_escapes,
+            identifier_escapes,
+            commands,
+            var_single_tokens,
+            keyword_trie,
+            self.NUMBERS_CAN_HAVE_DECIMALS,
+            has_str_bs,
+            has_ident_bs,
+            has_non_bs_unesc,
+        )
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = tables
+        return tables
+
     def _init_core(self) -> TokenizerCore:
         return TokenizerCore(
             single_tokens=self.SINGLE_TOKENS,
@@ -615,6 +803,7 @@ class Tokenizer(_TokenizerBase):
             byte_strings_are_bytes=self.dialect.BYTE_STRING_IS_BYTES_TYPE,
             lone_surrogate_replacement=self.LONE_SURROGATE_REPLACEMENT,
             unquoted_path_terminators=self.UNQUOTED_PATH_TERMINATORS,
+            _tables=self._get_tables(),
         )
 
     def tokenize(self, sql: str) -> list[Token]:

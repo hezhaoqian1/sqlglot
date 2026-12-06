@@ -73,6 +73,7 @@ def qualify(
         The qualified expression.
     """
     schema = ensure_schema(schema, dialect=dialect)
+    validate_dialect = Dialect.get_or_raise(dialect) if dialect is not None else schema.dialect
     dialect = Dialect.get_or_raise(dialect)
 
     expression = normalize_identifiers(
@@ -105,6 +106,6 @@ def qualify(
         expression = quote_identifiers_func(expression, dialect=dialect, identify=identify)
 
     if validate_qualify_columns:
-        validate_qualify_columns_func(expression, sql=sql)
+        validate_qualify_columns_func(expression, sql=sql, dialect=validate_dialect)
 
     return expression
