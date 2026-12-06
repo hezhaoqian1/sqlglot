@@ -110,6 +110,28 @@ def _like_sql(self: generator.Generator, e: exp.Like | exp.ILike) -> str:
     return sql
 
 
+def _escape_sql(self: generator.Generator, e: exp.Escape) -> str:
+    this = e.this.unnest()
+    if isinstance(this, (exp.Like, exp.ILike)):
+        sql = self.func(this.key, this.this, this.expression, e.expression)
+        if this.args.get("negate"):
+            sql = f"NOT({sql})"
+        return sql
+    return _rename(self, e)
+
+
+def _is_sql(self: generator.Generator, e: exp.Is) -> str:
+    if isinstance(e.expression, exp.Null):
+        if isinstance(e.this, exp.Literal):
+            return self.binary(e, "!=" if e.args.get("negate") else "==")
+        return self.binary(e, "is not" if e.args.get("negate") else "is")
+
+    sql = self.func("ISBOOL", e.this, e.expression)
+    if e.args.get("negate"):
+        sql = f"NOT({sql})"
+    return sql
+
+
 def _div_sql(self: generator.Generator, e: exp.Div) -> str:
     denominator = self.sql(e, "expression")
 
@@ -165,15 +187,12 @@ class PythonGenerator(generator.Generator):
         exp.Distinct: _distinct_sql,
         exp.Div: _div_sql,
         exp.DPipe: _dpipe_sql,
+        exp.Escape: _escape_sql,
         exp.Extract: lambda self, e: f"EXTRACT('{e.name.lower()}', {self.sql(e, 'expression')})",
         exp.ILike: _like_sql,
         exp.In: lambda self, e: self.func("IN", e.this, *e.expressions),
         exp.Interval: lambda self, e: f"INTERVAL({self.sql(e.this)}, '{self.sql(e.unit)}')",
-        exp.Is: lambda self, e: (
-            self.binary(e, "!=" if e.args.get("negate") else "==")
-            if isinstance(e.this, exp.Literal)
-            else self.binary(e, "is not" if e.args.get("negate") else "is")
-        ),
+        exp.Is: _is_sql,
         exp.JSONExtract: lambda self, e: self.func(e.key, e.this, e.expression, *e.expressions),
         exp.JSONPath: lambda self, e: f"[{','.join(self.sql(p) for p in e.expressions[1:])}]",
         exp.JSONPathKey: lambda self, e: f"'{self.sql(e.this)}'",
