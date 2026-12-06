@@ -4,6 +4,7 @@ import unittest
 import duckdb
 
 import sqlglot
+from sqlglot import exp
 from sqlglot.optimizer import optimize
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.simplify import simplify
@@ -14,11 +15,11 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
         self.con = duckdb.connect()
         self.con.execute(
             """
-            CREATE TABLE t (id INT, s VARCHAR, n INT, d DOUBLE);
+            CREATE TABLE t (id INT, s VARCHAR, n INT, d DOUBLE, f FLOAT);
             INSERT INTO t VALUES
-                (1, '10', 10, 10.0),
-                (2, '2', 2, 2.0),
-                (3, NULL, NULL, NULL);
+                (1, '10', 10, 10.0, 10.0),
+                (2, '2', 2, 2.0, 2.0),
+                (3, NULL, NULL, NULL, NULL);
             """
         )
         self.sqlite = sqlite3.connect(":memory:")
@@ -29,7 +30,7 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             """
         )
         self.schema = {
-            "t": {"id": "INT", "s": "VARCHAR", "n": "INT", "d": "DOUBLE"},
+            "t": {"id": "INT", "s": "VARCHAR", "n": "INT", "d": "DOUBLE", "f": "FLOAT"},
         }
 
     def tearDown(self) -> None:
@@ -68,6 +69,15 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT typeof(COALESCE(1, LIST_EXTRACT([d], 1))) FROM t ORDER BY id",
             "SELECT CAST(COALESCE(CAST(1 AS DECIMAL), CAST(2 AS DECIMAL(10, 4))) AS VARCHAR)",
             "SELECT CAST(COALESCE(1.0, CAST(2 AS DECIMAL(10, 4))) AS VARCHAR)",
+            "SELECT typeof(COALESCE(CAST(1 AS DECIMAL), CAST(2 AS BIGINT)))",
+            "SELECT typeof(COALESCE(CAST(1 AS UBIGINT), CAST(2 AS BIGINT)))",
+            "SELECT typeof(COALESCE(1, CAST(2 AS BIGINT)))",
+            "SELECT CAST(COALESCE(1.0, 2.55) AS VARCHAR)",
+            "SELECT typeof(COALESCE(1.0, 2.55))",
+            "SELECT typeof(COALESCE(1.0, 10.0))",
+            "SELECT typeof(COALESCE(1.0, 1e0))",
+            "SELECT typeof(COALESCE(1e0, 1.0))",
+            "SELECT COALESCE('a', 'b' COLLATE 'nocase') = 'A'",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
@@ -97,6 +107,12 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT id FROM t WHERE COALESCE(LIST_EXTRACT([n], 1), '10') < '9' ORDER BY id",
             "SELECT id FROM t WHERE COALESCE(LIST_EXTRACT([d], 1), 10) < '10.5' ORDER BY id",
             "SELECT id FROM t WHERE COALESCE(n, 10, LIST_EXTRACT([d], 1)) < '10.5' ORDER BY id",
+            # Blocker #1: lossy numeric widening (DOUBLE/FLOAT vs BIGINT/INT/FLOAT) must not fold.
+            "SELECT id FROM t WHERE COALESCE(d, 9007199254740993) = 9007199254740992 ORDER BY id",
+            "SELECT id FROM t WHERE COALESCE(f, 16777217) = 16777216 ORDER BY id",
+            "SELECT id FROM t WHERE COALESCE(d, CAST(16777216.0 AS FLOAT)) = 16777217 ORDER BY id",
+            # Blocker #4: unknown non-Column kept_args (LIST_EXTRACT) must not bypass guard.
+            "SELECT id FROM t WHERE COALESCE(LIST_EXTRACT([d], 1), 9007199254740993) = 9007199254740992 ORDER BY id",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
@@ -115,6 +131,10 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT id FROM t WHERE COALESCE(s, '5', 2) < '9' ORDER BY id",
             "SELECT id FROM t WHERE COALESCE(s, n, '10') < '9' ORDER BY id",
             "SELECT id FROM t WHERE COALESCE(s, DATE '2024-01-02') > '2024-01-01'",
+            "SELECT id FROM t WHERE COALESCE(LIST_EXTRACT([s], 1), 10) < 9 ORDER BY id",
+            "SELECT COALESCE('2', -'10')",
+            "SELECT COALESCE(TRUE, -TRUE)",
+            "SELECT COALESCE(DATE '2024-01-01', -DATE '2024-01-02')",
         ):
             with self.subTest(binder_sql=binder_sql):
                 opt_sql = self._optimize_coalesce(binder_sql)
@@ -127,6 +147,139 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT id FROM t WHERE COALESCE(d, 10) < '10.5'", dialect="postgres"
         )
         self.assertIn("COALESCE", pg_opt)
+
+        # Blocker #2: permissive dialect.COERCES_TO (databricks/hive/bigquery) must not allow cross-family folding.
+        for dialect, sql in (
+            ("databricks", "SELECT id FROM t WHERE COALESCE(n, '10') < '9'"),
+            ("databricks", "SELECT COALESCE(1, 'a')"),
+            ("hive", "SELECT id FROM t WHERE COALESCE(s, 10) < '9'"),
+            ("bigquery", "SELECT COALESCE(DATE '2024-01-01', 'not-a-date')"),
+            (
+                "bigquery",
+                "SELECT COALESCE(TIMESTAMP '2024-01-01 00:00:00+00:00', DATE '2024-01-02')",
+            ),
+        ):
+            with self.subTest(cross_family_dialect=dialect, sql=sql):
+                opt_sql = self._optimize_coalesce(sql, dialect=dialect)
+                self.assertIn("COALESCE", opt_sql)
+
+        # Blocker #5: distinct USERDEFINED types, differing collations, semi-structured types,
+        # and malformed Cast(to=None) must never fold or crash.
+        for dialect, sql in (
+            ("postgres", "SELECT COALESCE(CAST(1 AS my_type_a), CAST(2 AS my_type_b))"),
+            (
+                "postgres",
+                "SELECT COALESCE(CAST('a' AS VARCHAR COLLATE \"C\"), CAST('b' AS VARCHAR COLLATE \"POSIX\"))",
+            ),
+            ("snowflake", "SELECT COALESCE(CAST(1 AS VARIANT), CAST(2 AS INT))"),
+            ("redshift", "SELECT COALESCE(CAST(1 AS SUPER), CAST(2 AS INT))"),
+            ("clickhouse", "SELECT COALESCE(CAST(1 AS Dynamic), CAST(2 AS Int32))"),
+        ):
+            with self.subTest(opaque_dialect=dialect, sql=sql):
+                annotated = annotate_types(sqlglot.parse_one(sql, read=dialect), dialect=dialect)
+                simplified = simplify(annotated, dialect=dialect, coalesce_simplification=True)
+                self.assertIn("COALESCE", simplified.sql(dialect))
+
+        malformed_coalesce = exp.Coalesce(
+            this=exp.Cast(this=exp.Literal.number(1), to=None),
+            expressions=[exp.Literal.number(2)],
+        )
+        malformed_res = simplify(malformed_coalesce, dialect="duckdb", coalesce_simplification=True)
+        self.assertIsInstance(malformed_res, exp.Coalesce)
+
+        # Unannotated columns on a concrete dialect must not fold (type could be DOUBLE/FLOAT/VARCHAR/DATE).
+        for sql in (
+            "SELECT typeof(COALESCE(1, d)) FROM t ORDER BY id",
+            "SELECT id FROM t WHERE COALESCE(d, 9007199254740993) = 9007199254740992 ORDER BY id",
+            "SELECT id FROM t WHERE COALESCE(f, 16777217) = 16777216 ORDER BY id",
+            "SELECT id FROM t WHERE COALESCE(f, 16777217) = 16777217 ORDER BY id",
+        ):
+            with self.subTest(unannotated_duckdb=sql):
+                expected = self.con.execute(sql).fetchall()
+                simplified = simplify(
+                    annotate_types(sqlglot.parse_one(sql, read="duckdb"), dialect="duckdb"),
+                    dialect="duckdb",
+                    coalesce_simplification=True,
+                )
+                self.assertIn("COALESCE", simplified.sql("duckdb"))
+                self.assertEqual(self.con.execute(simplified.sql("duckdb")).fetchall(), expected)
+
+        # Cross-dialect literal range, fixed-point vs DECIMAL(p, s), T-SQL TEXT, ClickHouse widths,
+        # and nested/unparameterized equal-type safety.
+        for dialect, sql in (
+            ("spark", "SELECT COALESCE(1, 9007199254740993)"),
+            ("spark", "SELECT COALESCE(1, 99999999999999999999)"),
+            ("spark", "SELECT id FROM t WHERE COALESCE(d, 9007199254740993) = 9007199254740992"),
+            ("presto", "SELECT COALESCE(1, -9007199254740993)"),
+            ("clickhouse", "SELECT COALESCE(1, 300)"),
+            ("clickhouse", "SELECT COALESCE(1, -1)"),
+            ("clickhouse", "SELECT id FROM t WHERE COALESCE(u, -1) = -1"),
+            ("postgres", "SELECT COALESCE(1, -2147483648)"),
+            ("postgres", "SELECT COALESCE(-2147483648, 2147483648)"),
+            ("bigquery", "SELECT COALESCE(2.0, CAST(1 AS DECIMAL(2, 1)))"),
+            ("bigquery", "SELECT id FROM t WHERE COALESCE(CAST(n AS DECIMAL(2, 1)), 2.0) = 2.0"),
+            ("clickhouse", "SELECT COALESCE(2.0, CAST(1 AS Decimal(2, 1)))"),
+            ("clickhouse", "SELECT id FROM t WHERE COALESCE(CAST(n AS Decimal(2, 1)), 2.0) = 2.0"),
+            ("tsql", "SELECT COALESCE('a', CAST('b' AS TEXT)) = 'a'"),
+            ("duckdb", "SELECT COALESCE('2', -'10')"),
+            ("duckdb", "SELECT COALESCE(TRUE, -TRUE)"),
+            ("duckdb", "SELECT COALESCE(DATE '2024-01-01', -DATE '2024-01-02')"),
+            (
+                "duckdb",
+                "SELECT id FROM t WHERE COALESCE(CAST(n AS DECIMAL), CAST(2 AS DECIMAL)) = CAST(2 AS DECIMAL)",
+            ),
+        ):
+            with self.subTest(r3_dialect=dialect, sql=sql):
+                for use_annotate in (False, True):
+                    expr = sqlglot.parse_one(sql, read=dialect)
+                    if use_annotate:
+                        expr = annotate_types(expr, dialect=dialect)
+                    simplified = simplify(expr, dialect=dialect, coalesce_simplification=True)
+                    self.assertIn("COALESCE", simplified.sql(dialect))
+
+        # Identical nested/opaque/unparameterized DataTypes (e.g. ARRAY<UNKNOWN>, ARRAY<VARIANT>)
+        # must not bypass _type_dominates via `kept == dropped`.
+        for dtype_sql in ("ARRAY<UNKNOWN>", "ARRAY<VARIANT>", "STRUCT<a UNKNOWN>"):
+            with self.subTest(nested_opaque_dtype=dtype_sql):
+                dt = exp.DataType.build(dtype_sql)
+                a1 = exp.Literal.number(1)
+                a2 = exp.Literal.number(2)
+                a1.type = dt.copy()
+                a2.type = dt.copy()
+                # Wrap as Cast with explicit opaque nested type so _coalesce_arg_type sees dt.
+                c1 = exp.Cast(this=a1, to=dt.copy())
+                c2 = exp.Cast(this=a2, to=dt.copy())
+                c1.type = dt.copy()
+                c2.type = dt.copy()
+                coal = exp.Coalesce(this=c1, expressions=[c2])
+                res = simplify(coal, dialect="duckdb", coalesce_simplification=True)
+                self.assertIsInstance(res, exp.Coalesce)
+
+        # Also test nonnull constant with opaque nested type on both args directly.
+        for dtype_sql in ("ARRAY<UNKNOWN>", "ARRAY<VARIANT>", "STRUCT<a UNKNOWN>"):
+            with self.subTest(nested_opaque_const=dtype_sql):
+                dt = exp.DataType.build(dtype_sql)
+                k1 = exp.Literal.string("a")
+                k2 = exp.Literal.string("b")
+                k1.type = dt.copy()
+                k2.type = dt.copy()
+                coal = exp.Coalesce(this=k1, expressions=[k2])
+                res = simplify(coal, dialect="duckdb", coalesce_simplification=True)
+                self.assertIsInstance(res, exp.Coalesce)
+
+        unannotated_err = simplify(
+            annotate_types(
+                sqlglot.parse_one(
+                    "SELECT typeof(COALESCE(1, s)) FROM t ORDER BY id", read="duckdb"
+                ),
+                dialect="duckdb",
+            ),
+            dialect="duckdb",
+            coalesce_simplification=True,
+        ).sql("duckdb")
+        self.assertIn("COALESCE", unannotated_err)
+        with self.assertRaises(duckdb.BinderException):
+            self.con.execute(unannotated_err).fetchall()
 
         # SQLite flexible-typing parity: must preserve results too.
         for sql in (
@@ -197,6 +350,17 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
         opt_same_int = self._assert_duckdb_matches("SELECT COALESCE(10, 20)")
         self.assertNotIn("COALESCE", opt_same_int)
 
+        opt_same_dec = self._assert_duckdb_matches("SELECT CAST(COALESCE(1.0, 2.0) AS VARCHAR)")
+        self.assertNotIn("COALESCE", opt_same_dec)
+
+        opt_wider_int = self._assert_duckdb_matches("SELECT typeof(COALESCE(9007199254740993, 2))")
+        self.assertNotIn("COALESCE", opt_wider_int)
+
+        opt_wider_int_cmp = self._assert_duckdb_matches(
+            "SELECT id FROM t WHERE COALESCE(CAST(n AS BIGINT), 2) = 2 ORDER BY id"
+        )
+        self.assertNotIn("COALESCE", opt_wider_int_cmp)
+
         opt_col_same = self._assert_duckdb_matches(
             "SELECT id FROM t WHERE COALESCE(n, 2) = 2 ORDER BY id"
         )
@@ -207,10 +371,16 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
         )
         self.assertNotIn("COALESCE", opt_col_str)
 
-        # Unannotated column with same-family fallback still simplifies (matches simplify.sql).
+        # Unannotated column / Window on default Dialect still simplifies (matches simplify.sql).
         self.assertEqual(
             simplify(sqlglot.parse_one("COALESCE(x, 1) = 2"), coalesce_simplification=True).sql(),
             "NOT x IS NULL AND x = 2",
+        )
+        self.assertEqual(
+            simplify(
+                sqlglot.parse_one("COALESCE(ROW() OVER (), 1) = 1"), coalesce_simplification=True
+            ).sql(),
+            "ROW() OVER () = 1 OR ROW() OVER () IS NULL",
         )
         self.assertEqual(
             simplify(

@@ -308,62 +308,220 @@ def _is_interval(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.Interval) and extract_interval(expression) is not None
 
 
-def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> exp.DataType | None:
+_SIGNED_INT_ORDER: dict[exp.DType, int] = {
+    exp.DType.TINYINT: 0,
+    exp.DType.SMALLINT: 1,
+    exp.DType.INT: 2,
+    exp.DType.BIGINT: 3,
+    exp.DType.INT128: 4,
+    exp.DType.INT256: 5,
+}
+_UNSIGNED_INT_ORDER: dict[exp.DType, int] = {
+    exp.DType.UTINYINT: 0,
+    exp.DType.USMALLINT: 1,
+    exp.DType.UINT: 2,
+    exp.DType.UBIGINT: 3,
+    exp.DType.UINT128: 4,
+    exp.DType.UINT256: 5,
+}
+_UNBOUNDED_TEXT_TYPES: set[exp.DType] = {
+    exp.DType.VARCHAR,
+    exp.DType.TEXT,
+}
+_OPAQUE_COALESCE_TYPES: set[exp.DType] = {
+    exp.DType.USERDEFINED,
+    exp.DType.VARIANT,
+    exp.DType.SUPER,
+    exp.DType.DYNAMIC,
+    exp.DType.UNKNOWN,
+    exp.DType.NULL,
+}
+_UNPARAM_UNSAFE_COALESCE_TYPES: set[exp.DType] = {
+    exp.DType.DECIMAL,
+    exp.DType.CHAR,
+    exp.DType.NCHAR,
+    exp.DType.BINARY,
+    exp.DType.VARBINARY,
+}
+_FLOAT32_EXACT_INT_MAX = 1 << 24
+
+
+def _is_dialect(dialect: Dialect, name: str) -> bool:
+    return any(cls.__name__ == name for cls in type(dialect).__mro__)
+
+
+def _int_literal_value(arg: exp.Expr) -> int | None:
+    negated = False
+    lit = arg.unnest()
+    while isinstance(lit, (exp.Neg, exp.Pos)):
+        if isinstance(lit, exp.Neg):
+            negated = not negated
+        if lit.this is None:
+            return None
+        lit = lit.this.unnest()
+    if isinstance(lit, exp.Literal) and lit.is_int:
+        val = lit.to_py()
+        if isinstance(val, int):
+            return -val if negated else val
+    return None
+
+
+def _int_literal_data_type(val: int, dialect: Dialect) -> exp.DataType | None:
+    if _is_dialect(dialect, "ClickHouse"):
+        if 0 <= val <= 255:
+            return exp.DataType.build(exp.DType.UTINYINT)
+        if 256 <= val <= 65535:
+            return exp.DataType.build(exp.DType.USMALLINT)
+        if 65536 <= val <= 4294967295:
+            return exp.DataType.build(exp.DType.UINT)
+        if 4294967296 <= val <= 18446744073709551615:
+            return exp.DataType.build(exp.DType.UBIGINT)
+        if -128 <= val < 0:
+            return exp.DataType.build(exp.DType.TINYINT)
+        if -32768 <= val < -128:
+            return exp.DataType.build(exp.DType.SMALLINT)
+        if -2147483648 <= val < -32768:
+            return exp.DataType.build(exp.DType.INT)
+        if -9223372036854775808 <= val < -2147483648:
+            return exp.DataType.build(exp.DType.BIGINT)
+        return None
+    if -2147483647 <= val <= 2147483647:
+        return exp.DataType.build(exp.DType.INT)
+    if -9223372036854775807 <= val <= 9223372036854775807 and val != -2147483648:
+        return exp.DataType.build(exp.DType.BIGINT)
+    return None
+
+
+def _decimal_literal_data_type(raw: str) -> tuple[exp.DataType, bool] | None:
+    text = raw.strip().lstrip("+-").replace("_", "")
+    if not text or text.lower().startswith("0x"):
+        return None
+    if "e" in text or "E" in text:
+        try:
+            float(text)
+        except ValueError:
+            return None
+        return (exp.DataType.build(exp.DType.DOUBLE), False)
+    if "." in text:
+        int_part, frac_part = text.split(".", 1)
+        if (
+            (int_part or frac_part)
+            and (not int_part or int_part.isdigit())
+            and (not frac_part or frac_part.isdigit())
+        ):
+            return (
+                exp.DataType(
+                    this=exp.DType.DECIMAL,
+                    expressions=[
+                        exp.DataTypeParam(this=exp.Literal.number(len(int_part) + len(frac_part))),
+                        exp.DataTypeParam(this=exp.Literal.number(len(frac_part))),
+                    ],
+                ),
+                True,
+            )
+    return None
+
+
+def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> tuple[exp.DataType, bool] | None:
     unwrapped = arg.unnest()
     if isinstance(unwrapped, exp.Null):
         return None
 
-    dtype = arg.type
-    if dtype is not None and not dtype.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
-        return dtype
-
     negated = False
-    while isinstance(unwrapped, (exp.Neg, exp.Pos)):
-        if isinstance(unwrapped, exp.Neg):
+    lit = unwrapped
+    while isinstance(lit, (exp.Neg, exp.Pos)):
+        if isinstance(lit, exp.Neg):
             negated = not negated
-        if unwrapped.this is None:
+        if lit.this is None:
             return None
-        unwrapped = unwrapped.this.unnest()
+        lit = lit.this.unnest()
 
-    if isinstance(unwrapped, exp.Boolean):
-        return exp.DataType.build(exp.DType.BOOLEAN)
-    if isinstance(unwrapped, exp.Literal):
-        if unwrapped.is_string:
-            return exp.DataType.build(exp.DType.VARCHAR)
-        if unwrapped.is_int:
-            val = unwrapped.to_py()
+    # Infer numeric literal types before arg.type because Dialect.INT_LITERAL_TYPES defaults
+    # all ints to INT (and Presto omits negative bounds), while decimal_literal_type returns DOUBLE.
+    if isinstance(lit, exp.Literal) and lit.is_number:
+        if lit.is_int:
+            val = lit.to_py()
             if isinstance(val, int):
                 if negated:
                     val = -val
-                return exp.DataType.build(dialect.integer_type_for_value(val))
-        if unwrapped.is_number:
-            return exp.DataType.build(dialect.decimal_literal_type(unwrapped.this))
+                dt = _int_literal_data_type(val, dialect)
+                return (dt, False) if dt is not None else None
+            return None
+        return _decimal_literal_data_type(lit.this)
+
+    dtype = arg.type
+    if (
+        dtype is not None
+        and not dtype.is_type(exp.DType.UNKNOWN, exp.DType.NULL)
+        and not (
+            isinstance(unwrapped, (exp.Neg, exp.Pos))
+            and not dtype.is_type(*exp.DataType.NUMERIC_TYPES, exp.DType.INTERVAL)
+        )
+    ):
+        return (dtype, False)
+
+    if isinstance(unwrapped, exp.Boolean):
+        return (exp.DataType.build(exp.DType.BOOLEAN), False)
+    if isinstance(unwrapped, exp.Literal) and unwrapped.is_string:
+        return (exp.DataType.build(exp.DType.VARCHAR), False)
     if isinstance(unwrapped, (exp.Cast, exp.TryCast)):
-        if not unwrapped.to.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
-            return unwrapped.to
+        to = unwrapped.args.get("to")
+        if isinstance(to, exp.DataType) and not to.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
+            return (to, False)
         return None
     if _is_date_literal(unwrapped):
-        return exp.DataType.build(exp.DType.DATE)
+        return (exp.DataType.build(exp.DType.DATE), False)
     return None
 
 
+def _is_unsafe_coalesce_type(dtype: exp.DataType) -> bool:
+    return (
+        dtype.this in _OPAQUE_COALESCE_TYPES
+        or bool(dtype.args.get("nested"))
+        or dtype.is_type(*exp.DataType.NESTED_TYPES)
+        or (not dtype.expressions and dtype.this in _UNPARAM_UNSAFE_COALESCE_TYPES)
+    )
+
+
 def _type_dominates(
-    kept: exp.DataType,
-    dropped: exp.DataType,
-    coerces_to: dict[exp.DType, set[exp.DType]],
+    kept_info: tuple[exp.DataType, bool],
+    dropped_info: tuple[exp.DataType, bool],
+    dialect: Dialect,
 ) -> bool:
+    kept, kept_dec_lit = kept_info
+    dropped, dropped_dec_lit = dropped_info
+    if _is_unsafe_coalesce_type(kept) or _is_unsafe_coalesce_type(dropped):
+        return False
+    if kept_dec_lit != dropped_dec_lit:
+        return False
     if kept == dropped:
         return True
     if (
         kept.expressions
         or dropped.expressions
-        or kept.args.get("nested")
-        or dropped.args.get("nested")
-        or kept.is_type(*exp.DataType.NESTED_TYPES)
-        or dropped.is_type(*exp.DataType.NESTED_TYPES)
+        or kept.args.get("values")
+        or dropped.args.get("values")
+        or kept.args.get("kind") != dropped.args.get("kind")
+        or kept.args.get("collate") != dropped.args.get("collate")
     ):
         return False
-    return kept.this == dropped.this or kept.this in coerces_to.get(dropped.this, ())
+    if kept.this == dropped.this:
+        return True
+    if (
+        not _is_dialect(dialect, "TSQL")
+        and kept.this in _UNBOUNDED_TEXT_TYPES
+        and dropped.this in _UNBOUNDED_TEXT_TYPES
+    ):
+        return True
+    if (k_rank := _SIGNED_INT_ORDER.get(kept.this)) is not None and (
+        d_rank := _SIGNED_INT_ORDER.get(dropped.this)
+    ) is not None:
+        return k_rank >= d_rank
+    if (k_rank := _UNSIGNED_INT_ORDER.get(kept.this)) is not None and (
+        d_rank := _UNSIGNED_INT_ORDER.get(dropped.this)
+    ) is not None:
+        return k_rank >= d_rank
+    return False
 
 
 def _coalesce_types_compatible(
@@ -372,19 +530,32 @@ def _coalesce_types_compatible(
     dialect: Dialect,
     *,
     other: exp.Expr | None = None,
+    is_comparison: bool = False,
 ) -> bool:
-    kept_types: list[exp.DataType] = []
-    dropped_types: list[exp.DataType] = []
+    for arg in (*kept_args, *dropped_args):
+        if arg.find(exp.Collate):
+            return False
+    if other is not None and other.find(exp.Collate):
+        return False
+
+    is_base_dialect = type(dialect) is Dialect
+    kept_types: list[tuple[exp.DataType, bool]] = []
+    dropped_types: list[tuple[exp.DataType, bool]] = []
     has_unknown_kept = False
     has_unknown_dropped = False
 
     for arg in kept_args:
-        if isinstance(arg.unnest(), exp.Null):
+        unwrapped = arg.unnest()
+        if isinstance(unwrapped, exp.Null):
             continue
         if (kt := _coalesce_arg_type(arg, dialect)) is not None:
             kept_types.append(kt)
-        else:
+        elif isinstance(unwrapped, exp.Column) or (
+            is_base_dialect and isinstance(unwrapped, exp.Window)
+        ):
             has_unknown_kept = True
+        else:
+            return False
 
     for arg in dropped_args:
         unwrapped = arg.unnest()
@@ -392,23 +563,28 @@ def _coalesce_types_compatible(
             continue
         if (dt := _coalesce_arg_type(arg, dialect)) is not None:
             dropped_types.append(dt)
-        elif not isinstance(unwrapped, exp.Column):
-            return False
-        else:
+        elif is_base_dialect and isinstance(unwrapped, exp.Column):
             has_unknown_dropped = True
+        else:
+            return False
 
-    coerces_to = dialect.COERCES_TO or TypeAnnotator.COERCES_TO
-    other_type = _coalesce_arg_type(other, dialect) if other is not None else None
+    other_is_null = other is not None and isinstance(other.unnest(), exp.Null)
+    other_type = None if other is None or other_is_null else _coalesce_arg_type(other, dialect)
+    if is_comparison and other is not None and not other_is_null and other_type is None:
+        return False
 
     if has_unknown_dropped:
-        if any(kt.is_type(*exp.DataType.TEXT_TYPES) for kt in kept_types):
+        if any(
+            kt[0].is_type(*exp.DataType.TEXT_TYPES) or _is_unsafe_coalesce_type(kt[0])
+            for kt in kept_types
+        ):
             return False
         if other_type is not None:
             check_types = kept_types or dropped_types[:1]
             if any(
                 not (
-                    _type_dominates(t1, other_type, coerces_to)
-                    or _type_dominates(other_type, t1, coerces_to)
+                    _type_dominates(t1, other_type, dialect)
+                    or _type_dominates(other_type, t1, dialect)
                 )
                 for t1 in check_types
             ):
@@ -418,41 +594,42 @@ def _coalesce_types_compatible(
         return True
 
     if has_unknown_kept:
-        if any(dt.is_type(*exp.DataType.TEXT_TYPES) for dt in dropped_types):
+        if not is_comparison:
             return False
-        if other_type is not None:
-            arg_type = _coalesce_arg_type(dropped_args[0], dialect)
-            if arg_type is not None and not (
-                _type_dominates(arg_type, other_type, coerces_to)
-                or _type_dominates(other_type, arg_type, coerces_to)
-            ):
+        low = -_FLOAT32_EXACT_INT_MAX if is_base_dialect else 0
+        for arg in dropped_args:
+            if isinstance(arg.unnest(), exp.Null):
+                continue
+            val = _int_literal_value(arg)
+            if val is None or not (low <= val <= _FLOAT32_EXACT_INT_MAX):
+                return False
+        if other is not None and not other_is_null:
+            val = _int_literal_value(other)
+            if val is None or not (low <= val <= _FLOAT32_EXACT_INT_MAX):
                 return False
 
     all_types = [*kept_types, *dropped_types]
     for i, t1 in enumerate(all_types):
         for t2 in all_types[i + 1 :]:
-            if not (_type_dominates(t1, t2, coerces_to) or _type_dominates(t2, t1, coerces_to)):
+            if not (_type_dominates(t1, t2, dialect) or _type_dominates(t2, t1, dialect)):
                 return False
 
-    if kept_types:
+    if kept_types and not all(
+        any(_type_dominates(kt, dt, dialect) for kt in kept_types) for dt in dropped_types
+    ):
+        return False
+
+    if not all(_type_dominates(dropped_types[0], dt, dialect) for dt in dropped_types[1:]):
+        return False
+
+    if is_comparison and other_type is not None:
         if not all(
-            any(_type_dominates(kt, dt, coerces_to) for kt in kept_types) for dt in dropped_types
+            _type_dominates(t1, other_type, dialect) or _type_dominates(other_type, t1, dialect)
+            for t1 in all_types
         ):
             return False
-        if other_type is not None:
-            arg_type = _coalesce_arg_type(dropped_args[0], dialect)
-            if (
-                arg_type is not None
-                and not (
-                    _type_dominates(arg_type, other_type, coerces_to)
-                    or _type_dominates(other_type, arg_type, coerces_to)
-                )
-                and not all(_type_dominates(arg_type, kt, coerces_to) for kt in kept_types)
-            ):
-                return False
-        return True
 
-    return all(_type_dominates(dropped_types[0], dt, coerces_to) for dt in dropped_types[1:])
+    return True
 
 
 def _is_nonnull_constant(expression: exp.Expr) -> bool:
@@ -712,7 +889,9 @@ def cast_value(value: datetime | date | str, to: exp.DataType) -> date | None:
 
 def extract_date(cast: exp.Expr, *, for_comparison: bool = False) -> date | None:
     if isinstance(cast, exp.Cast):
-        to = cast.to
+        to = cast.args.get("to")
+        if to is None:
+            return None
     elif isinstance(cast, exp.TsOrDsToDate) and not cast.args.get("format"):
         to = exp.DType.DATE.into_expr()
     else:
@@ -2169,7 +2348,7 @@ class Simplifier:
                 return expression
 
         if not _coalesce_types_compatible(
-            remaining_args, (arg, *trailing_args), self.dialect, other=other
+            remaining_args, (arg, *trailing_args), self.dialect, other=other, is_comparison=True
         ):
             return expression
 
