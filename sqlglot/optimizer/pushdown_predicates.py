@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable, Mapping
 import itertools
 import typing as t
@@ -34,6 +33,172 @@ class _JoinGroups(t.NamedTuple):
     locked_comma_joins: frozenset[int]
     group_by_position: Mapping[int, int]
     locked_group_by_position: Mapping[int, int]
+
+
+_WINDOW_AND_SRF_TYPES = (exp.Window, *exp.SET_RETURNING_FUNCTIONS)
+
+
+class _SelectPushdownInfo:
+    __slots__ = (
+        "select",
+        "can_push_static",
+        "has_star",
+        "invalid_star",
+        "star_tables",
+        "select_names",
+        "select_names_lower",
+        "aliases",
+        "projs_by_lower",
+        "nondet_aliases",
+        "is_scalar_agg",
+    )
+
+    def __init__(self, select: exp.Select) -> None:
+        self.select = select
+        self.has_star = False
+        self.invalid_star = False
+        self.star_tables: set[str] | None = None
+        self.select_names: set[str] = set()
+        self.select_names_lower: dict[str, int] = {}
+        self.aliases: dict[str, exp.Expr] = {}
+        self.projs_by_lower: dict[str, list[exp.Expr]] = {}
+        self.nondet_aliases: dict[str, bool] = {}
+        self.is_scalar_agg: bool | None = None
+
+        args = select.args
+        distinct = args.get("distinct")
+        if not (
+            args.get("from_")
+            and not args.get("group")
+            and not args.get("limit")
+            and not args.get("offset")
+            and not args.get("qualify")
+            and not args.get("sample")
+            and not args.get("match")
+            and not args.get("connect")
+            and not args.get("pivots")
+            and not (distinct and distinct.args.get("on"))
+            and not _has_blocking_order(select)
+        ):
+            self.can_push_static = False
+            return
+
+        selects = select.selects
+        for projection in selects:
+            if find_in_scope(projection, *_WINDOW_AND_SRF_TYPES):
+                self.can_push_static = False
+                return
+
+        self.can_push_static = True
+        select_names = self.select_names
+        select_names_lower = self.select_names_lower
+        aliases = self.aliases
+        projs_by_lower = self.projs_by_lower
+
+        for projection in selects:
+            aon = projection.alias_or_name
+            if aon:
+                aon_lower = aon.lower()
+                bucket = projs_by_lower.get(aon_lower)
+                if bucket is None:
+                    projs_by_lower[aon_lower] = [projection]
+                else:
+                    bucket.append(projection)
+
+            if projection.is_star:
+                self.has_star = True
+                if isinstance(projection, exp.Column):
+                    if projection.db or projection.catalog:
+                        self.invalid_star = True
+                    elif projection.table:
+                        if self.star_tables is None:
+                            self.star_tables = {projection.table}
+                        else:
+                            self.star_tables.add(projection.table)
+                    star = projection.this
+                else:
+                    star = projection
+                if not isinstance(star, exp.Star) or any(star.args.values()):
+                    self.invalid_star = True
+                continue
+
+            if isinstance(projection, exp.Alias):
+                name = projection.alias
+                aliases[name] = projection.this
+            else:
+                name = projection.name
+                if name:
+                    aliases[name] = projection
+
+            if name:
+                select_names.add(name)
+                lower = name.lower()
+                select_names_lower[lower] = select_names_lower.get(lower, 0) + 1
+
+    def has_nondet_reference(self, referenced_lower: set[str]) -> bool:
+        nondet_aliases = self.nondet_aliases
+        projs_by_lower = self.projs_by_lower
+        for ref in referenced_lower:
+            cached = nondet_aliases.get(ref)
+            if cached is None:
+                projs = projs_by_lower.get(ref)
+                cached = bool(projs and any(p.find(*exp.NONDETERMINISTIC_FUNCTIONS) for p in projs))
+                nondet_aliases[ref] = cached
+            if cached:
+                return True
+        return False
+
+    def columns_resolvable(
+        self, source: exp.Table | Scope | None, table: str, columns: list[exp.Column]
+    ) -> bool:
+        if self.invalid_star:
+            return False
+        star_tables = self.star_tables
+        if star_tables and (len(star_tables) > 1 or table not in star_tables):
+            return False
+
+        single_matching_source = (
+            isinstance(source, Scope)
+            and len(source.selected_sources) == 1
+            and table in source.selected_sources
+        )
+        has_star = self.has_star
+        select_names = self.select_names
+        select_names_lower = self.select_names_lower
+
+        for col in columns:
+            if col.table != table:
+                continue
+            lower_name = col.name.lower()
+            count = select_names_lower.get(lower_name, 0)
+            if has_star and count:
+                return False
+            if count == 1 and col.name in select_names:
+                continue
+            if count or not single_matching_source:
+                return False
+
+        return True
+
+    def check_scalar_aggregate(self) -> bool:
+        cached = self.is_scalar_agg
+        if cached is None:
+            cached = _is_scalar_aggregate(self.select)
+            self.is_scalar_agg = cached
+        return cached
+
+
+def _get_select_info(
+    select: exp.Select, select_cache: dict[int, _SelectPushdownInfo] | None
+) -> _SelectPushdownInfo:
+    if select_cache is None:
+        return _SelectPushdownInfo(select)
+    sid = id(select)
+    info = select_cache.get(sid)
+    if info is None:
+        info = _SelectPushdownInfo(select)
+        select_cache[sid] = info
+    return info
 
 
 def _build_join_groups(joins: list[exp.Join]) -> _JoinGroups:
@@ -166,6 +331,7 @@ def pushdown_predicates(
 
     if root:
         scope_ref_count = root.ref_count()
+        select_cache: dict[int, _SelectPushdownInfo] = {}
 
         for scope in reversed(list(root.traverse())):
             select = scope.expression
@@ -240,6 +406,7 @@ def pushdown_predicates(
                         dialect,
                         source_positions,
                         join_groups=join_groups,
+                        select_cache=select_cache,
                     )
 
             # joins should only pushdown into itself, not to other joins
@@ -266,6 +433,7 @@ def pushdown_predicates(
                         {name: scope.selected_sources[name]},
                         scope_ref_count,
                         dialect,
+                        select_cache=select_cache,
                     )
 
     return expression
@@ -278,6 +446,7 @@ def pushdown(
     dialect: DialectType,
     source_positions: Mapping[str, int] | None = None,
     join_groups: _JoinGroups | None = None,
+    select_cache: dict[int, _SelectPushdownInfo] | None = None,
 ) -> None:
     if not condition:
         return
@@ -299,6 +468,7 @@ def pushdown(
             source_positions=source_positions,
             join_groups=join_groups,
             dialect=dialect,
+            select_cache=select_cache,
         )
     else:
         pushdown_dnf(
@@ -308,6 +478,7 @@ def pushdown(
             source_positions=source_positions,
             join_groups=join_groups,
             dialect=dialect,
+            select_cache=select_cache,
         )
 
 
@@ -318,16 +489,20 @@ def pushdown_cnf(
     source_positions: Mapping[str, int] | None = None,
     join_groups: _JoinGroups | None = None,
     dialect: DialectType = None,
+    select_cache: dict[int, _SelectPushdownInfo] | None = None,
 ) -> None:
     """
     If the predicates are in CNF like form, we can simply replace each block in the parent.
     """
+    if select_cache is None:
+        select_cache = {}
     for predicate in predicates:
-        for name, node in nodes_for_predicate(
-            predicate, sources, scope_ref_count, dialect=dialect
-        ).items():
+        nodes, tables = _nodes_and_tables_for_predicate(
+            predicate, sources, scope_ref_count, dialect=dialect, select_cache=select_cache
+        )
+        for name, node in nodes.items():
             if isinstance(node, exp.Join):
-                predicate_tables = _predicate_table_names(predicate, name, dialect=dialect)
+                predicate_tables = tables - {name} if name in tables else tables
 
                 if source_positions is not None and _can_push_to_join(
                     name, predicate_tables, source_positions, join_groups
@@ -336,9 +511,10 @@ def pushdown_cnf(
                     node.on(predicate, copy=False)
                     break
             if isinstance(node, exp.Select):
+                info = _get_select_info(node, select_cache)
                 predicate.replace(exp.true())
-                inner_predicate = replace_aliases(node, predicate, table=name)
-                if _is_scalar_aggregate(node):
+                inner_predicate = replace_aliases(node, predicate, table=name, aliases=info.aliases)
+                if info.check_scalar_aggregate():
                     node.having(inner_predicate, copy=False)
                 else:
                     node.where(inner_predicate, copy=False)
@@ -351,11 +527,14 @@ def pushdown_dnf(
     source_positions: Mapping[str, int] | None = None,
     join_groups: _JoinGroups | None = None,
     dialect: DialectType = None,
+    select_cache: dict[int, _SelectPushdownInfo] | None = None,
 ) -> None:
     """
     If the predicates are in DNF form, we can only push down conditions that are in all blocks.
     Additionally, we can't remove predicates from their original form.
     """
+    if select_cache is None:
+        select_cache = {}
     # find all the tables that can be pushdown too
     # these are tables that are referenced in all blocks of a DNF
     # (a.x AND b.x) OR (a.y AND c.y)
@@ -386,6 +565,7 @@ def pushdown_dnf(
                 scope_ref_count,
                 allow_uncorrelated_scalar_subquery=False,
                 dialect=dialect,
+                select_cache=select_cache,
             )
 
             if table not in nodes:
@@ -411,8 +591,11 @@ def pushdown_dnf(
                     continue
             table_node.on(predicate, copy=False)
         elif isinstance(table_node, exp.Select):
-            inner_predicate = replace_aliases(table_node, predicate, table=table)
-            if _is_scalar_aggregate(table_node):
+            info = _get_select_info(table_node, select_cache)
+            inner_predicate = replace_aliases(
+                table_node, predicate, table=table, aliases=info.aliases
+            )
+            if info.check_scalar_aggregate():
                 table_node.having(inner_predicate, copy=False)
             else:
                 table_node.where(inner_predicate, copy=False)
@@ -611,68 +794,37 @@ def _has_wrapper_alias_columns(node: exp.Expr | None, target: exp.Expr) -> bool:
     return isinstance(node, exp.Table) and bool(node.alias_column_names)
 
 
-def _columns_resolvable_in_select(
-    select: exp.Select,
-    source: exp.Table | Scope | None,
-    table: str,
-    columns: list[exp.Column],
-) -> bool:
-    has_star = False
-    select_names: set[str] = set()
-    select_names_lower: Counter[str] = Counter()
-    for projection in select.selects:
-        if projection.is_star:
-            has_star = True
-            if isinstance(projection, exp.Column):
-                if (
-                    projection.db
-                    or projection.catalog
-                    or (projection.table and projection.table != table)
-                ):
-                    return False
-                star = projection.this
-            else:
-                star = projection
-            if not isinstance(star, exp.Star) or any(star.args.values()):
-                return False
-            continue
-        name = projection.alias if isinstance(projection, exp.Alias) else projection.name
-        if name:
-            select_names.add(name)
-            select_names_lower[name.lower()] += 1
-
-    single_matching_source = (
-        isinstance(source, Scope)
-        and len(source.selected_sources) == 1
-        and table in source.selected_sources
-    )
-
-    for col in columns:
-        if col.table != table:
-            continue
-        lower_name = col.name.lower()
-        if has_star and lower_name in select_names_lower:
-            return False
-        if col.name in select_names and select_names_lower[lower_name] == 1:
-            continue
-        if lower_name in select_names_lower or not single_matching_source:
-            return False
-
-    return True
-
-
 def nodes_for_predicate(
     predicate: exp.Expr,
     sources: Sources,
     scope_ref_count: Mapping[int, int],
     allow_uncorrelated_scalar_subquery: bool = True,
     dialect: DialectType = None,
+    select_cache: dict[int, _SelectPushdownInfo] | None = None,
 ) -> dict[str, exp.Expr]:
+    return _nodes_and_tables_for_predicate(
+        predicate,
+        sources,
+        scope_ref_count,
+        allow_uncorrelated_scalar_subquery=allow_uncorrelated_scalar_subquery,
+        dialect=dialect,
+        select_cache=select_cache,
+    )[0]
+
+
+def _nodes_and_tables_for_predicate(
+    predicate: exp.Expr,
+    sources: Sources,
+    scope_ref_count: Mapping[int, int],
+    allow_uncorrelated_scalar_subquery: bool = True,
+    dialect: DialectType = None,
+    select_cache: dict[int, _SelectPushdownInfo] | None = None,
+) -> tuple[dict[str, exp.Expr], set[str]]:
     if predicate.find(*exp.NONDETERMINISTIC_FUNCTIONS):
-        return {}
+        return {}, set()
     nodes: dict[str, exp.Expr] = {}
     if has_unqualified_column(predicate):
-        return {}
+        return {}, set()
     columns, table_columns, subqueries, has_correlated_subquery = _predicate_columns(
         predicate, dialect=dialect
     )
@@ -698,10 +850,10 @@ def nodes_for_predicate(
                 raise ValueError("Source node has no parent")
             with_: exp.With | None = parent.expression.args.get("with_")
             if with_ and with_.recursive:
-                return {}
+                return {}, tables
             wrapper_node = node.this
             if _has_wrapper_modifiers(wrapper_node, source.expression):
-                return {}
+                return {}, tables
             node = source.expression
 
         if isinstance(node, exp.Join):
@@ -716,7 +868,7 @@ def nodes_for_predicate(
                     or node.args.get("pivots")
                     or _has_wrapper_modifiers(node.this, pushable_source.expression)
                 ):
-                    return {}
+                    return {}, tables
 
                 wrapper_node = node.this
                 node = pushable_source.expression
@@ -738,7 +890,7 @@ def nodes_for_predicate(
                     )
                 )
             ):
-                return {}
+                return {}, tables
             else:
                 nodes[table] = node
 
@@ -751,46 +903,29 @@ def nodes_for_predicate(
                     isinstance(wrapper_node.parent, exp.Join)
                     and wrapper_node.parent.args.get("pivots")
                 ):
-                    return {}
+                    return {}, tables
 
-            has_alias_column_names = (
-                isinstance(source, Scope) and bool(source.outer_columns)
-            ) or _has_wrapper_alias_columns(wrapper_node, node)
-            referenced_lower = {c.name.lower() for c in columns if c.table == table}
-            distinct = node.args.get("distinct")
             # we can't push down predicates to select statements if they are referenced in
             # multiple places.
             if (
-                node.args.get("from_")
-                and not node.args.get("group")
+                not has_subquery
                 and scope_ref_count[id(source)] < 2
                 and not (isinstance(source, Scope) and is_materialized_cte(source))
-                and not has_subquery
-                and not has_alias_column_names
-                # These clauses select rows before the outer predicate runs
-                and not node.args.get("limit")
-                and not node.args.get("offset")
-                and not node.args.get("qualify")
-                and not node.args.get("sample")
-                and not node.args.get("match")
-                and not node.args.get("connect")
-                and not node.args.get("pivots")
-                and not (distinct and distinct.args.get("on"))
-                and not any(
-                    find_in_scope(select, exp.Window, *exp.SET_RETURNING_FUNCTIONS)
-                    for select in node.selects
-                )
-                and _columns_resolvable_in_select(node, source, table, columns)
-                and not _has_blocking_order(node)
-                # Replacing a reference in the filter would evaluate the projection again.
-                and not any(
-                    s.alias_or_name.lower() in referenced_lower
-                    and s.find(*exp.NONDETERMINISTIC_FUNCTIONS)
-                    for s in node.selects
+                and not (
+                    (isinstance(source, Scope) and bool(source.outer_columns))
+                    or _has_wrapper_alias_columns(wrapper_node, node)
                 )
             ):
-                nodes[table] = node
-    return nodes
+                info = _get_select_info(node, select_cache)
+                if (
+                    info.can_push_static
+                    and info.columns_resolvable(source, table, columns)
+                    and not info.has_nondet_reference(
+                        {c.name.lower() for c in columns if c.table == table}
+                    )
+                ):
+                    nodes[table] = node
+    return nodes, tables
 
 
 def _is_scalar_aggregate(select: exp.Select) -> bool:
@@ -807,16 +942,22 @@ def _is_scalar_aggregate(select: exp.Select) -> bool:
 OPERATOR_EXPRESSIONS = (exp.Binary, exp.Unary, exp.Predicate, exp.AtTimeZone, exp.FromTimeZone)
 
 
-def replace_aliases(source: exp.Select, predicate: exp.Expr, table: str | None = None) -> exp.Expr:
-    aliases: dict[str, exp.Expr] = {}
-
-    for select in source.selects:
-        if select.is_star:
-            continue
-        if isinstance(select, exp.Alias):
-            aliases[select.alias] = select.this
-        elif select.name:
-            aliases[select.name] = select
+def replace_aliases(
+    source: exp.Select,
+    predicate: exp.Expr,
+    table: str | None = None,
+    aliases: Mapping[str, exp.Expr] | None = None,
+) -> exp.Expr:
+    if aliases is None:
+        built_aliases: dict[str, exp.Expr] = {}
+        for select in source.selects:
+            if select.is_star:
+                continue
+            if isinstance(select, exp.Alias):
+                built_aliases[select.alias] = select.this
+            elif select.name:
+                built_aliases[select.name] = select
+        aliases = built_aliases
 
     predicate = predicate.copy()
     for column in list(find_all_in_scope(predicate, exp.Column)):
