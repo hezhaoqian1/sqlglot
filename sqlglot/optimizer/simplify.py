@@ -13,8 +13,12 @@ import sqlglot
 from sqlglot import Dialect, exp
 from sqlglot.helper import merge_ranges, to_int, while_changing
 from sqlglot.optimizer.annotate_types import TypeAnnotator
-from sqlglot.optimizer.helpers import is_positional_literal, is_positional_ordinal_slot
-from sqlglot.optimizer.scope import find_all_in_scope, walk_in_scope
+from sqlglot.optimizer.helpers import (
+    is_lambda_param,
+    is_positional_literal,
+    is_positional_ordinal_slot,
+)
+from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.parser import Parser
 from sqlglot.schema import ensure_schema
 
@@ -193,14 +197,19 @@ def simplify_parens(expression: exp.Expr, dialect: DialectType) -> exp.Expr:
         if (
             parent_is_predicate
             # unary operators that bind tighter than the predicate, unlike NOT
-            or isinstance(parent, (exp.Pos, exp.Neg, exp.BitwiseNot))
+            or isinstance(
+                parent, (exp.Pos, exp.Neg, exp.BitwiseNot, exp.AtTimeZone, exp.FromTimeZone)
+            )
             or (isinstance(parent, exp.Binary) and not isinstance(parent, exp.Connector))
         ):
             return expression
         return this
 
+    if isinstance(this, exp.Unary) and isinstance(parent, (exp.Dot, exp.Pow)):
+        return expression
+
     if (
-        not isinstance(parent, (exp.Condition, exp.Binary))
+        not isinstance(parent, (exp.Condition, exp.Binary, exp.AtTimeZone, exp.FromTimeZone))
         or isinstance(parent, exp.Paren)
         or not isinstance(this, exp.Binary)
         or (
@@ -224,7 +233,7 @@ def simplify_parens(expression: exp.Expr, dialect: DialectType) -> exp.Expr:
     return expression
 
 
-def propagate_constants(expression, root=True):
+def propagate_constants(expression, root=True, dialect: DialectType = None):
     """
     Propagate constants for conjunctions in DNF:
 
@@ -239,32 +248,44 @@ def propagate_constants(expression, root=True):
         and (root or not expression.same_parent)
         and sqlglot.optimizer.normalize.normalized(expression, dnf=True)
     ):
+        resolved = Dialect.get_or_raise(dialect)
+        if not resolved.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY:
+            return expression
+
         constant_mapping = {}
-        for expr in walk_in_scope(expression, prune=lambda node: isinstance(node, exp.If)):
+        for expr in expression.flatten():
             if isinstance(expr, exp.EQ):
                 l, r = expr.left, expr.right
 
                 # TODO: create a helper that can be used to detect nested literal expressions such
                 # as CAST(123456 AS BIGINT), since we usually want to treat those as literals too
-                # Substituting the constant is only an identity when the column can't be NULL:
-                # for a NULL x, `x = 1 AND x + 1 = 0` is NULL, not FALSE
+                # Substituting the constant is only an identity when the column can't be NULL and
+                # shares the exact non-collated integer type with the literal:
+                # - for a NULL x, `x = 1 AND x + 1 = 0` is NULL, not FALSE
+                # - for floats/decimals/wider ints, precision, -0.0, division, or typeof() can differ
+                # - for strings, column-level collations (e.g. NOCASE) make `s = 'a'` match `'A'`
                 if (
                     isinstance(l, exp.Column)
                     and isinstance(r, exp.Literal)
                     and l.meta_get("nonnull") is True
+                    and r.is_int
+                    and l.is_type(*exp.DataType.INTEGER_TYPES)
+                    and l.is_type(r.type if r.type is not None else resolved.int_literal_type(r))
                 ):
                     constant_mapping[l] = (id(l), r)
 
         if constant_mapping:
             for column in find_all_in_scope(expression, exp.Column):
                 parent = column.parent
-                column_id, constant = constant_mapping.get(column) or (None, None)
+                entry = constant_mapping.get(column)
                 if (
-                    column_id is not None
-                    and id(column) != column_id
+                    entry is not None
+                    and id(column) != entry[0]
                     and not (isinstance(parent, exp.Is) and isinstance(parent.expression, exp.Null))
+                    and not (isinstance(parent, exp.Lambda) and column.arg_key == "expressions")
+                    and not is_lambda_param(column, expression)
                 ):
-                    column.replace(constant.copy())
+                    column.replace(entry[1].copy())
 
     return expression
 
@@ -353,15 +374,70 @@ def _datetrunc_neq(
     )
 
 
+_CONNECTOR_NEEDS_PARENS_PARENTS = (
+    exp.Unary,
+    exp.Predicate,
+    exp.Binary,
+    exp.Bracket,
+    exp.AtTimeZone,
+    exp.FromTimeZone,
+)
+
+_SET_RETURNING_FUNCS = (
+    exp.UDTF,
+    exp.ExplodingGenerateSeries,
+)
+
+_WINDOW_FUNC_WRAPPERS = (
+    exp.Filter,
+    exp.WithinGroup,
+    exp.IgnoreNulls,
+    exp.RespectNulls,
+    exp.Paren,
+)
+
+
+def _is_window_func(node: exp.Expr) -> bool:
+    cur: exp.Expr = node
+    while cur.arg_key == "this" and isinstance(cur.parent, _WINDOW_FUNC_WRAPPERS):
+        cur = cur.parent
+    return isinstance(cur.parent, exp.Window) and cur.arg_key == "this"
+
+
+def _has_set_returning_func(expression: exp.Expr) -> bool:
+    return any(
+        isinstance(node, _SET_RETURNING_FUNCS)
+        for node in expression.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Subquery)))
+    )
+
+
+def _has_row_cardinality_func(expression: exp.Expr) -> bool:
+    for node in expression.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Subquery))):
+        if isinstance(node, _SET_RETURNING_FUNCS):
+            return True
+        if isinstance(node, exp.AggFunc) and not _is_window_func(node):
+            return True
+    return False
+
+
+def _has_parameterized_cast(expression: exp.Expr) -> bool:
+    while isinstance(expression, (exp.Cast, exp.TsOrDsToDate)):
+        if isinstance(expression, exp.Cast) and expression.to.expressions:
+            return True
+        expression = expression.this
+    return False
+
+
 def _parenthesize_nested_connector(expression: exp.Expr, parent: exp.Expr | None) -> exp.Expr:
     """
     The generator flattens nested connectors and relies on Paren nodes for grouping.
     Operator precedence varies across dialects, so wrap unless the parent is the same
     connector type, in which case flattening is safe by associativity.
     """
-    if isinstance(expression, exp.Connector) and (
-        isinstance(parent, exp.Not)
-        or (isinstance(parent, exp.Connector) and type(parent) is not type(expression))
+    if (
+        isinstance(expression, exp.Connector)
+        and isinstance(parent, _CONNECTOR_NEEDS_PARENS_PARENTS)
+        and type(parent) is not type(expression)
     ):
         return exp.paren(expression, copy=False)
 
@@ -969,7 +1045,7 @@ class Simplifier:
             if constant_propagation and (
                 slow_dispatch or (isinstance(node, exp.And) and (root or not node.same_parent))
             ):
-                node = propagate_constants(node, root)
+                node = propagate_constants(node, root, dialect=self.dialect)
 
             if node is not original:
                 original.replace(node)
@@ -1107,7 +1183,7 @@ class Simplifier:
         This is done because comparison simplification is only done on lt/lte/gt/gte.
         """
         if isinstance(expression, exp.Between):
-            negate = isinstance(expression.parent, exp.Not)
+            parent = expression.parent
             symmetric = expression.args.get("symmetric")
             this = expression.this
             low = expression.args["low"]
@@ -1139,7 +1215,10 @@ class Simplifier:
                     copy=False,
                 )
 
-            if negate or symmetric:
+            if symmetric or (
+                isinstance(parent, _CONNECTOR_NEEDS_PARENS_PARENTS)
+                and not isinstance(parent, self.AND_OR)
+            ):
                 expression = exp.paren(expression, copy=False)
 
         return expression
@@ -1214,8 +1293,10 @@ class Simplifier:
             if isinstance(expression, exp.And):
                 if isinstance(left, self.COMPARISONS) and isinstance(right, self.COMPARISONS):
                     return self._simplify_comparison(expression, left, right)
-                if is_false(left) or is_false(right) or is_zero(left) or is_zero(right):
-                    return exp.false()
+                if is_false(left) or is_zero(left):
+                    return None if _has_row_cardinality_func(right) else exp.false()
+                if is_false(right) or is_zero(right):
+                    return None if _has_row_cardinality_func(left) else exp.false()
                 left_null = is_null(left)
                 right_null = is_null(right)
                 left_true = always_true(left)
@@ -1238,8 +1319,10 @@ class Simplifier:
                     return self._simplify_comparison(expression, left, right, or_=True)
                 left_true = always_true(left)
                 right_true = always_true(right)
-                if left_true or right_true:
-                    return exp.true()
+                if left_true:
+                    return None if _has_row_cardinality_func(right) else exp.true()
+                if right_true:
+                    return None if _has_row_cardinality_func(left) else exp.true()
                 left_null = is_null(left)
                 right_null = is_null(right)
                 if (
@@ -1328,7 +1411,7 @@ class Simplifier:
                 l = lr.to_py()
                 r = rr.to_py()
             elif lr.is_string and rr.is_string:
-                if not ll.is_type(*exp.DataType.TEXT_TYPES):
+                if not ll.is_type(*exp.DataType.TEXT_TYPES) or ll.find(exp.Collate):
                     return None
                 l = lr.name
                 r = rr.name
@@ -1345,7 +1428,9 @@ class Simplifier:
 
             false = (
                 exp.false()
-                if left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
+                if left.meta_get("nonnull") is True
+                and right.meta_get("nonnull") is True
+                and not _has_row_cardinality_func(ll)
                 else None
             )
 
@@ -1391,7 +1476,9 @@ class Simplifier:
                     and op.this in ops
                     and not (self._has_nondet and op.this.find(*self.NONDETERMINISTIC))
                 ):
-                    if expression.meta_get("nonnull") is True:
+                    if expression.meta_get("nonnull") is True and not any(
+                        _has_row_cardinality_func(o) for o in ops
+                    ):
                         return exp.false() if isinstance(expression, exp.And) else exp.true()
 
         return expression
@@ -1520,6 +1607,7 @@ class Simplifier:
                     isinstance(a, exp.Not)
                     and a.this in op_set
                     and a.this.meta_get("nonnull") is True
+                    and not _has_row_cardinality_func(a)
                 ):
                     a.replace(exp.true() if kind == exp.And else exp.false())
                     continue
@@ -1527,18 +1615,23 @@ class Simplifier:
                     isinstance(b, exp.Not)
                     and b.this in op_set
                     and b.this.meta_get("nonnull") is True
+                    and not _has_row_cardinality_func(b)
                 ):
                     b.replace(exp.true() if kind == exp.And else exp.false())
                     continue
                 superset = set(op.flatten())
-                if any(any(subset < superset for subset in subops[i]) for i in superset):
+                if any(
+                    any(subset < superset for subset in subops[i]) for i in superset
+                ) and not _has_row_cardinality_func(op):
                     op.replace(exp.false() if kind == exp.And else exp.true())
                     continue
 
                 # Eliminate
                 for other, complement in pairs[frozenset((a, b))]:
-                    op.replace(complement)
-                    other.replace(complement)
+                    if _has_row_cardinality_func(op) or _has_row_cardinality_func(other):
+                        continue
+                    op.replace(complement.copy())
+                    other.replace(complement.copy())
 
         return expression
 
@@ -1816,13 +1909,26 @@ class Simplifier:
     @annotate_types_on_change
     def simplify_coalesce(self, expression: exp.Expr) -> exp.Expr:
         # COALESCE(x) -> x
-        if (
-            isinstance(expression, exp.Coalesce)
-            and (not expression.expressions or _is_nonnull_constant(expression.this))
-            # COALESCE is also used as a Spark partitioning hint
-            and not isinstance(expression.parent, exp.Hint)
-        ):
-            return expression.this
+        if isinstance(expression, exp.Coalesce) and not isinstance(expression.parent, exp.Hint):
+            if not expression.expressions:
+                return expression.this
+            if _is_nonnull_constant(expression.this):
+                if (
+                    expression.type is not None
+                    and not expression.is_type(exp.DType.UNKNOWN)
+                    and (
+                        expression.this.type is None
+                        or (
+                            expression.type != expression.this.type
+                            if expression.type.expressions
+                            else not expression.type.is_type(expression.this.type)
+                        )
+                    )
+                ):
+                    return expression
+                if any(_has_row_cardinality_func(arg) for arg in expression.expressions):
+                    return expression
+                return expression.this
 
         if self.dialect.COALESCE_COMPARISON_NON_STANDARD:
             return expression
@@ -1851,7 +1957,43 @@ class Simplifier:
         else:
             return expression
 
-        coalesce.set("expressions", coalesce.expressions[:arg_index])
+        leading_args = coalesce.expressions[:arg_index]
+        trailing_args = coalesce.expressions[arg_index + 1 :]
+        remaining_args = (coalesce.this, *leading_args)
+
+        if self._has_nondet and any(e.find(*self.NONDETERMINISTIC) for e in remaining_args):
+            return expression
+
+        if any(_has_set_returning_func(e) for e in remaining_args):
+            return expression
+
+        if any(_has_row_cardinality_func(e) for e in trailing_args):
+            return expression
+
+        if coalesce.type is not None and not coalesce.is_type(exp.DType.UNKNOWN):
+            if coalesce.type.expressions:
+                if not any(e.type == coalesce.type for e in remaining_args):
+                    return expression
+            elif not any(
+                e.type is not None
+                and not e.is_type(exp.DType.UNKNOWN)
+                and coalesce.type.is_type(e.type)
+                for e in remaining_args
+            ):
+                return expression
+
+        if (
+            not leading_args
+            and not self.dialect.SAFE_TO_SIMPLIFY_NUMERIC_EQUALITY
+            and isinstance(coalesce.this, exp.Column)
+            and (
+                (other.is_string and not coalesce.this.is_type(*exp.DataType.TEXT_TYPES))
+                or (other.is_number and not coalesce.this.is_type(*exp.DataType.NUMERIC_TYPES))
+            )
+        ):
+            return expression
+
+        coalesce.set("expressions", leading_args)
 
         # Remove the COALESCE function. This is an optimization, skipping a simplify iteration,
         # since we already remove COALESCE at the top of this function.
@@ -1878,30 +2020,35 @@ class Simplifier:
     @annotate_types_on_change
     def simplify_concat(self, expression):
         """Reduces all groups that contain string literals by concatenating them."""
-        if not isinstance(expression, self.CONCATS) or (
-            # We can't reduce a CONCAT_WS call if we don't statically know the separator
-            isinstance(expression, exp.ConcatWs) and not expression.expressions[0].is_string
-        ):
+        if not isinstance(expression, self.CONCATS):
             return expression
 
         if isinstance(expression, exp.ConcatWs):
+            # We can't reduce a CONCAT_WS call without a known string separator and at least one value
+            if len(expression.expressions) < 2 or not expression.expressions[0].is_string:
+                return expression
             sep_expr, *expressions = expression.expressions
             sep = sep_expr.name
             concat_type = exp.ConcatWs
+        elif isinstance(expression, exp.DPipe):
+            expressions = list(expression.flatten(unnest=False))
+            if any(
+                isinstance(unwrapped := e.unnest(), exp.Array)
+                or ((dtype := unwrapped.type) is not None and dtype.is_type(exp.DType.ARRAY))
+                for e in expressions
+            ):
+                return expression
+            sep = ""
+            concat_type = exp.Concat
         else:
             expressions = expression.expressions
+            if not expressions:
+                return expression
             sep = ""
             concat_type = exp.Concat
 
-        args = {
-            "safe": expression.args.get("safe"),
-            "coalesce": expression.args.get("coalesce"),
-        }
-
         new_args = []
-        for is_string_group, group in itertools.groupby(
-            expressions or expression.flatten(unnest=False), lambda e: e.is_string
-        ):
+        for is_string_group, group in itertools.groupby(expressions, lambda e: e.is_string):
             if is_string_group:
                 new_args.append(exp.Literal.string(sep.join(string.name for string in group)))
             else:
@@ -1910,10 +2057,20 @@ class Simplifier:
         if len(new_args) == 1 and new_args[0].is_string:
             return new_args[0]
 
+        if len(new_args) == len(expressions):
+            return expression
+
+        if isinstance(expression, exp.DPipe):
+            safe = expression.args.get("safe")
+            return reduce(lambda x, y: exp.DPipe(this=x, expression=y, safe=safe), new_args)
+
+        args = {
+            "safe": expression.args.get("safe"),
+            "coalesce": expression.args.get("coalesce"),
+        }
         if concat_type is exp.ConcatWs:
+            args["flatten"] = expression.args.get("flatten")
             new_args = [sep_expr] + new_args
-        elif isinstance(expression, exp.DPipe):
-            return reduce(lambda x, y: exp.DPipe(this=x, expression=y, safe=args["safe"]), new_args)
 
         return concat_type(expressions=new_args, **args)
 
@@ -1945,12 +2102,18 @@ class Simplifier:
             return expression
 
         remaining = []
+        dropped = []
         kept = default
-        for case in ifs:
+        for idx, case in enumerate(ifs):
             if always_true(case.this):
                 kept = case.args["true"]
+                dropped.extend(ifs[idx + 1 :])
+                if default is not None:
+                    dropped.append(default)
                 break
-            if not always_false(case.this):
+            if always_false(case.this):
+                dropped.append(case)
+            else:
                 remaining.append(case)
 
         if len(remaining) == len(ifs) or kept is None:
@@ -1964,6 +2127,9 @@ class Simplifier:
             result_type = result.type
             if result_type is None or not dtype.is_type(result_type, check_nullable=True):
                 return expression
+
+        if any(_has_row_cardinality_func(node) for node in dropped):
+            return expression
 
         if not remaining:
             return exp.paren(kept, copy=False)
@@ -1996,6 +2162,7 @@ class Simplifier:
         return (
             isinstance(left, self.DATETRUNCS)
             and not left.args.get("zone")
+            and not _has_parameterized_cast(right)
             and _is_date_literal(right)
             and not _is_zoned_temporal(left, self.dialect)
             and not _is_zoned_temporal(left.this, self.dialect)
@@ -2003,7 +2170,7 @@ class Simplifier:
         )
 
     @annotate_types_on_change
-    @catch(ModuleNotFoundError, UnsupportedUnit)
+    @catch(ModuleNotFoundError, UnsupportedUnit, OverflowError, ValueError)
     def simplify_datetrunc(self, expression: exp.Expr) -> exp.Expr:
         """Simplify expressions like `DATE_TRUNC('year', x) >= CAST('2021-01-01' AS DATE)`"""
         comparison = expression.__class__
@@ -2020,6 +2187,7 @@ class Simplifier:
                 date
                 and expression.unit
                 and not expression.args.get("zone")
+                and not _has_parameterized_cast(this)
                 and not _is_zoned_temporal(this, self.dialect)
                 and not _is_zoned_temporal(expression, self.dialect)
             ):
@@ -2039,6 +2207,13 @@ class Simplifier:
                 return expression
 
             trunc_arg = l.this
+            if (
+                comparison in (exp.EQ, exp.NEQ)
+                and self._has_nondet
+                and trunc_arg.find(*self.NONDETERMINISTIC)
+            ):
+                return expression
+
             unit = _trunc_unit(l.args["unit"], self.dialect)
             date = extract_date(r)
 
@@ -2061,6 +2236,7 @@ class Simplifier:
                 rs
                 and all(self._is_datetrunc_predicate(l, r) for r in rs)
                 and isinstance(l, (exp.DateTrunc, exp.TimestampTrunc))
+                and not (self._has_nondet and l.this.find(*self.NONDETERMINISTIC))
             ):
                 unit = _trunc_unit(l.args["unit"], self.dialect)
 
@@ -2073,7 +2249,7 @@ class Simplifier:
                     if drange:
                         ranges.append(drange)
 
-                if not ranges:
+                if not ranges or len({type(start) for start, _ in ranges}) > 1:
                     return expression
 
                 ranges = merge_ranges(ranges)
