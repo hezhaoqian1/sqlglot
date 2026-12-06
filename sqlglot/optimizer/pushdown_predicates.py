@@ -96,14 +96,12 @@ class _SelectPushdownInfo:
         projs_by_lower = self.projs_by_lower
 
         for projection in selects:
-            aon = projection.alias_or_name
-            if aon:
-                aon_lower = aon.lower()
-                bucket = projs_by_lower.get(aon_lower)
-                if bucket is None:
-                    projs_by_lower[aon_lower] = [projection]
-                else:
-                    bucket.append(projection)
+            aon_lower = projection.alias_or_name.lower()
+            bucket = projs_by_lower.get(aon_lower)
+            if bucket is None:
+                projs_by_lower[aon_lower] = [projection]
+            else:
+                bucket.append(projection)
 
             if projection.is_star:
                 self.has_star = True

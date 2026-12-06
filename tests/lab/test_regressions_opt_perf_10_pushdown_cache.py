@@ -134,6 +134,11 @@ class TestOptPerf10PushdownCache(unittest.TestCase):
         replaced = replace_aliases(inner_select, where, table="v")
         self.assertEqual(replaced.sql(), "(x.a + 1) > 2")
 
+    def test_empty_quoted_alias_blocks_nondeterministic_pushdown(self) -> None:
+        sql = 'SELECT x."" FROM (SELECT RANDOM() AS "" FROM x AS x) AS x WHERE x."" > 0'
+        out = pushdown_predicates(parse_one(sql, read="sqlite"), dialect="sqlite").sql("sqlite")
+        self.assertEqual(out, sql)
+
 
 if __name__ == "__main__":
     unittest.main()
