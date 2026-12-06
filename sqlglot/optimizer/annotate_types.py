@@ -14,6 +14,7 @@ from sqlglot.helper import (
     seq_get,
 )
 from sqlglot.errors import OptimizeError
+from sqlglot.optimizer.helpers import enclosing_semi_join
 from sqlglot.optimizer.scope import Scope, traverse_scope
 from sqlglot.schema import MappingSchema, Schema, ensure_schema
 
@@ -225,9 +226,21 @@ def _has_with_fill(expression: exp.Expr) -> bool:
     )
 
 
-def _is_nested_type(dtype: exp.DataType | None) -> bool:
-    return dtype is not None and (
-        bool(dtype.args.get("nested")) or dtype.is_type(*exp.DataType.NESTED_TYPES)
+_NULLABLE_COMPARISON_TYPES = frozenset(
+    {
+        *exp.DataType.NESTED_TYPES,
+        exp.DType.VARIANT,
+        exp.DType.SUPER,
+        exp.DType.DYNAMIC,
+        exp.DType.USERDEFINED,
+        exp.DType.UNKNOWN,
+    }
+)
+
+
+def _is_nullable_comparison_type(dtype: exp.DataType | None) -> bool:
+    return (
+        dtype is None or bool(dtype.args.get("nested")) or dtype.this in _NULLABLE_COMPARISON_TYPES
     )
 
 
@@ -768,10 +781,8 @@ class TypeAnnotator:
         _walk_joins(joins, preceding, False, nullable)
 
         for lateral in laterals or ():
-            if isinstance(lateral, exp.Lateral) and lateral.args.get("outer"):
-                alias_name = _source_alias_name(lateral)
-                if alias_name:
-                    nullable.add(alias_name)
+            if isinstance(lateral, exp.Lateral):
+                _collect_join_aliases(lateral, False, nullable)
 
         result = frozenset(nullable) if nullable else _EMPTY_STR_SET
         self._nullable_sources[scope] = result
@@ -935,22 +946,30 @@ class TypeAnnotator:
                 prev_scope: Scope | None = None
                 while source_scope and not source:
                     if (
-                        prev_scope is not None
-                        and (
-                            (
-                                prev_scope.is_derived_table
-                                and (
-                                    expr.table not in prev_scope._preceding_sources
-                                    or expr.table in source_scope.semi_or_anti_join_tables
+                        (
+                            prev_scope is not None
+                            and (
+                                (
+                                    prev_scope.is_derived_table
+                                    and expr.table not in prev_scope._preceding_sources
                                 )
+                                or prev_scope.is_cte
+                                or prev_scope.is_udtf
                             )
-                            or prev_scope.is_cte
-                            or prev_scope.is_udtf
                         )
-                    ) or (
-                        source_scope.is_udtf
-                        and source_scope.parent
-                        and expr.table in source_scope.parent.semi_or_anti_join_tables
+                        or (
+                            expr.table in source_scope.semi_or_anti_join_tables
+                            and enclosing_semi_join(
+                                prev_scope.expression if prev_scope is not None else expr,
+                                source_scope,
+                            )
+                            != expr.table
+                        )
+                        or (
+                            source_scope.is_udtf
+                            and source_scope.parent
+                            and expr.table in source_scope.parent.semi_or_anti_join_tables
+                        )
                     ):
                         source = None
                     else:
@@ -1476,7 +1495,10 @@ class TypeAnnotator:
             )
             and not (
                 isinstance(expression, _COMPARISON_BINARY_TYPES)
-                and (_is_nested_type(left.type) or _is_nested_type(right.type))
+                and (
+                    _is_nullable_comparison_type(left.type)
+                    or _is_nullable_comparison_type(right.type)
+                )
             )
         )
         if is_nonnull:

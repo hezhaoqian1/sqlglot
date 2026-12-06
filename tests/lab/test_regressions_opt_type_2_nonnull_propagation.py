@@ -11,8 +11,8 @@ from sqlglot.optimizer.simplify import simplify
 from sqlglot.schema import MappingSchema
 
 
-def _nonnull_type(sql: str) -> exp.DataType:
-    dtype = exp.DataType.build(sql)
+def _nonnull_type(sql: str, dialect: str | None = None) -> exp.DataType:
+    dtype = exp.DataType.build(sql, dialect=dialect)
     dtype.set("nullable", False)
     return dtype
 
@@ -97,10 +97,27 @@ class TestOptType2NonnullPropagation(unittest.TestCase):
             "SELECT t1.id, t2.w = 1 AND t2.w > 2 FROM ((t2 INNER JOIN t3 ON t2.k = t3.k) RIGHT JOIN t1 ON t1.k = t2.k) ORDER BY t1.id",
             "SELECT t1.id, t2.w = 1 AND t2.w > 2 FROM t1 LEFT JOIN ((t2 INNER JOIN t3 ON t2.k = t3.k)) ON t1.k = t2.k ORDER BY t1.id",
             "SELECT t1.id, d.flag FROM t1 LEFT JOIN t2 ON t1.k = t2.k CROSS JOIN (SELECT d2.flag FROM (SELECT t2.w = 1 AND t2.w > 2 AS flag) AS d2 CROSS JOIN t2 LIMIT 10) AS d ORDER BY t1.id",
+            "SELECT t1.id, (SELECT t2.k = 1 AND t2.k > 2 FROM t1 SEMI JOIN t3 AS t2 ON t1.k = t2.k LIMIT 1) FROM t1 LEFT JOIN t2 ON t1.k = t2.k ORDER BY t1.id",
+            "SELECT t1.id, (SELECT (SELECT t2.k = 1 AND t2.k > 2) FROM t1 ANTI JOIN t3 AS t2 ON t1.k = t2.k LIMIT 1) FROM t1 LEFT JOIN t2 ON t1.k = t2.k ORDER BY t1.id",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
                 self._assert_duckdb_matches(sql)
+
+        # SEMI / ANTI JOIN in an inner scope must not shadow an outer nullable LEFT JOIN table
+        # for columns outside that join's ON clause (even without eliminate_subqueries renaming).
+        for sql in (
+            "SELECT t1.id, (SELECT t2.k = 1 AND t2.k > 2 FROM t1 SEMI JOIN t3 AS t2 ON t1.k = t2.k LIMIT 1) FROM t1 LEFT JOIN t2 ON t1.k = t2.k ORDER BY t1.id",
+            "SELECT t1.id, (SELECT (SELECT t2.k = 1 AND t2.k > 2) FROM t1 ANTI JOIN t3 AS t2 ON t1.k = t2.k LIMIT 1) FROM t1 LEFT JOIN t2 ON t1.k = t2.k ORDER BY t1.id",
+        ):
+            with self.subTest(semi_anti_pipeline=sql):
+                expected = self.con.execute(sql).fetchall()
+                q = qualify(
+                    sqlglot.parse_one(sql, read="duckdb"), schema=self.schema, dialect="duckdb"
+                )
+                ann = annotate_types(q, schema=self.schema, dialect="duckdb")
+                simp_sql = simplify(ann, dialect="duckdb").sql("duckdb")
+                self.assertEqual(self.con.execute(simp_sql).fetchall(), expected, simp_sql)
 
     def test_outer_join_constant_propagation_preserves_null(self) -> None:
         cases = [
@@ -299,6 +316,46 @@ class TestOptType2NonnullPropagation(unittest.TestCase):
             .selects[0]
             .meta_get("nonnull")
         )
+
+        # Semi-structured / composite / unknown types may yield NULL on comparison even when NOT NULL.
+        semi_cases = [
+            (
+                "snowflake",
+                _nonnull_type("VARIANT", "snowflake"),
+                "SELECT t1.c = 1 AND t1.c > 2 FROM t1",
+            ),
+            (
+                "redshift",
+                _nonnull_type("SUPER", "redshift"),
+                "SELECT t1.c = 1 AND t1.c > 2 FROM t1",
+            ),
+            (
+                "clickhouse",
+                exp.DataType.build("Dynamic", dialect="clickhouse"),
+                "SELECT t1.c = 1 AND t1.c > 2 FROM t1",
+            ),
+            (
+                "postgres",
+                exp.DataType(
+                    this=exp.DType.USERDEFINED, expressions=[exp.Var(this="pair")], nullable=False
+                ),
+                "SELECT t1.c = t1.c FROM t1",
+            ),
+            ("duckdb", _nonnull_type("UNKNOWN"), "SELECT t1.c = 1 FROM t1"),
+        ]
+        for dialect_name, col_type, sql in semi_cases:
+            with self.subTest(semi_type=dialect_name):
+                semi_schema = MappingSchema({"t1": {"c": col_type}}, dialect=dialect_name)
+                q_semi = qualify(
+                    sqlglot.parse_one(sql, read=dialect_name),
+                    schema=semi_schema,
+                    dialect=dialect_name,
+                )
+                self.assertIsNone(
+                    annotate_types(q_semi, schema=semi_schema, dialect=dialect_name)
+                    .selects[0]
+                    .meta_get("nonnull")
+                )
 
         # Case-folded duplicate output names must not propagate nonnull if another match is nullable.
         q_ci_dup = sqlglot.parse_one("SELECT c.x FROM (SELECT NULL AS X, 1 AS x) AS c")
