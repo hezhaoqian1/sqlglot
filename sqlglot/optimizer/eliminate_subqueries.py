@@ -425,7 +425,12 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
     return False
 
 
-def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]) -> bool:
+def _cannot_hoist(
+    scope: Scope,
+    root: Scope,
+    unhoisted_ctes: dict[int, set[str]],
+    extra_unhoisted: dict[int, set[str]] | None = None,
+) -> bool:
     if _has_external_correlation(scope, root):
         return True
 
@@ -441,8 +446,11 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
                 and cte.parent.args.get("recursive")
             ):
                 blocked_names.add(cte.alias.lower())
-        if local_blocked := unhoisted_ctes.get(id(parent)):
+        pid = id(parent)
+        if local_blocked := unhoisted_ctes.get(pid):
             blocked_names.update(local_blocked)
+        if extra_unhoisted and (extra_blocked := extra_unhoisted.get(pid)):
+            blocked_names.update(extra_blocked)
         parent = parent.parent
 
     if not blocked_names:
@@ -452,6 +460,110 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
         not table.db and table.name.lower() in blocked_names
         for table in scope.expression.find_all(exp.Table)
     )
+
+
+def _is_non_hoistable_cte(cte: exp.CTE) -> bool:
+    return (
+        bool(cte.args.get("scalar"))
+        or bool(cte.args.get("key_expressions"))
+        or (isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")))
+    )
+
+
+def _shadowed_cte_names(
+    scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
+) -> set[str] | None:
+    if scope.parent is None or scope.parent is root:
+        return None
+    shadowed: set[str] = set()
+    extra_unhoisted: dict[int, set[str]] = {}
+    processed: set[int] = set()
+    self_cte = _find_cte(scope.expression) if scope.is_cte else None
+
+    def _add_local_with(target: Scope) -> None:
+        if target is root:
+            return
+        tid = id(target)
+        if tid in processed:
+            return
+        processed.add(tid)
+        existing_blocked = unhoisted_ctes.get(tid)
+        if existing_blocked:
+            shadowed.update(existing_blocked)
+        stop = target.parent.expression if target.parent else None
+        node: exp.Expr | None = target.expression
+        while node is not None and node is not stop:
+            with_ = node.args.get("with_")
+            if isinstance(with_, exp.With):
+                if node is not target.expression:
+                    for cte in with_.expressions:
+                        if cte is not self_cte and cte.alias:
+                            alias_lower = cte.alias.lower()
+                            shadowed.add(alias_lower)
+                            extra_unhoisted.setdefault(tid, set()).add(alias_lower)
+                else:
+                    cte_scopes_by_id = {
+                        id(c): cs
+                        for cs in target.cte_scopes
+                        if (c := _find_cte(cs.expression)) is not None
+                    }
+                    for cte in with_.expressions:
+                        if cte is self_cte or not cte.alias:
+                            continue
+                        alias_lower = cte.alias.lower()
+                        if existing_blocked and alias_lower in existing_blocked:
+                            continue
+                        cte_scope = cte_scopes_by_id.get(id(cte))
+                        if (
+                            cte_scope is None
+                            or _is_non_hoistable_cte(cte)
+                            or _cannot_hoist(cte_scope, root, unhoisted_ctes, extra_unhoisted)
+                        ):
+                            shadowed.add(alias_lower)
+                            extra_unhoisted.setdefault(tid, set()).add(alias_lower)
+            parent = node.parent
+            node = parent if isinstance(parent, exp.Subquery) and node.arg_key == "this" else None
+
+    ancestors: list[Scope] = []
+    cur: Scope | None = scope.parent
+    while cur is not None and cur is not root:
+        ancestors.append(cur)
+        cur = cur.parent
+
+    for anc in reversed(ancestors):
+        if anc.is_cte:
+            parent_cte = _find_cte(anc.expression)
+            if (
+                parent_cte
+                and isinstance(parent_cte.parent, exp.With)
+                and parent_cte.parent.args.get("recursive")
+            ):
+                for sibling_cte in parent_cte.parent.expressions:
+                    if sibling_cte.alias:
+                        shadowed.add(sibling_cte.alias.lower())
+        _add_local_with(anc)
+
+    if scope.is_cte:
+        for child_scope in scope.parent.traverse():
+            if child_scope is scope or child_scope is scope.parent:
+                continue
+            refs_scope = any(
+                source is scope for _, source in child_scope.table_argument_sources()
+            ) or any(
+                isinstance(table, exp.Table) and child_scope.sources.get(ref_name) is scope
+                for ref_name, table in child_scope.references
+            )
+            if not refs_scope:
+                continue
+            desc_path: list[Scope] = []
+            desc: Scope | None = child_scope
+            while desc is not None and desc is not scope.parent:
+                desc_path.append(desc)
+                desc = desc.parent
+            for node_scope in reversed(desc_path):
+                _add_local_with(node_scope)
+
+    return shadowed or None
 
 
 def _eliminate(
@@ -464,26 +576,27 @@ def _eliminate(
     if scope.is_derived_table:
         if _cannot_hoist(scope, root, unhoisted_ctes):
             return None
-        return _eliminate_derived_table(scope, existing_ctes, taken)
+        shadowed = _shadowed_cte_names(scope, root, unhoisted_ctes)
+        return _eliminate_derived_table(scope, existing_ctes, taken, shadowed)
 
     if scope.is_cte:
         cte = _find_cte(scope.expression)
-        is_non_hoistable_cte = cte is not None and (
-            bool(cte.args.get("scalar"))
-            or bool(cte.args.get("key_expressions"))
-            or (isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")))
-        )
+        is_non_hoistable_cte = cte is not None and _is_non_hoistable_cte(cte)
         if is_non_hoistable_cte or _cannot_hoist(scope, root, unhoisted_ctes):
             if scope.parent and cte and cte.alias:
                 unhoisted_ctes[id(scope.parent)].add(cte.alias.lower())
             return None
-        return _eliminate_cte(scope, existing_ctes, taken)
+        shadowed = _shadowed_cte_names(scope, root, unhoisted_ctes)
+        return _eliminate_cte(scope, existing_ctes, taken, shadowed)
 
     return None
 
 
 def _eliminate_derived_table(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None,
 ) -> exp.Expr | None:
     # This makes sure that we don't:
     # - drop the "pivot" arg from a pivoted subquery
@@ -503,7 +616,7 @@ def _eliminate_derived_table(
     if _has_unpreserved_subquery_args(to_replace) or _parent_subquery_blocks_replace(to_replace):
         return None
 
-    name, cte = _new_cte(scope, existing_ctes, taken)
+    name, cte = _new_cte(scope, existing_ctes, taken, shadowed)
     alias_expr = to_replace.args.get("alias")
     if isinstance(alias_expr, exp.TableAlias) and alias_expr.columns:
         table_alias = alias_expr.copy()
@@ -521,12 +634,15 @@ def _eliminate_derived_table(
 
 
 def _eliminate_cte(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None,
 ) -> exp.Expr | None:
     parent = _find_cte(scope.expression)
     if not parent:
         return None
-    name, cte = _new_cte(scope, existing_ctes, taken)
+    name, cte = _new_cte(scope, existing_ctes, taken, shadowed)
 
     with_ = parent.parent
     parent.pop()
@@ -558,7 +674,10 @@ def _is_deduplicable_cte(cte_expr: exp.Expr) -> bool:
 
 
 def _new_cte(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None = None,
 ) -> tuple[str, exp.Expr | None]:
     """
     Returns:
@@ -576,21 +695,31 @@ def _new_cte(
         not has_alias_columns and not has_materialized_hint and _is_deduplicable_cte(cte_expr)
     )
     duplicate_cte_alias = existing_ctes.get(cte_expr) if deduplicable else None
+    if duplicate_cte_alias and shadowed and duplicate_cte_alias.lower() in shadowed:
+        duplicate_cte_alias = None
     name = parent.alias if parent else ""
+    base = name or "cte"
 
     if not name:
-        name = find_new_name(taken=taken, base="cte")
+        name = find_new_name(taken=taken, base=base)
 
     if duplicate_cte_alias:
         name = duplicate_cte_alias
-    elif taken.get(name):
-        name = find_new_name(taken=taken, base=name)
+    elif name in taken or (shadowed and name.lower() in shadowed):
+        if shadowed:
+            taken_lower = {k.lower() for k in taken}
+            suffix = 2
+            while name.lower() in taken_lower or name.lower() in shadowed:
+                name = f"{base}_{suffix}"
+                suffix += 1
+        else:
+            name = find_new_name(taken=taken, base=name)
 
     taken[name] = scope
 
     if not duplicate_cte_alias:
         if deduplicable:
-            existing_ctes[cte_expr] = name
+            existing_ctes.setdefault(cte_expr, name)
         if has_alias_columns and isinstance(cte_alias, exp.TableAlias):
             new_alias = cte_alias.copy()
             new_alias.set("this", exp.to_identifier(name))
