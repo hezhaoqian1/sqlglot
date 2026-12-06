@@ -933,6 +933,7 @@ class Simplifier:
     ):
         pre_transformation_stack = [expression]
         post_transformation_stack = []
+        slow_dispatch = type(self) is not Simplifier
 
         while pre_transformation_stack:
             original = pre_transformation_stack.pop()
@@ -951,21 +952,50 @@ class Simplifier:
             parent = node.parent
             root = node is expression
 
-            node = self.rewrite_between(node)
-            node = self.uniq_sort(node, root)
-            node = self.absorb_and_eliminate(node, root)
-            node = self.simplify_concat(node)
-            node = self.simplify_conditionals(node)
-
-            if constant_propagation:
+            if slow_dispatch or isinstance(node, exp.Between):
+                node = self.rewrite_between(node)
+            if slow_dispatch or (
+                isinstance(node, exp.Connector) and (root or not node.same_parent)
+            ):
+                node = self.uniq_sort(node, root)
+                if slow_dispatch or (
+                    isinstance(node, self.AND_OR) and (root or not node.same_parent)
+                ):
+                    node = self.absorb_and_eliminate(node, root)
+            if slow_dispatch or isinstance(node, self.CONCATS):
+                node = self.simplify_concat(node)
+            if slow_dispatch or (isinstance(node, (exp.Case, exp.If)) and node.type is not None):
+                node = self.simplify_conditionals(node)
+            if constant_propagation and (
+                slow_dispatch or (isinstance(node, exp.And) and (root or not node.same_parent))
+            ):
                 node = propagate_constants(node, root)
 
             if node is not original:
                 original.replace(node)
 
-            pre_transformation_stack.extend(
-                n for n in node.iter_expressions(reverse=True) if not n.meta_get(FINAL)
-            )
+            if node._fast_iter:
+                for vs in reversed(node.args.values()):
+                    if isinstance(vs, exp.Expr):
+                        if (
+                            (vs._meta is None or not vs._meta.get(FINAL))
+                            if vs._fast_iter
+                            else not vs.meta_get(FINAL)
+                        ):
+                            pre_transformation_stack.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in reversed(vs):
+                            if isinstance(v, exp.Expr):
+                                if (
+                                    (v._meta is None or not v._meta.get(FINAL))
+                                    if v._fast_iter
+                                    else not v.meta_get(FINAL)
+                                ):
+                                    pre_transformation_stack.append(v)
+            else:
+                pre_transformation_stack.extend(
+                    n for n in node.iter_expressions(reverse=True) if not n.meta_get(FINAL)
+                )
             post_transformation_stack.append((node, parent))
 
         while post_transformation_stack:
@@ -978,31 +1008,92 @@ class Simplifier:
             # actual mutations go through `set`/`replace`, which already invalidate cached
             # hashes, so clearing them again here would force `while_changing` to rehash
             # entire subtrees after every (mostly no-op) pass.
-            for k, v in tuple(original.args.items()):
-                if v is None:
-                    original.args.pop(k)
-                else:
-                    original._set_parent(k, v)
+            orig_args = original.args
+            if type(original)._set_parent is exp.Expression._set_parent:
+                none_keys: list[str] | None = None
+                for k, v in orig_args.items():
+                    if v is None:
+                        if none_keys is None:
+                            none_keys = [k]
+                        else:
+                            none_keys.append(k)
+                    elif isinstance(v, exp.Expr):
+                        if v.parent is not original or v.arg_key != k or v.index is not None:
+                            v.parent = original
+                            v.arg_key = k
+                            v.index = None
+                    elif type(v) is list or isinstance(v, list):
+                        for i, item in enumerate(v):
+                            if isinstance(item, exp.Expr):
+                                item.parent = original
+                                item.arg_key = k
+                                item.index = i
+                if none_keys is not None:
+                    for k in none_keys:
+                        orig_args.pop(k)
+            else:
+                for k, v in tuple(orig_args.items()):
+                    if v is None:
+                        orig_args.pop(k)
+                    else:
+                        original._set_parent(k, v)
 
             # Post-order transformations
-            node = self.simplify_not(original)
-            node = flatten(node)
-            node = self.simplify_connectors(node, root)
-            node = self.remove_complements(node, root)
+            node = (
+                self.simplify_not(original)
+                if (slow_dispatch or isinstance(original, exp.Not))
+                else original
+            )
+            if slow_dispatch or isinstance(node, exp.Connector):
+                node = flatten(node)
+                node = self.simplify_connectors(node, root)
+                if slow_dispatch or (
+                    isinstance(node, self.AND_OR) and (root or not node.same_parent)
+                ):
+                    node = self.remove_complements(node, root)
 
-            if coalesce_simplification:
+            if coalesce_simplification and (
+                slow_dispatch
+                or isinstance(node, exp.Coalesce)
+                or (
+                    isinstance(node, self.COMPARISONS)
+                    and (
+                        isinstance(node.left, exp.Coalesce) or isinstance(node.right, exp.Coalesce)
+                    )
+                )
+            ):
                 node = self.simplify_coalesce(node)
             node.parent = parent
 
-            node = self.simplify_literals(node, root)
-            node = self.simplify_equality(node)
-            node = simplify_parens(node, dialect=self.dialect)
+            if slow_dispatch or (
+                (isinstance(node, exp.Binary) and not isinstance(node, exp.Connector))
+                or (isinstance(node, exp.Neg) and isinstance(node.this, exp.Neg))
+                or type(node) in self.INVERSE_DATE_OPS
+            ):
+                node = self.simplify_literals(node, root)
+            if slow_dispatch or (
+                isinstance(node, self.COMPARISONS)
+                and not isinstance(node, exp.Is)
+                and node.left.__class__ in self.INVERSE_OPS
+            ):
+                node = self.simplify_equality(node)
+            if slow_dispatch or isinstance(node, exp.Paren):
+                node = simplify_parens(node, dialect=self.dialect)
             # simplify_parens may have unwrapped a Paren, so make sure the following
             # rules see the real parent and not the Paren that is about to be replaced
             node.parent = parent
-            node = self.simplify_datetrunc(node)
-            node = self.sort_comparison(node)
-            node = self.simplify_startswith(node)
+            if slow_dispatch or (
+                isinstance(node, self.DATETRUNCS)
+                or (
+                    node.__class__ in self.DATETRUNC_COMPARISONS
+                    and isinstance(node.this, self.DATETRUNCS)
+                )
+            ):
+                node = self.simplify_datetrunc(node)
+            if slow_dispatch or node.__class__ in self.COMPLEMENT_COMPARISONS:
+                node = self.sort_comparison(node)
+            if slow_dispatch or isinstance(node, exp.StartsWith):
+                node = self.simplify_startswith(node)
 
             if node is not original:
                 original.replace(node)
@@ -1116,6 +1207,9 @@ class Simplifier:
 
     @annotate_types_on_change
     def simplify_connectors(self, expression: exp.Expr, root: bool = True) -> exp.Expr:
+        if not isinstance(expression, exp.Connector):
+            return expression
+
         def _simplify_connectors(expression: exp.Expr, left: exp.Expr, right: exp.Expr):
             if isinstance(expression, exp.And):
                 if isinstance(left, self.COMPARISONS) and isinstance(right, self.COMPARISONS):

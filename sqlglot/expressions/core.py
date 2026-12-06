@@ -99,6 +99,8 @@ class Expr:
     is_data_type: t.ClassVar[bool] = False
     _fast_copy: t.ClassVar[bool] = True
     _fast_primitive_copy: t.ClassVar[bool] = False
+    _fast_iter: t.ClassVar[bool] = True
+    _fast_walk: t.ClassVar[bool] = True
 
     args: dict[str, t.Any]
     parent: Expr | None
@@ -119,6 +121,22 @@ class Expr:
         fast_copy = cls.__init__ is Expr.__init__ and cls.__new__ is Expr.__new__
         cls._fast_copy = fast_copy
         cls._fast_primitive_copy = fast_copy and cls.is_primitive
+        if cls.__name__ == "Expression" and cls.__module__ == __name__:
+            cls._fast_iter = True
+            cls._fast_walk = True
+        else:
+            fast_iter = (
+                cls.iter_expressions is Expression.iter_expressions
+                and cls.meta_get is Expression.meta_get
+            )
+            cls._fast_iter = fast_iter
+            cls._fast_walk = (
+                fast_iter
+                and cls.walk is Expression.walk
+                and cls.bfs is Expression.bfs
+                and cls.dfs is Expression.dfs
+                and cls.find_all is Expression.find_all
+            )
         # This is so that docstrings are not inherited in pdoc
         setattr(cls, "__doc__", getattr(cls, "__doc__", None) or "")
 
@@ -947,6 +965,13 @@ class Expression(Expr):
 
     def text(self, key: str) -> str:
         field = self.args.get(key)
+        if field is None:
+            return ""
+        ft = type(field)
+        if ft is str:
+            return field
+        if ft is Identifier or ft is Literal or ft is Var:
+            return field.args.get("this")
         if isinstance(field, str):
             return field
         if isinstance(field, (Identifier, Literal, Var)):
@@ -1413,7 +1438,7 @@ class Expression(Expr):
 
     def iter_expressions(self: E, reverse: bool = False) -> Iterator[E]:
         for vs in reversed(self.args.values()) if reverse else self.args.values():
-            if isinstance(vs, list):
+            if type(vs) is list or isinstance(vs, list):
                 for v in reversed(vs) if reverse else vs:
                     if isinstance(v, Expr):
                         yield t.cast(E, v)
@@ -1421,12 +1446,66 @@ class Expression(Expr):
                 yield t.cast(E, vs)
 
     def find(self, *expression_types: Type[E], bfs: bool = True) -> E | None:
-        return next(self.find_all(*expression_types, bfs=bfs), None)
+        if not bfs or not self._fast_walk:
+            return next(self.find_all(*expression_types, bfs=bfs), None)
+
+        queue: deque[Expr] = deque((self,))
+        while queue:
+            node = queue.popleft()
+            if isinstance(node, expression_types):
+                return node
+            if node._fast_iter:
+                for vs in node.args.values():
+                    if isinstance(vs, Expr):
+                        queue.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in vs:
+                            if isinstance(v, Expr):
+                                queue.append(v)
+            else:
+                queue.extend(node.iter_expressions())
+        return None
 
     def find_all(self, *expression_types: Type[E], bfs: bool = True) -> Iterator[E]:
-        for expression in self.walk(bfs=bfs):
-            if isinstance(expression, expression_types):
-                yield expression
+        if not self._fast_walk:
+            for expression in self.walk(bfs=bfs):
+                if isinstance(expression, expression_types):
+                    yield expression
+            return
+
+        if bfs:
+            queue: deque[Expr] = deque((self,))
+            while queue:
+                node = queue.popleft()
+                if isinstance(node, expression_types):
+                    yield node
+                if node._fast_iter:
+                    for vs in node.args.values():
+                        if isinstance(vs, Expr):
+                            queue.append(vs)
+                        elif type(vs) is list or isinstance(vs, list):
+                            for v in vs:
+                                if isinstance(v, Expr):
+                                    queue.append(v)
+                else:
+                    queue.extend(node.iter_expressions())
+            return
+
+        stack: list[Expr] = [self]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, expression_types):
+                yield node
+            if node._fast_iter:
+                for vs in reversed(node.args.values()):
+                    if isinstance(vs, Expr):
+                        stack.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in reversed(vs):
+                            if isinstance(v, Expr):
+                                stack.append(v)
+            else:
+                stack.extend(node.iter_expressions(reverse=True))
 
     def find_ancestor(self, *expression_types: Type[E]) -> E | None:
         ancestor = self.parent
@@ -1453,33 +1532,45 @@ class Expression(Expr):
     def walk(
         self, bfs: bool = True, prune: t.Callable[[Expr], bool] | None = None
     ) -> Iterator[Expr]:
-        if bfs:
-            yield from self.bfs(prune=prune)
-        else:
-            yield from self.dfs(prune=prune)
+        return self.bfs(prune=prune) if bfs else self.dfs(prune=prune)
 
     def dfs(self, prune: t.Callable[[Expr], bool] | None = None) -> Iterator[Expr]:
-        stack = [self]
+        stack: list[Expr] = [self]
 
         while stack:
             node = stack.pop()
             yield node
             if prune and prune(node):
                 continue
-            for v in node.iter_expressions(reverse=True):
-                stack.append(v)
+            if node._fast_iter:
+                for vs in reversed(node.args.values()):
+                    if isinstance(vs, Expr):
+                        stack.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in reversed(vs):
+                            if isinstance(v, Expr):
+                                stack.append(v)
+            else:
+                stack.extend(node.iter_expressions(reverse=True))
 
     def bfs(self, prune: t.Callable[[Expr], bool] | None = None) -> Iterator[Expr]:
-        queue: deque[Expr] = deque()
-        queue.append(self)
+        queue: deque[Expr] = deque((self,))
 
         while queue:
             node = queue.popleft()
             yield node
             if prune and prune(node):
                 continue
-            for v in node.iter_expressions():
-                queue.append(v)
+            if node._fast_iter:
+                for vs in node.args.values():
+                    if isinstance(vs, Expr):
+                        queue.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in vs:
+                            if isinstance(v, Expr):
+                                queue.append(v)
+            else:
+                queue.extend(node.iter_expressions())
 
     def unnest(self) -> Expr:
         expression = self
@@ -1496,9 +1587,30 @@ class Expression(Expr):
         return tuple(arg.unnest() for arg in self.iter_expressions())
 
     def flatten(self, unnest: bool = True) -> Iterator[Expr]:
-        for node in self.dfs(prune=lambda n: bool(n.parent and type(n) is not self.__class__)):
-            if type(node) is not self.__class__:
+        if not self._fast_walk:
+            for node in self.dfs(prune=lambda n: bool(n.parent and type(n) is not self.__class__)):
+                if type(node) is not self.__class__:
+                    yield node.unnest() if unnest and not node.is_subquery else node
+            return
+
+        self_cls = self.__class__
+        stack: list[Expr] = [self]
+        while stack:
+            node = stack.pop()
+            if type(node) is not self_cls:
                 yield node.unnest() if unnest and not node.is_subquery else node
+                if node.parent:
+                    continue
+            if node._fast_iter:
+                for vs in reversed(node.args.values()):
+                    if isinstance(vs, Expr):
+                        stack.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in reversed(vs):
+                            if isinstance(v, Expr):
+                                stack.append(v)
+            else:
+                stack.extend(node.iter_expressions(reverse=True))
 
     def __str__(self) -> str:
         return self.sql()
@@ -1521,8 +1633,24 @@ class Expression(Expr):
     ) -> T:
         root: t.Any = None
         new_node: t.Any = None
+        target = self.copy() if copy else self
 
-        for node in (self.copy() if copy else self).dfs(prune=lambda n: n is not new_node):
+        if not target._fast_walk:
+            for node in target.dfs(prune=lambda n: n is not new_node):
+                parent, arg_key, index = node.parent, node.arg_key, node.index
+                new_node = fun(node, *args, **kwargs)
+
+                if not root:
+                    root = new_node
+                elif parent and arg_key and new_node is not node:
+                    parent.set(arg_key, new_node, index)
+
+            assert root
+            return root
+
+        stack: list[Expr] = [target]
+        while stack:
+            node = stack.pop()
             parent, arg_key, index = node.parent, node.arg_key, node.index
             new_node = fun(node, *args, **kwargs)
 
@@ -1530,6 +1658,20 @@ class Expression(Expr):
                 root = new_node
             elif parent and arg_key and new_node is not node:
                 parent.set(arg_key, new_node, index)
+
+            if new_node is not node:
+                continue
+
+            if node._fast_iter:
+                for vs in reversed(node.args.values()):
+                    if isinstance(vs, Expr):
+                        stack.append(vs)
+                    elif type(vs) is list or isinstance(vs, list):
+                        for v in reversed(vs):
+                            if isinstance(v, Expr):
+                                stack.append(v)
+            else:
+                stack.extend(node.iter_expressions(reverse=True))
 
         assert root
         return root
