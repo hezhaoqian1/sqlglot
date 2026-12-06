@@ -1881,7 +1881,7 @@ class TestSnowflake(Validator):
                 "postgres": "SELECT BOOL_OR(c1), BOOL_OR(c2) FROM test",
                 "snowflake": "SELECT BOOLOR_AGG(c1), BOOLOR_AGG(c2) FROM test",
                 "spark": "SELECT BOOL_OR(c1), BOOL_OR(c2) FROM test",
-                "sqlite": "SELECT MAX(c1), MAX(c2) FROM test",
+                "sqlite": "SELECT MAX(c1 <> 0), MAX(c2 <> 0) FROM test",
             },
         )
         self.validate_all(
@@ -1893,7 +1893,7 @@ class TestSnowflake(Validator):
                 "postgres": "SELECT BOOL_AND(c1), BOOL_AND(c2) FROM test",
                 "snowflake": "SELECT BOOLAND_AGG(c1), BOOLAND_AGG(c2) FROM test",
                 "spark": "SELECT BOOL_AND(c1), BOOL_AND(c2) FROM test",
-                "sqlite": "SELECT MIN(c1), MIN(c2) FROM test",
+                "sqlite": "SELECT MIN(c1 <> 0), MIN(c2 <> 0) FROM test",
                 "mysql": "SELECT MIN(c1), MIN(c2) FROM test",
             },
         )
