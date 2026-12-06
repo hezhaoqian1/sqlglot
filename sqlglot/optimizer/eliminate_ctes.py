@@ -41,7 +41,7 @@ def eliminate_ctes(expression: E, journal: Journal | None = None) -> E:
                     cte_node = scope.expression.parent
                     while isinstance(cte_node, exp.Subquery):
                         cte_node = cte_node.parent
-                    if not isinstance(cte_node, exp.CTE):
+                    if not isinstance(cte_node, exp.CTE) or cte_node.args.get("scalar"):
                         continue
                     with_node = cte_node.parent
                     if journal is not None and with_node:

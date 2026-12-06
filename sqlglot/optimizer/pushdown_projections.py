@@ -348,6 +348,12 @@ def projection_reachability(
                 if window_outputs:
                     qualify_window_outputs.append((scope_node, window_outputs))
 
+        for cte_scope in scope.cte_scopes:
+            cte_node = _find_cte(cte_scope.expression)
+            if cte_node is not None and cte_node.args.get("scalar"):
+                cte_target = scopes_by_expression[id(cte_scope.expression)]
+                scope_node.dependencies.extend([scope_nodes[cte_target], *output_nodes[cte_target]])
+
         for name, reference in scope.references:
             source = scopes_by_expression.get(id(reference)) or scope.sources.get(name)
             if not isinstance(source, Scope):
@@ -565,7 +571,7 @@ def prune_projections(
         if not reachability.live[scope] & bit:
             if remove_ctes and scope.is_cte:
                 cte_node = _find_cte(scope.expression)
-                if cte_node is not None:
+                if cte_node is not None and not cte_node.args.get("scalar"):
                     with_node = cte_node.parent
                     if journal is not None and with_node is not None:
                         record(journal, with_node, "expressions")
@@ -824,12 +830,14 @@ def _find_cte(expression: exp.Expr) -> exp.CTE | None:
 
 def _is_self_referencing_cte(scope: Scope) -> bool:
     cte = _find_cte(scope.expression)
+    alias_lower = cte.alias.lower() if cte and cte.alias else ""
     return (
-        cte is not None
+        bool(alias_lower)
+        and cte is not None
         and isinstance(cte.parent, exp.With)
         and cte.parent.recursive
         and any(
-            not table.db and table.name == cte.alias
+            not table.db and table.name.lower() == alias_lower
             for table in scope.expression.find_all(exp.Table)
         )
     )

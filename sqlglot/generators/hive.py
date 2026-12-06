@@ -541,20 +541,38 @@ class HiveGenerator(generator.Generator):
         if expression.this in self.PARAMETERIZABLE_TEXT_TYPES and (
             not expression.expressions or expression.expressions[0].name == "MAX"
         ):
-            expression.set("this", exp.DType.TEXT)
-            expression.set("expressions", None)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", exp.DType.TEXT)
+            copied.set("expressions", None)
+            expression = copied
         elif expression.is_type(exp.DType.TEXT) and expression.expressions:
-            expression.set("this", exp.DType.VARCHAR)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", exp.DType.VARCHAR)
+            expression = copied
         elif (
-            not self.SUPPORTS_TEMPORAL_PRECISION and expression.this in exp.DataType.TEMPORAL_TYPES
+            not self.SUPPORTS_TEMPORAL_PRECISION
+            and expression.this in exp.DataType.TEMPORAL_TYPES
+            and expression.expressions
         ):
-            expression.set("expressions", None)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("expressions", None)
+            expression = copied
         elif expression.is_type("float"):
             size_expression = expression.find(exp.DataTypeParam)
-            if size_expression:
-                size = int(size_expression.name)
-                expression.set("this", exp.DType.FLOAT if size <= 32 else exp.DType.DOUBLE)
-                expression.set("expressions", None)
+            if (
+                size_expression
+                and isinstance(size_expression.this, exp.Literal)
+                and size_expression.this.is_int
+            ):
+                size = int(size_expression.this.to_py())
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("this", exp.DType.FLOAT if size <= 32 else exp.DType.DOUBLE)
+                copied.set("expressions", None)
+                expression = copied
         return super().datatype_sql(expression)
 
     def version_sql(self, expression: exp.Version) -> str:
