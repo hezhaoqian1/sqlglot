@@ -1,6 +1,35 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-12-06 04:52 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `44f17dc` — **321 local commits**, full `unittest` **`2,725/2,725` OK**)
+**Updated**: 2026-12-06 19:40 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, pushed to `github` fork at `f557e31` — **355 local commits**, full `unittest` **`2,799/2,799` OK**, 33-dialect AST gate `1,982/2,015`, 0 unintended diffs)
+
+---
+
+## 0.0a 字符串谓词 + 5 轮只读深审加固（`AUDIT-FIX-1`–`10`）+ 搭档 4 批合入汇总（`23057e5`–`f557e31`，实测 DuckDB 2.0.1 & SQLite 3.53.1）
+
+> 本阶段围绕 SQLite/DuckDB/Postgres/Redshift/SingleStore 字符串谓词静默错结果与崩溃（`STR-3f`, `STR-5a/5b`）、5 轮只读回溯审计（`AUDIT-FIX-1`–`10`）、以及搭档 `oss-sqlglot-2` 的 4 批性能优化与优化器审计修复（`PERF-8`+`OPT-PUSH-1`、`OPT-AUDIT-2`、`PERF-9`、`OPT-AUDIT-3`），共推进 **17 个主线合并/修复提交**（全部推送 `github/ai-lab/sqlglot-hardening`，每批经 `766f0a09` 预提交 `APPROVE` + 单 worker 全量纯 Python `unittest`），全量测试升至 **`2,799 / 2,799 OK`**，33 方言 AST 门禁 `1,982 / 2,015`（33 项全为有意修复，含 `9b87fbf` 13 处点号注释保真，0 非预期差异）。
+
+| Commit | 批次 / 涉及模块 | 原来错成什么样 / 性能收益 | 修复与真实库验证结果 |
+| :--- | :--- | :--- | :--- |
+| `23057e5` *(STR-3f)* | SQLite `SPLIT_PART` / `SUBSTRING_INDEX` | SQLite 3.53.1 原生缺失这两个函数直接崩溃 | 无名碰撞双 CTE 递归标量子查询下沉，SQLite 3.53.1 vs DuckDB 2.0.1 全矩阵实测一致 |
+| `6e75c59` / `a5a650b` / `ca9ef05` *(STR-5a/5b/AUDIT-FIX-1)* | Redshift / SingleStore / Postgres / SQLite / DuckDB / ClickHouse | `STARTS_WITH`/`ENDS_WITH`/`CONTAINS` 通配符/二进制转义碰撞静默错结果、`BIT_LENGTH`/`OCTET_LENGTH`/`ASCII` 崩溃、`BOOLNOT` 优先级与 `copy=False` 篡改 | 全面对齐字符串/二进制谓词、长度与 `ASCII` 语义及非破坏拷贝，DuckDB/SQLite 实测全过 |
+| `0702ec9` / `514ea86` *(AUDIT-FIX-2/3)* | 优化器 + Lab 测试夹具 | `SEMI`/`ANTI` 遮蔽外层关联、派生表前置可见性、递归 CTE 语义，以及 4 份测试共享全局 `duckdb` 连接 | 补全优化器关联边界并彻底隔离 `setUp`/`tearDown` 独立 DuckDB 连接 |
+| `e5232fd` *(merge `PERF-8`+`OPT-PUSH-1`)* | 解析器热路径 + 优化器 | 搭档 `f70a2b9..897925b`：解析 **`1.02x–1.43x`**、e2e 几何平均 **`1.08x`** + `*` 别名遮蔽/无 `FROM` 下推/`MATERIALIZED` CTE 屏障 | 零冲突 `--no-ff` 合入，全量 **`2,755/2,755 OK`** |
+| `9b87fbf` *(AUDIT-FIX-4)* | `eliminate_subqueries` / `pushdown_predicates` / `parser.py` | 大小写不敏感 CTE 误提升（DuckDB/SQLite 实库返回 `[(1,)]` 非 `[(2,), (3,)]`）、派生表 `_preceding_sources` 崩库、快路径漏 `max_nodes` 与点号注释 | 修复大小写 CTE 作用域/去重/标量 CTE 提升、派生表前置源传播、`max_nodes` 与点号注释保真（`2,759/2,759 OK`） |
+| `d971a66` *(merge `OPT-AUDIT-2`)* | 优化器 + MySQL 分词热路径 | 搭档 `eafae50..4916d02`：短 SQL `parse_one` **`1.09x–1.30x`**、MySQL 族 `tokenize()` **`2.79x–3.23x`** + 4 个优化器修复 | 零冲突 `--no-ff` 合入 |
+| `df14a8c` *(AUDIT-FIX-5)* | `generator.py` / `singlestore` / `redshift` / `clickhouse` | `UESCAPE` 正则崩溃与 SQLite `\\` 翻倍、SingleStore Unicode 破坏与崩溃、Redshift/ClickHouse 5 处 `copy=False` 篡改 | `re.escape` + `has_bs_escape` SQLite 3.53.1 实测通过、自发现 `unicodestring_sql` 与非破坏生成（`2,768/2,768 OK`） |
+| `e802ac7` *(AUDIT-FIX-6)* | `pushdown_projections` / `eliminate_ctes` / `duckdb` / `hive` | 递归 CTE 大小写裁剪崩库、ClickHouse 标量 CTE 被删、DuckDB `LEFT JOIN LATERAL` 静默丢行（`[(1,10)]` 漏 `(2,None)`）、Hive `FLOAT(MAX)` 崩 | 大小写递归守卫、标量 CTE 可达性、显式 `JOIN LATERAL` 补 `ON TRUE`（保 `, LATERAL` 与 `APPLY`）、Hive 非整型精度守卫（`2,773/2,773 OK`） |
+| `665ffbe` *(merge `PERF-9`)* | `expressions/core.py` + `simplify.py` | 搭档 `959db28..3decc8e`：`optimize` **`1.10x–1.13x`**、`simplify` **`1.33x–1.34x`**、`expr` 遍历 **`1.24x–1.91x`** | 零冲突 `--no-ff` 合入 |
+| `9f002ea` *(AUDIT-FIX-7)* | `tsql` / `snowflake` / `postgres` / `bigquery` | 4 方言 8 处系统性 `copy=False` 原地 AST 篡改 | 全链路改为非破坏拷贝（`2,782/2,782 OK`） |
+| `237a201` *(AUDIT-FIX-8)* | `presto` / `eliminate_subqueries` / `generator` / `duckdb` / `sqlite` | Presto `DELETE` 子查询剥别名变 `id = id` 删全表、ClickHouse 标量 `WITH` 丢失、`ARRAY_AGG(DISTINCT/IGNORE NULLS)` 崩库、SQLite 大小写 `PRIMARY KEY` `KeyError` | 作用域感知 `DELETE` 改写、按 `with_.expressions` 保序标量 `WITH`、非破坏 `FILTER`/`WithinGroup` 合并与 SQLite PK 安全内联（`2,786/2,786 OK`） |
+| `a7ede88` *(merge `OPT-AUDIT-3`)* | `scope` / `helpers` / `pushdown_predicates` / `qualify_columns` | 搭档 `730d18c..5672146`：`RIGHT`/`FULL JOIN` 右侧派生表、`SetOperation` 修饰子查询、非 lateral 派生表、`SEMI`/`ANTI` 结构体劫持 | 纯静态审查 `APPROVE` + 零冲突 `--no-ff` 合入 |
+| `9cc7143` *(AUDIT-FIX-9)* | `canonicalize` / `exasol` / `generator` / `mysql` / `oracle` | `Between.high` 及混合 `DATE`/`DATETIME` 漏强转致 Presto/Trino 崩溃、Exasol `LOCAL.` 越界改写子查询列、基类/MySQL/Oracle `copy=False` 篡改 | `_coerce_between` 统一 3 操作数强转、Exasol 子查询边界剪枝与非破坏拷贝、可重入 `_skipped_comment_exprs`（`2,795/2,795 OK`） |
+| `f557e31` *(AUDIT-FIX-10, 第五轮只读深审全收尾)* | `presto` / `duckdb` / `parser.py` / `tsql` | Presto `DELETE` 跨库 `db1.t`/`db2.t` 删全表 + 自关联去重删 0 行 + `UNNEST(a.arr) AS a(v)` 碰撞 + 跨库重命名遮蔽；DuckDB `WITHIN GROUP`/`FILTER` 后丢 `IGNORE NULLS` 与 `PERCENTILES` `copy=False`；Parser 吞 `(a)\n/* c */ .b` 换行注释；T-SQL `DROP VIEW` 删 `catalog` | 四项实库/解析/状态真问题全部 TDD RED (`8 FAIL`) -> GREEN 实测修复，DuckDB 2.0.1 实库验证通过（`2,799/2,799 OK`） |
+
+### 当前最高优先待办队列（实库静默错结果 → 崩溃 → 美观，与搭档 `OPT-SIMP-1`/`EXEC-7`/`EXEC-8` 零文件冲突）
+1. **`AGG-1a`–`1d`**：`COUNT_IF` 空表/空分组静默返 `NULL` 非 `0`（SQLite/PG/Redshift/SingleStore/DuckDB<1.2）+ MySQL/Doris/StarRocks/Oracle/Teradata/Hive/Spark2/Exasol 崩库 + T-SQL/`no_filter_sql` `copy=False`；`BOOL_OR`/`BOOL_AND` 数值真值静默算错（SQLite/MySQL/Oracle）+ Oracle `ORA-00907`/T-SQL/Fabric/DuckDB `DISTINCT`/ClickHouse `DISTINCT`/Teradata/Hive/Dremio/Drill 崩库。
+2. **`STR-5c`**（0 上游引脚）：MySQL/Doris/StarRocks、Presto/Trino/Athena、T-SQL/Fabric `STARTS_WITH`/`ENDS_WITH`/`CONTAINS`。
+3. **`STR-6a/6b`**（0 上游引脚）：DuckDB/SQLite/Postgres/Presto/Snowflake/BigQuery/T-SQL/MySQL `OVERLAY`、`ELT`、`FIND_IN_SET`。
+4. **`MATH-11c`**（0 上游引脚）：Doris `BIT_TEST` + MySQL/StarRocks/BigQuery/Presto/Trino `GETBIT`。
 
 ---
 

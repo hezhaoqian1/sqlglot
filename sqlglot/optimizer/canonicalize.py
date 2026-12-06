@@ -136,7 +136,7 @@ def coerce_type(node: exp.Expr, promote_to_inferred_datetime_type: bool) -> exp.
     if isinstance(node, COERCIBLE_DATE_OPS):
         _coerce_date(node.left, node.right, promote_to_inferred_datetime_type)
     elif isinstance(node, exp.Between):
-        _coerce_date(node.this, node.args["low"], promote_to_inferred_datetime_type)
+        _coerce_between(node, promote_to_inferred_datetime_type)
     elif isinstance(node, exp.Extract) and (
         node.expression.is_string or node.expression.is_type(*exp.DataType.TEXT_TYPES)
     ):
@@ -362,6 +362,53 @@ def remove_ascending_order(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def _coerce_between(node: exp.Between, promote_to_inferred_datetime_type: bool) -> None:
+    orig_this = node.this
+    low: exp.Expr | None = node.args.get("low")
+    high: exp.Expr | None = node.args.get("high")
+
+    if low is not None:
+        _coerce_date(node.this, low, promote_to_inferred_datetime_type)
+
+    if high is not None:
+        _coerce_date(node.this, high, promote_to_inferred_datetime_type)
+
+    new_low = node.args.get("low")
+    if node.this is not orig_this and node.this.type and isinstance(low, exp.Expr):
+        if (
+            new_low is not low
+            and isinstance(new_low, exp.Cast)
+            and new_low.to != node.this.type
+        ):
+            new_low.set("to", node.this.type.copy())
+            new_low.type = new_low.to
+        elif (
+            isinstance(new_low, exp.Expr)
+            and new_low is low
+            and new_low.type
+            and new_low.type.this in exp.DataType.TEXT_TYPES
+        ):
+            before_this = node.this
+            before_this_type = before_this.type
+            _coerce_date(before_this, new_low, promote_to_inferred_datetime_type)
+            if (
+                node.this is not before_this
+                and isinstance(node.this, exp.Cast)
+                and isinstance(node.this.this, exp.Cast)
+                and node.this.this.to == before_this_type
+                and node.this.type
+            ):
+                promoted_type = node.this.type
+                node.this.set("this", node.this.this.this)
+                cur_high = node.args.get("high")
+                if (
+                    isinstance(cur_high, exp.Expr)
+                    and cur_high is high
+                    and cur_high.type == before_this_type
+                ):
+                    _replace_cast(cur_high, promoted_type)
+
+
 def _coerce_date(
     a: exp.Expr,
     b: exp.Expr,
@@ -434,7 +481,9 @@ def _coerce_datediff_args(node: exp.DateDiff) -> None:
 
 
 def _replace_cast(node: exp.Expr, to: exp.DATA_TYPE) -> None:
-    node.replace(exp.cast(node.copy(), to=to))
+    cast = exp.cast(node.copy(), to=to)
+    cast.type = cast.to
+    node.replace(cast)
 
 
 # this was originally designed for presto, there is a similar transform for tsql

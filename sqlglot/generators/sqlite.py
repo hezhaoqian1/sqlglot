@@ -58,37 +58,92 @@ def _transform_create(expression: exp.Expr) -> exp.Expr:
     schema = expression.this
 
     if isinstance(expression, exp.Create) and isinstance(schema, exp.Schema):
-        defs = {}
+        defs: dict[str, exp.ColumnDef] = {}
         primary_key = None
 
         for e in schema.expressions:
             if isinstance(e, exp.ColumnDef):
-                defs[e.name] = e
+                defs[e.name.lower()] = e
             elif isinstance(e, exp.PrimaryKey):
                 primary_key = e
 
-        if primary_key and len(primary_key.expressions) == 1:
-            column = defs[primary_key.expressions[0].name]
-            column.append(
-                "constraints", exp.ColumnConstraint(kind=exp.PrimaryKeyColumnConstraint())
+        inline_pk_col: str | None = None
+        inline_pk_desc: bool | None = None
+        if (
+            primary_key
+            and len(primary_key.expressions) == 1
+            and not primary_key.args.get("options")
+            and not (
+                isinstance(include := primary_key.args.get("include"), exp.Expr)
+                and include.expressions
             )
-            schema.expressions.remove(primary_key)
+        ):
+            pk_expr = primary_key.expressions[0]
+            if (
+                isinstance(pk_expr, exp.Ordered)
+                and isinstance(pk_expr.this, (exp.Column, exp.Identifier))
+                and not pk_expr.args.get("nulls_first")
+            ):
+                pk_key = pk_expr.this.name.lower()
+                if pk_key in defs:
+                    inline_pk_col = pk_key
+                    inline_pk_desc = pk_expr.args.get("desc")
+            elif isinstance(pk_expr, (exp.Column, exp.Identifier)):
+                pk_key = pk_expr.name.lower()
+                if pk_key in defs:
+                    inline_pk_col = pk_key
 
-        for column in defs.values():
-            primary_key_index = -1
-            auto_increment = None
-            auto_increment_index = -1
+        needs_reorder = False
+        if inline_pk_col is None:
+            for column in defs.values():
+                pk_idx = -1
+                ai_idx = -1
+                for i, constraint in enumerate(column.constraints):
+                    if isinstance(constraint.kind, exp.PrimaryKeyColumnConstraint):
+                        pk_idx = i
+                    elif isinstance(constraint.kind, exp.AutoIncrementColumnConstraint):
+                        ai_idx = i
+                if 0 <= ai_idx < pk_idx:
+                    needs_reorder = True
+                    break
 
-            for i, constraint in enumerate(column.constraints):
-                if isinstance(constraint.kind, exp.PrimaryKeyColumnConstraint):
-                    primary_key_index = i
-                elif isinstance(constraint.kind, exp.AutoIncrementColumnConstraint):
-                    auto_increment = constraint
-                    auto_increment_index = i
+        if inline_pk_col is not None or needs_reorder:
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied_schema = copied.this
+            assert isinstance(copied_schema, exp.Schema)
+            copied_defs: dict[str, exp.ColumnDef] = {}
+            copied_pk = None
+            for e in copied_schema.expressions:
+                if isinstance(e, exp.ColumnDef):
+                    copied_defs[e.name.lower()] = e
+                elif isinstance(e, exp.PrimaryKey):
+                    copied_pk = e
 
-            if auto_increment is not None and 0 <= auto_increment_index < primary_key_index:
-                column.constraints.remove(auto_increment)
-                column.constraints.insert(primary_key_index, auto_increment)
+            if inline_pk_col is not None and copied_pk is not None:
+                pk_constraint = exp.PrimaryKeyColumnConstraint(desc=inline_pk_desc)
+                copied_defs[inline_pk_col].append(
+                    "constraints", exp.ColumnConstraint(kind=pk_constraint)
+                )
+                copied_schema.expressions.remove(copied_pk)
+
+            for column in copied_defs.values():
+                primary_key_index = -1
+                auto_increment = None
+                auto_increment_index = -1
+
+                for i, constraint in enumerate(column.constraints):
+                    if isinstance(constraint.kind, exp.PrimaryKeyColumnConstraint):
+                        primary_key_index = i
+                    elif isinstance(constraint.kind, exp.AutoIncrementColumnConstraint):
+                        auto_increment = constraint
+                        auto_increment_index = i
+
+                if auto_increment is not None and 0 <= auto_increment_index < primary_key_index:
+                    column.constraints.remove(auto_increment)
+                    column.constraints.insert(primary_key_index, auto_increment)
+
+            return copied
 
     return expression
 
