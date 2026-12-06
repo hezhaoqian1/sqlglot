@@ -1103,9 +1103,9 @@ class SnowflakeGenerator(generator.Generator):
         return self.sql(typeof)
 
     def arraydistinct_sql(self, expression: exp.ArrayDistinct) -> str:
-        if expression.args.get("check_null"):
-            return self.func("ARRAY_DISTINCT", expression.this)
-        return self.func("ARRAY_DISTINCT", exp.ArrayCompact(this=expression.this))
+        if expression.this is not None and expression.args.get("check_null") is False:
+            return self.func("ARRAY_DISTINCT", exp.ArrayCompact(this=expression.this.copy()))
+        return self.func("ARRAY_DISTINCT", expression.this)
 
     def arraytostring_sql(self, expression: exp.ArrayToString) -> str:
         return self.func("ARRAY_TO_STRING", expression.this, expression.expression)

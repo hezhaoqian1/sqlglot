@@ -119,6 +119,7 @@ class PrestoParser(parser.Parser):
         "ARBITRARY": exp.AnyValue.from_arg_list,
         "APPROX_DISTINCT": exp.ApproxDistinct.from_arg_list,
         "APPROX_PERCENTILE": _build_approx_percentile,
+        "ARRAY_DISTINCT": lambda args: exp.ArrayDistinct(this=seq_get(args, 0), check_null=True),
         "ARRAYS_OVERLAP": exp.ArrayOverlaps.from_arg_list,
         "ARRAY_SORT": build_array_sort_nulls_last,
         "BITWISE_AND": binary_from_function(exp.BitwiseAnd),

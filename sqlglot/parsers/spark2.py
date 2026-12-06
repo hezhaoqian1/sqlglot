@@ -77,6 +77,7 @@ class Spark2Parser(HiveParser):
     FUNCTIONS = {
         **HiveParser.FUNCTIONS,
         "AGGREGATE": exp.Reduce.from_arg_list,
+        "ARRAY_DISTINCT": lambda args: exp.ArrayDistinct(this=seq_get(args, 0), check_null=True),
         "ARRAYS_OVERLAP": exp.ArrayOverlaps.from_arg_list,
         "ARRAY_SORT": build_array_sort_nulls_last,
         "BOOLEAN": build_as_cast("boolean"),

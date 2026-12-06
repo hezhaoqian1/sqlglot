@@ -4204,14 +4204,17 @@ class DuckDBGenerator(generator.Generator):
         arr = expression.this
         func = self.func("LIST_DISTINCT", arr)
 
-        if expression.args.get("check_null"):
+        if expression.args.get("check_null") and arr is not None:
             add_null_to_array = exp.func(
-                "LIST_APPEND", exp.func("LIST_DISTINCT", exp.ArrayCompact(this=arr)), exp.Null()
+                "LIST_APPEND",
+                exp.func("LIST_DISTINCT", exp.ArrayCompact(this=arr.copy())),
+                exp.Null(),
             )
             return self.sql(
                 exp.If(
                     this=exp.NEQ(
-                        this=exp.ArraySize(this=arr), expression=exp.func("LIST_COUNT", arr)
+                        this=exp.ArraySize(this=arr.copy()),
+                        expression=exp.func("LIST_COUNT", arr.copy()),
                     ),
                     true=add_null_to_array,
                     false=func,
