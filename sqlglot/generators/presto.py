@@ -500,7 +500,7 @@ def _date_diff_sql(
     # down to the unit to make the two coincide
     if unit and expression.args.get("date_part_boundary"):
         raw_unit = expression.args.get("unit")
-        dow = week_unit_to_dow(raw_unit)
+        dow = week_unit_to_dow(raw_unit, allow_literal=True)
 
         if dow is not None:
             unit = exp.Literal.string("WEEK")
@@ -1164,7 +1164,7 @@ class PrestoGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
 
         date_expr = expression.this.copy()
-        dow = week_unit_to_dow(unit_expr)
+        dow = week_unit_to_dow(unit_expr, allow_literal=True)
         if dow is not None:
             shift = (8 - dow) % 7
             add_back = 6 - shift

@@ -3489,12 +3489,13 @@ def week_offset_to_dow(offset: int) -> int:
     return offset % 7 + 1
 
 
-def week_unit_to_dow(unit: exp.Expr | None) -> int | None:
+def week_unit_to_dow(unit: exp.Expr | None, allow_literal: bool = False) -> int | None:
     """
     Compute the week start day for a week-ish diff unit, e.g BigQuery's WEEK(<day>) or ISOWEEK unit parts.
 
     Args:
-        unit: The unit expression (Var for WEEK/ISOWEEK or WeekStart)
+        unit: The unit expression (Var for WEEK/ISOWEEK or WeekStart, or string Literal if allow_literal)
+        allow_literal: Whether to also recognize quoted string literals like 'week' or 'isoweek'
 
     Returns:
         The ISO 8601 day number (Monday=1, Sunday=7 etc) or None if not a week unit or if day is dynamic (not a constant).
@@ -3504,7 +3505,9 @@ def week_unit_to_dow(unit: exp.Expr | None) -> int | None:
             "WEEK(MONDAY)" -> 1
             "ISOWEEK" -> 1
     """
-    if isinstance(unit, exp.Var) and unit.name.upper() in ("WEEK", "ISOWEEK"):
+    if (
+        isinstance(unit, exp.Var) or (allow_literal and unit is not None and unit.is_string)
+    ) and unit.name.upper() in ("WEEK", "ISOWEEK"):
         return 1
 
     # Handle WeekStart expressions with explicit day
@@ -3546,7 +3549,7 @@ def no_last_day_sql(self: Generator, expression: exp.LastDay) -> str:
 
     date_expr = expression.this.copy()
     unit_expr = expression.args.get("unit")
-    dow = week_unit_to_dow(unit_expr)
+    dow = week_unit_to_dow(unit_expr, allow_literal=True)
     if dow is not None:
         shift = (8 - dow) % 7
         add_back = 6 - shift

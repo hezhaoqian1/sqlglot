@@ -1231,7 +1231,10 @@ class SQLiteGenerator(generator.Generator):
                     )
                 )
 
-        is_exact_diff = isinstance(expression, (exp.TimestampDiff, exp.DatetimeDiff))
+        is_exact_diff = (
+            isinstance(expression, (exp.TimestampDiff, exp.DatetimeDiff))
+            or expression.args.get("date_part_boundary") is False
+        )
 
         def _unwrap_dt(arg: exp.Expr) -> exp.Expr:
             inner = arg.unnest()
@@ -1501,7 +1504,7 @@ class SQLiteGenerator(generator.Generator):
 
         date_expr = expression.this.copy()
         unit_expr = expression.args.get("unit")
-        dow = week_unit_to_dow(unit_expr)
+        dow = week_unit_to_dow(unit_expr, allow_literal=True)
         if dow is not None:
             sqlite_last_dow = (dow - 1) % 7
             return self.func("DATE", date_expr, exp.Literal.string(f"weekday {sqlite_last_dow}"))

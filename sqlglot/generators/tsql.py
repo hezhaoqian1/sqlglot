@@ -947,7 +947,7 @@ class TSQLGenerator(generator.Generator):
             isinstance(unwrapped_date, exp.Literal) and unwrapped_date.is_string
         ):
             date_expr = exp.cast(date_expr, exp.DType.DATE)
-        dow = week_unit_to_dow(unit_expr)
+        dow = week_unit_to_dow(unit_expr, allow_literal=True)
         if dow is not None:
             shift = (8 - dow) % 7
             add_back = 6 - shift

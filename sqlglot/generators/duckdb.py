@@ -664,9 +664,17 @@ def _array_contains_sql(self: DuckDBGenerator, expression: exp.ArrayContains) ->
 
     func = self.func("ARRAY_CONTAINS", this, expr)
 
-    if expression.args.get("check_null"):
+    check_null = expression.args.get("check_null")
+    if (
+        (check_null is True or (isinstance(check_null, exp.Boolean) and check_null.this))
+        and this is not None
+        and expr is not None
+    ):
         check_null_in_array = exp.Nullif(
-            this=exp.NEQ(this=exp.ArraySize(this=this), expression=exp.func("LIST_COUNT", this)),
+            this=exp.NEQ(
+                this=exp.ArraySize(this=this.copy()),
+                expression=exp.func("LIST_COUNT", this.copy()),
+            ),
             expression=exp.false(),
         )
         return self.sql(exp.If(this=expr.is_(exp.Null()), true=check_null_in_array, false=func))
@@ -686,11 +694,10 @@ def _array_overlaps_sql(self: DuckDBGenerator, expression: exp.ArrayOverlaps) ->
     ARRAY_LENGTH counts all elements (including NULLs); LIST_COUNT counts only non-NULLs.
     When they differ, the array contains at least one NULL, matching Snowflake's NULL-safe semantics.
     """
-    if not expression.args.get("null_safe"):
-        return self.binary(expression, "&&")
-
     arr1 = expression.this
     arr2 = expression.expression
+    if not expression.args.get("null_safe") or arr1 is None or arr2 is None:
+        return self.binary(expression, "&&")
 
     check_nulls = exp.and_(
         exp.NEQ(
@@ -706,14 +713,19 @@ def _array_overlaps_sql(self: DuckDBGenerator, expression: exp.ArrayOverlaps) ->
 
     overlap = exp.ArrayOverlaps(this=arr1.copy(), expression=arr2.copy())
 
-    return self.sql(
-        exp.or_(
-            exp.paren(overlap, copy=False),
-            exp.paren(check_nulls, copy=False),
-            copy=False,
-            wrap=False,
-        )
+    result: exp.Expr = exp.or_(
+        exp.paren(overlap, copy=False),
+        exp.paren(check_nulls, copy=False),
+        copy=False,
+        wrap=False,
     )
+    parent = expression.parent
+    if isinstance(parent, (exp.Unary, exp.Binary, exp.Predicate)) and not (
+        isinstance(parent, (exp.Paren, exp.Or))
+        or (isinstance(parent, exp.In) and expression.arg_key == "expressions")
+    ):
+        result = exp.paren(result, copy=False)
+    return self.sql(result)
 
 
 def _struct_sql(self: DuckDBGenerator, expression: exp.Struct) -> str:
@@ -1101,7 +1113,7 @@ def _date_diff_sql(self: DuckDBGenerator, expression: exp.DateDiff | exp.Datetim
 
     # Extract week start day; returns None if day is dynamic (column/placeholder)
     unit_sql: exp.Expr | None = None
-    week_start = week_unit_to_dow(unit)
+    week_start = week_unit_to_dow(unit, allow_literal=True)
     if date_part_boundary is True and week_start and this and expr:
         unit_sql = exp.Literal.string("WEEK")
 
@@ -5921,7 +5933,7 @@ class DuckDBGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
         unit_expr = expression.args.get("unit")
 
-        week_start = week_unit_to_dow(unit_expr)
+        week_start = week_unit_to_dow(unit_expr, allow_literal=True)
         if week_start:
             if isinstance(date_expr.unnest(), exp.Null):
                 date_expr = exp.cast(date_expr, exp.DType.DATE)
