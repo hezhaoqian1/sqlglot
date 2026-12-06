@@ -681,7 +681,7 @@ _CORE_TABLES_CACHE: dict[
 ] = {}
 
 
-def _get_core_tables(
+def _build_core_tables(
     single_tokens: dict[str, TokenType],
     keywords: dict[str, TokenType],
     quotes: dict[str, str],
@@ -698,40 +698,6 @@ def _get_core_tables(
     has_ident_backslash: bool,
     has_non_bs_unescaped: bool,
 ) -> _CoreTables:
-    key = (
-        id(single_tokens),
-        id(keywords),
-        id(quotes),
-        id(format_strings),
-        id(identifiers),
-        id(comments),
-        id(string_escapes),
-        id(identifier_escapes),
-        id(commands),
-        id(var_single_tokens),
-        id(keyword_trie),
-        numbers_can_have_decimals,
-        has_str_backslash,
-        has_ident_backslash,
-        has_non_bs_unescaped,
-    )
-    cached = _CORE_TABLES_CACHE.get(key)
-    if (
-        cached is not None
-        and single_tokens == cached.single_tokens
-        and keywords == cached.keywords
-        and quotes == cached.quotes
-        and format_strings == cached.format_strings
-        and identifiers == cached.identifiers
-        and comments == cached.comments
-        and string_escapes == cached.string_escapes
-        and identifier_escapes == cached.identifier_escapes
-        and commands == cached.commands
-        and var_single_tokens == cached.var_single_tokens
-        and keyword_trie == cached.keyword_trie
-    ):
-        return cached.tables
-
     comment_starts: dict[str, list[str]] = {}
     nested_comment_starts: dict[str, str] = {}
     for cs, ce in comments.items():
@@ -762,6 +728,7 @@ def _get_core_tables(
         TokenType.BREAK,
         TokenType.SENTINEL,
         TokenType.PARAMETER,
+        *_NON_OPERATOR_COMMENT_TOKENS,
     }
     pure_single_tokens: dict[str, TokenType] = {}
     safe_trie_single: dict[str, TokenType] = {}
@@ -861,7 +828,7 @@ def _get_core_tables(
                 and q not in comment_starts_by_char
                 and not q.isspace()
                 and q == _CHAR_UPPER.get(q, q)
-                and not any(e != q and e != "\\" for e in string_escapes)
+                and not any(e != q and e != "\\" and e not in quotes for e in string_escapes)
             ):
                 sub = keyword_trie.get(q)
                 if isinstance(sub, dict) and 0 in sub:
@@ -1016,7 +983,12 @@ def _get_core_tables(
         if kw.isascii() and kw == kw.upper() and " " not in kw and all(c in word_cont for c in kw):
             val = (
                 tok_sentinel
-                if (tt in commands or tt == TokenType.PARAMETER or kw in trie_word_next)
+                if (
+                    tt in commands
+                    or tt == TokenType.PARAMETER
+                    or tt in _NON_OPERATOR_COMMENT_TOKENS
+                    or kw in trie_word_next
+                )
                 else tt
             )
             fast_keywords[kw] = val
@@ -1052,7 +1024,7 @@ def _get_core_tables(
             if op[0] not in fast_char:
                 fast_char[op[0]] = tok_sentinel
 
-    tables = _CoreTables(
+    return _CoreTables(
         comment_starts_by_char=comment_starts_by_char,
         nested_comment_starts=nested_comment_starts,
         var_re=var_re,
@@ -1070,6 +1042,76 @@ def _get_core_tables(
         safe_two_char_ops=safe_two_char_ops,
         has_str_backslash=has_str_backslash,
         has_ident_backslash=has_ident_backslash,
+    )
+
+
+def _get_core_tables(
+    single_tokens: dict[str, TokenType],
+    keywords: dict[str, TokenType],
+    quotes: dict[str, str],
+    format_strings: dict[str, tuple[str, TokenType]],
+    identifiers: dict[str, str],
+    comments: dict[str, str | None],
+    string_escapes: set[str],
+    identifier_escapes: set[str],
+    commands: set[TokenType],
+    var_single_tokens: set[str],
+    keyword_trie: dict[t.Any, t.Any],
+    numbers_can_have_decimals: bool,
+    has_str_backslash: bool,
+    has_ident_backslash: bool,
+    has_non_bs_unescaped: bool,
+) -> _CoreTables:
+    key = (
+        id(single_tokens),
+        id(keywords),
+        id(quotes),
+        id(format_strings),
+        id(identifiers),
+        id(comments),
+        id(string_escapes),
+        id(identifier_escapes),
+        id(commands),
+        id(var_single_tokens),
+        id(keyword_trie),
+        numbers_can_have_decimals,
+        has_str_backslash,
+        has_ident_backslash,
+        has_non_bs_unescaped,
+    )
+    cached = _CORE_TABLES_CACHE.get(key)
+    if (
+        cached is not None
+        and single_tokens == cached.single_tokens
+        and keywords == cached.keywords
+        and quotes == cached.quotes
+        and format_strings == cached.format_strings
+        and identifiers == cached.identifiers
+        and comments == cached.comments
+        and string_escapes == cached.string_escapes
+        and identifier_escapes == cached.identifier_escapes
+        and commands == cached.commands
+        and var_single_tokens == cached.var_single_tokens
+        and keyword_trie == cached.keyword_trie
+    ):
+        return cached.tables
+
+    tables = _build_core_tables(
+        single_tokens,
+        keywords,
+        quotes,
+        format_strings,
+        identifiers,
+        comments,
+        string_escapes,
+        identifier_escapes,
+        commands,
+        var_single_tokens,
+        keyword_trie,
+        numbers_can_have_decimals,
+        has_str_backslash,
+        has_ident_backslash,
+        has_non_bs_unescaped,
     )
     if len(_CORE_TABLES_CACHE) >= 256:
         _CORE_TABLES_CACHE.clear()
@@ -1182,6 +1224,7 @@ class TokenizerCore:
         byte_strings_are_bytes: bool,
         lone_surrogate_replacement: str,
         unquoted_path_terminators: set[str],
+        _tables: _CoreTables | None = None,
     ) -> None:
         self.single_tokens = single_tokens
         self.keywords = keywords
@@ -1231,22 +1274,26 @@ class TokenizerCore:
         self._prev_token_line = -1
         self._prev_has_comments = False
         self._has_unicode_identifiers = False
-        tables = _get_core_tables(
-            single_tokens,
-            keywords,
-            quotes,
-            format_strings,
-            identifiers,
-            comments,
-            string_escapes,
-            identifier_escapes,
-            commands,
-            var_single_tokens,
-            keyword_trie,
-            numbers_can_have_decimals,
-            bool(unescaped_sequences or "\\" in string_escapes),
-            bool(unescaped_sequences or "\\" in identifier_escapes),
-            any(not k.startswith("\\") for k in unescaped_sequences),
+        tables = (
+            _tables
+            if _tables is not None
+            else _get_core_tables(
+                single_tokens,
+                keywords,
+                quotes,
+                format_strings,
+                identifiers,
+                comments,
+                string_escapes,
+                identifier_escapes,
+                commands,
+                var_single_tokens,
+                keyword_trie,
+                numbers_can_have_decimals,
+                bool(unescaped_sequences or "\\" in string_escapes),
+                bool(unescaped_sequences or "\\" in identifier_escapes),
+                any(not k.startswith("\\") for k in unescaped_sequences),
+            )
         )
         self._comment_starts_by_char = tables.comment_starts_by_char
         self._nested_comment_starts = tables.nested_comment_starts
@@ -1588,7 +1635,11 @@ class TokenizerCore:
                                     break
 
                         resolved_tt = keywords.get(text_upper, tok_var)
-                        if resolved_tt in commands or resolved_tt == tok_parameter:
+                        if (
+                            resolved_tt in commands
+                            or resolved_tt == tok_parameter
+                            or resolved_tt in _NON_OPERATOR_COMMENT_TOKENS
+                        ):
                             break
                         tokens_append(
                             token_cls(

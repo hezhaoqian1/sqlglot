@@ -739,8 +739,18 @@ def _projection_properties(
     return aggregate, has_column, has_srf
 
 
+_SET_OP_ORDER_OUTPUT_REF_META = "set_op_order_output_ref"
+
+
 def _order_subquery_output_refs(order: exp.Order) -> set[str]:
     refs: set[str] = set()
+    for col in order.find_all(exp.Column):
+        if not col.table:
+            tagged = col.meta_get(_SET_OP_ORDER_OUTPUT_REF_META)
+            if isinstance(tagged, str):
+                refs.add(tagged)
+            elif tagged:
+                refs.add(col.name)
     for select in order.find_all(exp.Select):
         has_sources = bool(select.args.get("from_") or select.args.get("joins"))
         if not has_sources:

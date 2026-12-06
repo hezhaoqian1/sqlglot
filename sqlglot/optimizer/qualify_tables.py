@@ -82,26 +82,29 @@ def qualify_tables(
     while any([_expand_join_construct(d) for scope in scopes for d in scope.derived_tables]):
         scopes = traverse_scope(expression)
 
-    taken_aliases: set[str] = set()
-    if not canonicalize_table_aliases:
-        if not isinstance(expression, exp.Query):
-            for node in expression.walk(prune=lambda n: isinstance(n, exp.Query)):
-                if isinstance(node, exp.Table) and (alias_name := node.alias_or_name):
-                    taken_aliases.add(alias_name.lower())
-        for scope in scopes:
-            for node in itertools.chain(
-                scope.tables, scope.derived_tables, scope.udtfs, scope.pivots, scope.ctes
-            ):
-                if alias_name := node.alias_or_name:
-                    taken_aliases.add(alias_name.lower())
-                if isinstance(node, exp.UDTF) and (alias_arg := node.args.get("alias")):
-                    for col in alias_arg.columns:
-                        if col.name:
-                            taken_aliases.add(col.name.lower())
+    taken_aliases: set[str] | None = None
+    cleared_aliases: list[str] = []
 
     def _next_unique_alias() -> str:
+        nonlocal taken_aliases
         candidate = next_alias_name()
         if not canonicalize_table_aliases:
+            if taken_aliases is None:
+                taken_aliases = set(cleared_aliases)
+                if not isinstance(expression, exp.Query):
+                    for node in expression.walk(prune=lambda n: isinstance(n, exp.Query)):
+                        if isinstance(node, exp.Table) and (alias_name := node.alias_or_name):
+                            taken_aliases.add(alias_name.lower())
+                for scope in scopes:
+                    for node in itertools.chain(
+                        scope.tables, scope.derived_tables, scope.udtfs, scope.pivots, scope.ctes
+                    ):
+                        if alias_name := node.alias_or_name:
+                            taken_aliases.add(alias_name.lower())
+                        if isinstance(node, exp.UDTF) and (alias_arg := node.args.get("alias")):
+                            for col in alias_arg.columns:
+                                if col.name:
+                                    taken_aliases.add(col.name.lower())
             while candidate.lower() in taken_aliases:
                 candidate = next_alias_name()
             taken_aliases.add(candidate.lower())
@@ -231,7 +234,10 @@ def qualify_tables(
                     elif columns := table_alias.columns:
                         function_columns = columns
                     elif type(table_this) in dialect.DEFAULT_FUNCTIONS_COLUMN_NAMES:
-                        function_columns = ensure_list(source.alias_or_name)
+                        cleared_alias = source.alias_or_name
+                        if cleared_alias:
+                            cleared_aliases.append(cleared_alias.lower())
+                        function_columns = ensure_list(cleared_alias)
                         source.set("alias", None)
                         name = ""
 

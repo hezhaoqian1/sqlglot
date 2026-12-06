@@ -43,6 +43,7 @@ if t.TYPE_CHECKING:
 
 
 GROUPING_CONTAINERS = (exp.Group, exp.GroupingSets, exp.Cube, exp.Rollup, exp.Tuple, exp.Paren)
+_SET_OP_ORDER_OUTPUT_REF_META = "set_op_order_output_ref"
 _DOT_TARGET_TYPES = (
     *exp.DataType.NESTED_TYPES,
     exp.DType.JSON,
@@ -193,11 +194,17 @@ def qualify_columns(
                     scope.outer_columns = []
                 else:
                     pre_selects = scope_expression.named_selects
-                    counts = Counter(pre_selects)
+                    case_insensitive = (
+                        dialect.normalization_strategy in _CASE_INSENSITIVE_STRATEGIES
+                    )
+                    counts = Counter(s.lower() if case_insensitive else s for s in pre_selects)
                     renamed_outputs = {
                         old: new
                         for old, new in zip(pre_selects, scope.outer_columns)
-                        if old and new and old != new and counts[old] == 1
+                        if old
+                        and new
+                        and old != new
+                        and counts[old.lower() if case_insensitive else old] == 1
                     }
                     scope_renamed_outputs[id(scope)] = renamed_outputs
             qualify_outputs(scope, dialect=dialect)
@@ -219,6 +226,9 @@ def qualify_columns(
             scope, resolver, using_column_tables, renamed_outputs=renamed_outputs
         )
 
+        if isinstance(scope_expression, exp.SetOperation):
+            _tag_set_operation_order_subquery_refs(scope, schema, dialect)
+
         if dialect.ANNOTATE_ALL_SCOPES:
             annotator.annotate_scope(scope)
         elif dialect.SUPPORTS_STRUCT_STAR_EXPANSION:
@@ -234,10 +244,126 @@ _CASE_INSENSITIVE_STRATEGIES = (
 )
 
 
-def _names_match(left: str, right: str, dialect: Dialect) -> bool:
-    if dialect.NORMALIZATION_STRATEGY in _CASE_INSENSITIVE_STRATEGIES:
+def _names_match(left: str, right: str, dialect: Dialect | None = None) -> bool:
+    if dialect is not None and dialect.normalization_strategy in _CASE_INSENSITIVE_STRATEGIES:
         return left.lower() == right.lower()
     return left == right
+
+
+def _lookup_rename(name: str, renames: dict[str, str], dialect: Dialect) -> tuple[str, str] | None:
+    if name in renames:
+        return name, renames[name]
+    if dialect.normalization_strategy in _CASE_INSENSITIVE_STRATEGIES:
+        lowered = name.lower()
+        for old, new in renames.items():
+            if old.lower() == lowered:
+                return old, new
+    return None
+
+
+def _tag_set_operation_order_subquery_refs(scope: Scope, schema: Schema, dialect: Dialect) -> None:
+    query = scope.expression
+    if not isinstance(query, exp.SetOperation):
+        return
+    orders = query_orders(query)
+    if not orders:
+        return
+
+    for order in orders:
+        for col in order.find_all(exp.Column):
+            if col.meta_get(_SET_OP_ORDER_OUTPUT_REF_META):
+                col.meta.pop(_SET_OP_ORDER_OUTPUT_REF_META, None)
+
+    output_names = [name for name in query.named_selects if name]
+    if not output_names:
+        return
+
+    top_queries: list[exp.Query] = []
+    for order in orders:
+        for node in order.walk(
+            prune=lambda n: isinstance(n, exp.Query) and not isinstance(n, exp.Subquery)
+        ):
+            if isinstance(node, exp.Query) and not isinstance(node, exp.Subquery):
+                top_queries.append(node)
+
+    if not top_queries:
+        return
+
+    cte_sources = scope.cte_sources
+    resolver_cache: dict[int, Resolver] = {}
+
+    def _get_resolver(s: Scope) -> Resolver:
+        sid = id(s)
+        res = resolver_cache.get(sid)
+        if res is None:
+            res = Resolver(s, schema)
+            resolver_cache[sid] = res
+        return res
+
+    def _resolves_locally(col: exp.Column, sub_scope: Scope) -> bool:
+        cur: Scope | None = sub_scope
+        while cur is not None:
+            cur_resolver = _get_resolver(cur)
+            if any(_names_match(col.name, c, dialect) for c in cur_resolver.all_columns):
+                return True
+            if cte_sources:
+                for src_node, _ in cur.selected_sources.values():
+                    if isinstance(src_node, exp.Table) and not src_node.db and not src_node.catalog:
+                        cte_scope = cte_sources.get(src_node.name)
+                        if (
+                            cte_scope is None
+                            and dialect.normalization_strategy in _CASE_INSENSITIVE_STRATEGIES
+                        ):
+                            cte_scope = next(
+                                (
+                                    cs
+                                    for cname, cs in cte_sources.items()
+                                    if _names_match(src_node.name, cname, dialect)
+                                ),
+                                None,
+                            )
+                        if (
+                            cte_scope is not None
+                            and isinstance(cte_scope.expression, exp.Query)
+                            and any(
+                                _names_match(col.name, sel, dialect)
+                                for sel in cte_scope.expression.named_selects
+                                if sel
+                            )
+                        ):
+                            return True
+            if isinstance(cur.expression, exp.Query):
+                clause = col.find_ancestor(exp.Order, exp.Group, exp.Having, exp.Qualify, exp.Query)
+                in_alias_clause = is_in_query_order(col, cur.expression) or (
+                    clause is not None
+                    and not isinstance(clause, exp.Query)
+                    and clause.parent is cur.expression
+                )
+                if in_alias_clause and any(
+                    _names_match(col.name, sel, dialect)
+                    for sel in cur.expression.named_selects
+                    if sel
+                ):
+                    return True
+            if not cur.can_be_correlated:
+                break
+            cur = cur.parent
+        return False
+
+    for order_query in top_queries:
+        for sub_scope in traverse_scope(order_query):
+            if not isinstance(sub_scope.expression, exp.Query):
+                continue
+            sub_scope._ensure_collected()
+            for col in sub_scope._raw_columns:
+                if col.table:
+                    continue
+                matched = next(
+                    (out for out in output_names if _names_match(col.name, out, dialect)),
+                    None,
+                )
+                if matched is not None and not _resolves_locally(col, sub_scope):
+                    col.meta[_SET_OP_ORDER_OUTPUT_REF_META] = matched
 
 
 def _is_in_nested_query(node: exp.Expr, stop: exp.Expr) -> bool:
@@ -276,11 +402,12 @@ def _has_unsafe_order_by_subquery_rename(
         return False
 
     pre_selects = query.named_selects
-    counts = Counter(pre_selects)
+    case_insensitive = dialect.normalization_strategy in _CASE_INSENSITIVE_STRATEGIES
+    counts = Counter(s.lower() if case_insensitive else s for s in pre_selects)
     renames = {
         old: new
         for old, new in zip(pre_selects, scope.outer_columns)
-        if old and new and old != new and counts[old] == 1
+        if old and new and old != new and counts[old.lower() if case_insensitive else old] == 1
     }
 
     if isinstance(query, exp.SetOperation):
@@ -319,9 +446,10 @@ def _has_unsafe_order_by_subquery_rename(
         return False
 
     order_subq_cols = [
-        col
+        (col, matched)
         for col in scope.unqualified_columns
-        if col.name in renames and _is_in_query_order_subquery(col, query, orders)
+        if (matched := _lookup_rename(col.name, renames, dialect)) is not None
+        and _is_in_query_order_subquery(col, query, orders)
     ]
     if not order_subq_cols:
         return False
@@ -330,8 +458,7 @@ def _has_unsafe_order_by_subquery_rename(
     tables_as_cols = bool(dialect.TABLES_REFERENCEABLE_AS_COLUMNS)
     column_scope_map = _build_column_scope_map(scope)
 
-    for col in order_subq_cols:
-        new_name = renames[col.name]
+    for col, (old_name, new_name) in order_subq_cols:
         if (
             resolver.has_unknown_sources
             or any(_names_match(c, new_name, dialect) for c in resolver.all_columns)
@@ -341,7 +468,8 @@ def _has_unsafe_order_by_subquery_rename(
             )
             or sum(1 for c in scope.outer_columns if c and _names_match(c, new_name, dialect)) > 1
             or any(
-                other != col.name and _names_match(other, new_name, dialect)
+                not _names_match(other, old_name, dialect)
+                and _names_match(other, new_name, dialect)
                 for other in existing_outputs
             )
         ):
@@ -376,15 +504,42 @@ def _is_valid_shadowed_outer(column: exp.Column, scope: Scope) -> bool:
     )
 
 
-def _is_valid_order_by_alias(column: exp.Column, scope: Scope) -> bool:
+def _is_inner_order_by_alias(
+    column: exp.Column, stop_expr: exp.Expr, dialect: Dialect | None = None
+) -> bool:
     if column.table:
         return False
+    cur: exp.Expr | None = column.parent
+    while cur is not None and cur is not stop_expr:
+        if (
+            isinstance(cur, exp.Query)
+            and is_in_query_order(column, cur)
+            and any(_names_match(column.name, sel, dialect) for sel in cur.named_selects if sel)
+        ):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _is_valid_order_by_alias(
+    column: exp.Column, scope: Scope, dialect: Dialect | None = None
+) -> bool:
+    if column.table:
+        return False
+    if id(column) not in scope.column_index and _is_inner_order_by_alias(
+        column, scope.expression, dialect
+    ):
+        return True
     cur: Scope | None = scope
     while cur is not None:
         if (
             isinstance(cur.expression, exp.Query)
             and is_in_query_order(column, cur.expression)
-            and column.name in cur.expression.named_selects
+            and any(
+                _names_match(column.name, sel, dialect)
+                for sel in cur.expression.named_selects
+                if sel
+            )
         ):
             return True
         if not cur.can_be_correlated:
@@ -393,20 +548,25 @@ def _is_valid_order_by_alias(column: exp.Column, scope: Scope) -> bool:
     return False
 
 
-def validate_qualify_columns(expression: E, sql: str | None = None) -> E:
+def validate_qualify_columns(
+    expression: E, sql: str | None = None, dialect: DialectType = None
+) -> E:
     """Raise an `OptimizeError` if any columns aren't qualified"""
+    resolved_dialect = Dialect.get_or_raise(dialect) if dialect is not None else None
     all_unqualified_columns = []
     for scope in traverse_scope(expression):
         if isinstance(scope.expression, exp.Select):
             unqualified_columns = [
                 c
                 for c in scope.unqualified_columns
-                if not _is_valid_shadowed_outer(c, scope) and not _is_valid_order_by_alias(c, scope)
+                if not _is_valid_shadowed_outer(c, scope)
+                and not _is_valid_order_by_alias(c, scope, resolved_dialect)
             ]
             external_columns = [
                 c
                 for c in scope.external_columns
-                if not _is_valid_shadowed_outer(c, scope) and not _is_valid_order_by_alias(c, scope)
+                if not _is_valid_shadowed_outer(c, scope)
+                and not _is_valid_order_by_alias(c, scope, resolved_dialect)
             ]
 
             if external_columns and not scope.is_correlated_subquery and not scope.pivots:
@@ -1145,8 +1305,13 @@ def _expand_order_by_and_distinct_on(
                     else find_all_in_scope(original, exp.Column)
                 )
                 for col in cols:
-                    if col.table or not (new_name := renamed_outputs.get(col.name)):
+                    if (
+                        col.table
+                        or (matched := _lookup_rename(col.name, renamed_outputs, resolver.dialect))
+                        is None
+                    ):
                         continue
+                    new_name = matched[1]
                     in_order_subquery = modifier_key == "order" and _is_in_nested_query(
                         col, original
                     )
@@ -2529,6 +2694,11 @@ def _qualify_columns(
             if column.meta_get(SHADOWED_OUTER_META):
                 continue
 
+            if id(column) not in scope.column_index and _is_inner_order_by_alias(
+                column, scope.expression, resolver.dialect
+            ):
+                continue
+
             if scope.pivots and not column.find_ancestor(exp.Pivot):
                 if resolver.dialect.TABLE_ALIASES_SHADOW_COLUMN_NAMES and any(
                     pivot.alias == column_name for pivot in scope.pivots
@@ -2576,9 +2746,9 @@ def _qualify_columns(
                     column.set("table", table)
             elif scope.can_be_correlated and has_unknown:
                 raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
-            elif _is_valid_order_by_alias(column, scope) and _has_visible_source_column(
-                column, scope, resolver, lateral_sources
-            ):
+            elif _is_valid_order_by_alias(
+                column, scope, resolver.dialect
+            ) and _has_visible_source_column(column, scope, resolver, lateral_sources):
                 raise OptimizeError(f"Ambiguous column: {column_name}")
             elif (
                 resolver.dialect.TABLES_REFERENCEABLE_AS_COLUMNS
@@ -3052,7 +3222,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
         return any(
             not c.table
             and _names_match(c.name, candidate, dialect)
-            and _is_valid_order_by_alias(c, scope)
+            and _is_valid_order_by_alias(c, scope, dialect)
             for c in scope.columns
         )
 
@@ -3066,7 +3236,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
             if not selection.output_name:
                 subq_alias = (
                     _next_synthetic_alias(i)
-                    if scope.is_subquery
+                    if scope.can_be_correlated
                     and not aliased_column
                     and _conflicts_with_order_alias(f"_col_{i}")
                     else f"_col_{i}"
@@ -3086,7 +3256,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
             if (
                 isinstance(unwrapped, exp.Column)
                 and not unwrapped.table
-                and _is_valid_order_by_alias(unwrapped, scope)
+                and _is_valid_order_by_alias(unwrapped, scope, dialect)
             ):
                 # Self-aliasing an outer ORDER BY projection alias (`SELECT x AS x`) triggers a
                 # circular-alias binder error in DuckDB. Use a distinct synthetic alias for scalar
@@ -3103,7 +3273,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
             if not default_alias:
                 default_alias = (
                     _next_synthetic_alias(i)
-                    if scope.is_subquery
+                    if scope.can_be_correlated
                     and not aliased_column
                     and _conflicts_with_order_alias(f"_col_{i}")
                     else f"_col_{i}"
@@ -3127,7 +3297,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
                 isinstance(selection, exp.Alias)
                 and isinstance(inner_col := selection.this.unnest(), exp.Column)
                 and not inner_col.table
-                and _is_valid_order_by_alias(inner_col, scope)
+                and _is_valid_order_by_alias(inner_col, scope, dialect)
                 and _names_match(aliased_column, inner_col.name, dialect)
             ):
                 selection = inner_col
