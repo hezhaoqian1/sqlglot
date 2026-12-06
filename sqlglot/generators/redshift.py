@@ -376,11 +376,15 @@ class RedshiftGenerator(PostgresGenerator):
         `TEXT` to `VARCHAR`.
         """
         if expression.is_type("text"):
-            expression.set("this", exp.DType.VARCHAR)
-            precision = expression.args.get("expressions")
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", exp.DType.VARCHAR)
+            precision = copied.args.get("expressions")
 
             if not precision:
-                expression.append("expressions", exp.var("MAX"))
+                copied.append("expressions", exp.var("MAX"))
+
+            expression = copied
 
         return super().datatype_sql(expression)
 

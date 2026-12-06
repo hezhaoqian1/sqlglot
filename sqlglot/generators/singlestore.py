@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import re
-import typing as t
-
 from sqlglot import exp
 from sqlglot.dialects.dialect import (
     json_extract_segments,
@@ -20,13 +17,10 @@ from sqlglot.expressions import DataType
 from sqlglot import generator
 from sqlglot.generator import unsupported_args
 from sqlglot.generators.mysql import MySQLGenerator, date_add_sql
+from sqlglot.helper import decode_unicode_escapes
 
 
 _SINGLESTORE_REGEX_METACHARS = frozenset("\\.^$*+?()[]{}|\n\r")
-
-
-def _unicode_substitute(m: re.Match[str]) -> str:
-    return chr(int(m.group(1), 16))
 
 
 class SingleStoreGenerator(MySQLGenerator):
@@ -36,8 +30,6 @@ class SingleStoreGenerator(MySQLGenerator):
     NULL_ORDERING_SUPPORTED: bool | None = True
     MATCH_AGAINST_TABLE_PREFIX: str | None = "TABLE "
     STRUCT_DELIMITER = ("(", ")")
-
-    UNICODE_SUBSTITUTE: t.ClassVar[t.Any] = staticmethod(_unicode_substitute)
 
     SUPPORTED_JSON_PATH_PARTS = {
         exp.JSONPathKey,
@@ -1840,3 +1832,10 @@ class SingleStoreGenerator(MySQLGenerator):
             exp.Right(this=this.copy(), expression=len_suffix.copy()).eq(rhs),
         )
         return self.sql(self._wrap_predicate(expression, result))
+
+    def unicodestring_sql(self, expression: exp.UnicodeString) -> str:
+        escape = expression.args.get("escape")
+        text = decode_unicode_escapes(
+            expression.name, escape.name if isinstance(escape, exp.Expr) else "\\"
+        )
+        return self.sql(exp.Literal.string(text))

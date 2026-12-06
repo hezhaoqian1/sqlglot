@@ -28,7 +28,7 @@ logger = logging.getLogger("sqlglot")
 
 _HIGH_BYTE_RE = re.compile(r"[\x80-\xff]")
 
-ESCAPED_UNICODE_RE = re.compile(r"\\(\d+)")
+ESCAPED_UNICODE_RE = re.compile(r"\\(?:\+([0-9a-fA-F]{6})|([0-9a-fA-F]{4})|(\\))")
 UNSUPPORTED_TEMPLATE = "Argument '{}' is not supported for expression '{}' when targeting {}."
 
 
@@ -1895,21 +1895,41 @@ class Generator:
         unicode_start = self.dialect.UNICODE_START
 
         if unicode_start:
-            escape_substitute = r"\\\1"
             left_quote, right_quote = unicode_start, self.dialect.UNICODE_END or ""
         else:
-            escape_substitute = r"\\u\1"
             left_quote, right_quote = self.dialect.QUOTE_START, self.dialect.QUOTE_END
 
-        if escape:
-            escape_pattern = re.compile(rf"{escape.name}(\d+)")
-            escape_sql = f" UESCAPE {self.sql(escape)}" if self.SUPPORTS_UESCAPE else ""
-        else:
-            escape_pattern = ESCAPED_UNICODE_RE
-            escape_sql = ""
+        escape_sql = f" UESCAPE {self.sql(escape)}" if escape and self.SUPPORTS_UESCAPE else ""
 
         if not unicode_start or (escape and not self.SUPPORTS_UESCAPE):
-            this = escape_pattern.sub(self.UNICODE_SUBSTITUTE or escape_substitute, this)
+            escape_char = escape.name if escape and escape.name else "\\"
+            escaped = re.escape(escape_char)
+            has_bs_escape = bool(
+                unicode_start or "\\" in self.dialect.tokenizer_class.STRING_ESCAPES
+            )
+            if escape_char != "\\" and has_bs_escape:
+                this = this.replace("\\", "\\\\")
+
+            if self.UNICODE_SUBSTITUTE:
+                escape_pattern = re.compile(rf"{escaped}([0-9a-fA-F]{{4}})")
+                this = escape_pattern.sub(self.UNICODE_SUBSTITUTE, this)
+            else:
+                escape_pattern = (
+                    ESCAPED_UNICODE_RE
+                    if escape_char == "\\"
+                    else re.compile(
+                        rf"{escaped}(?:\+([0-9a-fA-F]{{6}})|([0-9a-fA-F]{{4}})|({escaped}))"
+                    )
+                )
+
+                def _substitute(m: re.Match[str]) -> str:
+                    if m[1]:
+                        return f"\\+{m[1]}" if unicode_start else f"\\U00{m[1]}"
+                    if m[2]:
+                        return f"\\{m[2]}" if unicode_start else f"\\u{m[2]}"
+                    return "\\\\" if escape_char == "\\" and has_bs_escape else escape_char
+
+                this = escape_pattern.sub(_substitute, this)
 
         if unicode_start:
             # A Unicode literal only escapes its delimiter by doubling it; the escape character

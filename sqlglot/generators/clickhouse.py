@@ -545,9 +545,13 @@ class ClickHouseGenerator(generator.Generator):
         limit = expression.args.get("limit")
         if isinstance(limit, exp.Fetch) and not expression.args.get("order"):
             count = limit.args.get("count")
-            expression.set(
-                "limit", exp.Limit(expression=count if count is not None else exp.Literal.number(1))
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set(
+                "limit",
+                exp.Limit(expression=count.copy() if count is not None else exp.Literal.number(1)),
             )
+            expression = copied
         return super().select_sql(expression)
 
     def offset_sql(self, expression: exp.Offset) -> str:
@@ -591,7 +595,10 @@ class ClickHouseGenerator(generator.Generator):
         dtype = expression.to
         if not dtype.is_type(*self.NON_NULLABLE_TYPES, check_nullable=True):
             # Casting x into Nullable(T) appears to behave similarly to TRY_CAST(x AS T)
-            dtype.set("nullable", True)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.to.set("nullable", True)
+            expression = copied
 
         return super().cast_sql(expression)
 
@@ -764,9 +771,15 @@ class ClickHouseGenerator(generator.Generator):
         if isinstance(query, exp.Query):
             comment_prop = expression.find(exp.SchemaCommentProperty)
             if comment_prop:
-                comment_prop.pop()
+                copied = expression.copy()
+                copied.parent = expression.parent
+                comment_prop = copied.find(exp.SchemaCommentProperty)
+                if comment_prop:
+                    comment_prop.pop()
+                query = copied.expression
                 if not isinstance(query, exp.Subquery):
-                    query.replace(exp.paren(query))
+                    copied.set("expression", exp.paren(query, copy=False))
+                expression = copied
         else:
             comment_prop = None
 
@@ -831,7 +844,10 @@ class ClickHouseGenerator(generator.Generator):
                 # let `GLOBAL IN` child interpose `NOT`
                 return self.sql(expression, "this")
 
-            expression.set("this", exp.paren(expression.this, copy=False))
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", exp.paren(copied.this, copy=False))
+            expression = copied
 
         return super().not_sql(expression)
 
