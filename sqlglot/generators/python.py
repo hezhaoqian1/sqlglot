@@ -143,24 +143,73 @@ def _if_sql(self: generator.Generator, e: exp.If) -> str:
     return f"IF({self.sql(e, 'this')}, lambda: {self.sql(e, 'true')}, lambda: {false_sql})"
 
 
-def _filter_sql(self: generator.Generator, e: exp.Filter) -> str:
-    agg = e.this.unnest()
+def _unwrap_null_handling(node: exp.Expr | None) -> tuple[exp.Expr | None, bool | None]:
+    mode: bool | None = None
+    while isinstance(node, (exp.IgnoreNulls, exp.RespectNulls)):
+        if mode is None:
+            mode = isinstance(node, exp.IgnoreNulls)
+        node = node.this
+        if node is not None:
+            node = node.unnest()
+    return node, mode
+
+
+def _filter_none_gen(arg_sql: str) -> str:
+    return f"(_v for _v in {arg_sql} if _v is not None)"
+
+
+def _distinct_agg_arg_sql(
+    self: generator.Generator,
+    target: exp.Distinct,
+    *,
+    cond_sql: str | None = None,
+    override_ignore: bool | None = None,
+    inner_mode: bool | None = None,
+) -> str:
+    if len(target.expressions) == 1:
+        elem, elem_mode = _unwrap_null_handling(target.expressions[0])
+        if inner_mode is None:
+            inner_mode = elem_mode
+        effective_ignore = override_ignore if override_ignore is not None else bool(inner_mode)
+        elem_sql = self.sql(elem) if elem is not None else "None"
+        base_sql = f"FILTERAGG({elem_sql}, {cond_sql})" if cond_sql is not None else elem_sql
+        if effective_ignore and elem is not None and not isinstance(elem, exp.Star):
+            base_sql = _filter_none_gen(base_sql)
+        return f"DISTINCT({base_sql})"
+
+    parts = []
+    for expr in target.expressions:
+        elem, _ = _unwrap_null_handling(expr)
+        elem_sql = self.sql(elem) if elem is not None else "None"
+        parts.append(f"FILTERAGG({elem_sql}, {cond_sql})" if cond_sql is not None else elem_sql)
+    return f"DISTINCT(ZIPNOTNULL({', '.join(parts)}))"
+
+
+def _filter_sql(self: generator.Generator, e: exp.Filter, null_mode: bool | None = None) -> str:
+    if e.this is None:
+        return _rename(self, e)
+
+    agg, outer_mode = _unwrap_null_handling(e.this.unnest())
     where = e.expression
     if not isinstance(agg, exp.AggFunc) or not isinstance(where, exp.Where):
         return _rename(self, e)
 
     cond_sql = self.sql(where, "this")
-    target = agg.this
+    override_ignore = null_mode if null_mode is not None else outer_mode
+    target, inner_mode = _unwrap_null_handling(agg.this)
     if isinstance(target, exp.Distinct):
-        if len(target.expressions) == 1:
-            arg_sql = f"DISTINCT(FILTERAGG({self.sql(target.expressions[0])}, {cond_sql}))"
-        else:
-            filtered = ", ".join(
-                f"FILTERAGG({self.sql(expr)}, {cond_sql})" for expr in target.expressions
-            )
-            arg_sql = f"DISTINCT(ZIPNOTNULL({filtered}))"
+        arg_sql = _distinct_agg_arg_sql(
+            self,
+            target,
+            cond_sql=cond_sql,
+            override_ignore=override_ignore,
+            inner_mode=inner_mode,
+        )
     elif target is not None:
+        effective_ignore = override_ignore if override_ignore is not None else bool(inner_mode)
         arg_sql = f"FILTERAGG({self.sql(target)}, {cond_sql})"
+        if effective_ignore and not isinstance(target, exp.Star):
+            arg_sql = _filter_none_gen(arg_sql)
     else:
         arg_sql = f"FILTERAGG(None, {cond_sql})"
 
@@ -248,6 +297,50 @@ class PythonGenerator(generator.Generator):
         exp.Star: lambda *_: "1",
         exp.Struct: _struct_sql,
     }
+
+    def _null_handling_sql(
+        self, expression: exp.IgnoreNulls | exp.RespectNulls, ignore: bool
+    ) -> str:
+        if expression.this is None:
+            return "None"
+        inner, _ = _unwrap_null_handling(expression.this.unnest())
+        if inner is None:
+            return "None"
+        if isinstance(inner, exp.Filter):
+            return _filter_sql(self, inner, null_mode=ignore)
+        if isinstance(inner, exp.AggFunc):
+            extra = [self.sql(arg) for arg in inner.expressions]
+            if inner.this is None:
+                return self.sql(inner)
+            target, _ = _unwrap_null_handling(inner.this)
+            if target is None:
+                return f"{inner.key.upper()}({', '.join(extra)})"
+            if isinstance(target, exp.Distinct):
+                arg_sql = _distinct_agg_arg_sql(self, target, override_ignore=ignore)
+            else:
+                arg_sql = self.sql(target)
+                if ignore and not isinstance(target, exp.Star):
+                    arg_sql = _filter_none_gen(arg_sql)
+            args = ", ".join([arg_sql, *extra])
+            return f"{inner.key.upper()}({args})"
+        sql = self.sql(inner)
+        parent = expression.parent
+        if (
+            ignore
+            and not isinstance(inner, exp.Star)
+            and (
+                (isinstance(parent, exp.AggFunc) and expression.arg_key == "this")
+                or (isinstance(parent, exp.Distinct) and len(parent.expressions) == 1)
+            )
+        ):
+            return _filter_none_gen(sql)
+        return sql
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        return self._null_handling_sql(expression, ignore=True)
+
+    def respectnulls_sql(self, expression: exp.RespectNulls) -> str:
+        return self._null_handling_sql(expression, ignore=False)
 
     def slice_sql(self, expression: exp.Slice) -> str:
         step = self.sql(expression, "step")

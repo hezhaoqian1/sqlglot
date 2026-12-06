@@ -7375,17 +7375,25 @@ class Parser:
         while (token_type := self._curr.token_type) in bitwise_fast:
             if token_type in self.BITWISE:
                 self._advance()
+                comments = self._prev_comments
+                if comments:
+                    self._prev_comments = []
                 this = self.expression(
-                    self.BITWISE[token_type](this=this, expression=self._parse_term())
+                    self.BITWISE[token_type](this=this, expression=self._parse_term()),
+                    comments=comments,
                 )
             elif token_type == TokenType.DPIPE and self.dialect.DPIPE_IS_STRING_CONCAT:
                 self._advance()
+                comments = self._prev_comments
+                if comments:
+                    self._prev_comments = []
                 this = self.expression(
                     exp.DPipe(
                         this=this,
                         expression=self._parse_term(),
                         safe=not self.dialect.STRICT_STRING_CONCAT,
-                    )
+                    ),
+                    comments=comments,
                 )
             elif token_type == TokenType.DQMARK:
                 self._advance()

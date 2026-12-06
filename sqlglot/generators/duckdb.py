@@ -1304,6 +1304,37 @@ def _anyvalue_sql(self: DuckDBGenerator, expression: exp.AnyValue) -> str:
     return self.function_fallback_sql(expression)
 
 
+def _coerce_bitwise_agg_arg(self: DuckDBGenerator, arg: exp.Expr) -> exp.Expr:
+    if isinstance(arg, exp.Distinct):
+        copied = arg.copy()
+        copied.set(
+            "expressions",
+            [_coerce_bitwise_agg_arg(self, expr) for expr in copied.expressions],
+        )
+        return copied
+    if isinstance(arg, (exp.Order, exp.IgnoreNulls, exp.RespectNulls)):
+        copied_mod = arg.copy()
+        if copied_mod.this is not None:
+            copied_mod.set("this", _coerce_bitwise_agg_arg(self, copied_mod.this))
+        return copied_mod
+
+    typed = arg
+    if not typed.type:
+        from sqlglot.optimizer.annotate_types import annotate_types
+
+        typed = annotate_types(arg.copy(), dialect=self.dialect)
+
+    if typed.is_type(*exp.DataType.REAL_TYPES, *exp.DataType.TEXT_TYPES):
+        coerced: exp.Expr = arg.copy()
+        if typed.is_type(*exp.DataType.FLOAT_TYPES):
+            # float types need to be rounded first due to precision loss
+            coerced = exp.func("ROUND", coerced)
+
+        return exp.cast(coerced, exp.DType.INT)
+
+    return arg
+
+
 def _bitwise_agg_sql(
     self: DuckDBGenerator,
     expression: exp.BitwiseOrAgg | exp.BitwiseAndAgg | exp.BitwiseXorAgg,
@@ -1321,20 +1352,10 @@ def _bitwise_agg_sql(
         func_name = "BIT_XOR"
 
     arg = expression.this
+    if arg is None:
+        return self.func(func_name)
 
-    if not arg.type:
-        from sqlglot.optimizer.annotate_types import annotate_types
-
-        arg = annotate_types(arg, dialect=self.dialect)
-
-    if arg.is_type(*exp.DataType.REAL_TYPES, *exp.DataType.TEXT_TYPES):
-        if arg.is_type(*exp.DataType.FLOAT_TYPES):
-            # float types need to be rounded first due to precision loss
-            arg = exp.func("ROUND", arg)
-
-        arg = exp.cast(arg, exp.DType.INT)
-
-    return self.func(func_name, arg)
+    return self.func(func_name, _coerce_bitwise_agg_arg(self, arg))
 
 
 def _literal_sql_with_ws_chr(self: DuckDBGenerator, literal: str) -> str:

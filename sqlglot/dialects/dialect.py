@@ -1627,11 +1627,20 @@ def arrow_json_extract_sql(
     op: str | None = None,
 ) -> str:
     this = expression.this
-    if self.JSON_TYPE_REQUIRED_FOR_EXTRACTION and isinstance(this, exp.Literal) and this.is_string:
-        this.replace(exp.cast(this, exp.DType.JSON))
-
-    if isinstance(expression.expression, WRAPPED_JSON_PATH_EXPRESSIONS):
-        expression.set("expression", exp.paren(expression.expression, copy=False))
+    needs_json_cast = (
+        self.JSON_TYPE_REQUIRED_FOR_EXTRACTION and isinstance(this, exp.Literal) and this.is_string
+    )
+    needs_path_paren = isinstance(expression.expression, WRAPPED_JSON_PATH_EXPRESSIONS)
+    if needs_json_cast or needs_path_paren:
+        copied = expression.copy()
+        if needs_json_cast and copied.this is not None:
+            copied.set("this", exp.cast(copied.this, exp.DType.JSON, copy=False))
+        if needs_path_paren and copied.expression is not None:
+            copied.set("expression", exp.paren(copied.expression, copy=False))
+        copied.parent = expression.parent
+        copied.arg_key = expression.arg_key
+        copied.index = expression.index
+        expression = copied
 
     op = op or ("->" if isinstance(expression, exp.JSONExtract) else "->>")
     return self.binary(expression, op)
@@ -1657,8 +1666,10 @@ def inline_array_unless_query(self: Generator, expression: exp.Expr) -> str:
 def no_ilike_sql(self: Generator, expression: exp.ILike) -> str:
     return self.like_sql(
         exp.Like(
-            this=exp.Lower(this=expression.this),
-            expression=exp.Lower(this=expression.expression),
+            this=exp.Lower(this=expression.this.copy() if expression.this is not None else None),
+            expression=exp.Lower(
+                this=expression.expression.copy() if expression.expression is not None else None
+            ),
             negate=expression.args.get("negate"),
         )
     )
@@ -1672,6 +1683,7 @@ def no_paren_current_date_sql(self: Generator, expression: exp.CurrentDate) -> s
 def no_recursive_cte_sql(self: Generator, expression: exp.With) -> str:
     if expression.args.get("recursive"):
         self.unsupported("Recursive CTEs are unsupported")
+        expression = expression.copy()
         expression.set("recursive", False)
     return self.with_sql(expression)
 
@@ -3279,15 +3291,18 @@ def arg_max_or_min_no_count(name: str) -> t.Callable[[Generator, exp.ArgMax | ex
 
 
 def ts_or_ds_add_cast(expression: exp.TsOrDsAdd) -> exp.TsOrDsAdd:
-    this = expression.this.copy()
+    expression = expression.copy()
+    this = expression.this
+    if this is None:
+        return expression
 
     return_type = expression.return_type
     if return_type.is_type(exp.DType.DATE):
         # If we need to cast to a DATE, we cast to TIMESTAMP first to make sure we
         # can truncate timestamp strings, because some dialects can't cast them to DATE
-        this = exp.cast(this, exp.DType.TIMESTAMP)
+        this = exp.cast(this, exp.DType.TIMESTAMP, copy=False)
 
-    expression.this.replace(exp.cast(this, return_type))
+    expression.set("this", exp.cast(this, return_type, copy=False))
     return expression
 
 
@@ -3296,14 +3311,24 @@ def remove_ts_or_ds_to_date(
     args: tuple[str, ...] = ("this",),
 ) -> t.Callable[[Generator, F], str]:
     def func(self: Generator, expression: F) -> str:
+        copied: F | None = None
         for arg_key in args:
             arg = expression.args.get(arg_key)
             if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
                 "format"
             ):
-                expression.set(arg_key, arg.this)
+                if copied is None:
+                    copied = expression.copy()
+                copied.set(arg_key, copied.args[arg_key].this)
 
-        return to_sql(self, expression) if to_sql else self.function_fallback_sql(expression)
+        if copied is not None:
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            target = copied
+        else:
+            target = expression
+        return to_sql(self, target) if to_sql else self.function_fallback_sql(target)
 
     return func
 
@@ -3558,10 +3583,11 @@ def no_last_day_sql(self: Generator, expression: exp.LastDay) -> str:
 
 def merge_without_target_sql(self: Generator, expression: exp.Merge) -> str:
     """Remove table refs from columns in when statements."""
+    expression = expression.copy()
     alias = expression.this.args.get("alias")
 
     def normalize(identifier: exp.Identifier | None) -> str | None:
-        return self.dialect.normalize_identifier(identifier).name if identifier else None
+        return self.dialect.normalize_identifier(identifier.copy()).name if identifier else None
 
     targets = {normalize(expression.this.this)}
 
