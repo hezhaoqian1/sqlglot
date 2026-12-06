@@ -22,7 +22,12 @@ _DERIVED_TABLE_PRESERVED_ARGS = frozenset(("this", "alias", "joins"))
 
 
 def _is_non_deduplicable_root_cte(cte: exp.CTE, recursive: bool) -> bool:
-    if cte.args.get("scalar") or cte.args.get("key_expressions") or not cte.this:
+    if (
+        cte.args.get("scalar")
+        or cte.args.get("key_expressions")
+        or cte.args.get("materialized") is not None
+        or not cte.this
+    ):
         return True
     if not recursive:
         return False
@@ -412,8 +417,13 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
     while parent is not None:
         if parent.is_cte:
             cte = _find_cte(parent.expression)
-            if cte and isinstance(cte.parent, exp.With) and cte.parent.args.get("recursive"):
-                blocked_names.add(cte.alias)
+            if (
+                cte
+                and cte.alias
+                and isinstance(cte.parent, exp.With)
+                and cte.parent.args.get("recursive")
+            ):
+                blocked_names.add(cte.alias.lower())
         if local_blocked := unhoisted_ctes.get(id(parent)):
             blocked_names.update(local_blocked)
         parent = parent.parent
@@ -422,7 +432,7 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
         return False
 
     return any(
-        not table.db and table.name in blocked_names
+        not table.db and table.name.lower() in blocked_names
         for table in scope.expression.find_all(exp.Table)
     )
 
@@ -441,14 +451,14 @@ def _eliminate(
 
     if scope.is_cte:
         cte = _find_cte(scope.expression)
-        is_recursive_cte = (
-            cte is not None
-            and isinstance(cte.parent, exp.With)
-            and bool(cte.parent.args.get("recursive"))
+        is_non_hoistable_cte = cte is not None and (
+            bool(cte.args.get("scalar"))
+            or bool(cte.args.get("key_expressions"))
+            or (isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")))
         )
-        if is_recursive_cte or _cannot_hoist(scope, root, unhoisted_ctes):
+        if is_non_hoistable_cte or _cannot_hoist(scope, root, unhoisted_ctes):
             if scope.parent and cte and cte.alias:
-                unhoisted_ctes[id(scope.parent)].add(cte.alias)
+                unhoisted_ctes[id(scope.parent)].add(cte.alias.lower())
             return None
         return _eliminate_cte(scope, existing_ctes, taken)
 
@@ -544,7 +554,10 @@ def _new_cte(
     cte_expr = cte_node.this if cte_node else scope.expression
     cte_alias = cte_node.args.get("alias") if cte_node else None
     has_alias_columns = isinstance(cte_alias, exp.TableAlias) and bool(cte_alias.columns)
-    deduplicable = not has_alias_columns and _is_deduplicable_cte(cte_expr)
+    has_materialized_hint = bool(cte_node and cte_node.args.get("materialized") is not None)
+    deduplicable = (
+        not has_alias_columns and not has_materialized_hint and _is_deduplicable_cte(cte_expr)
+    )
     duplicate_cte_alias = existing_ctes.get(cte_expr) if deduplicable else None
     name = parent.alias if parent else ""
 
