@@ -24,10 +24,6 @@ class Table:
 
     def add_columns(self, *columns: str) -> None:
         self.columns += columns
-        if self.column_range:
-            self.column_range = range(
-                self.column_range.start, self.column_range.stop + len(columns)
-            )
         self.reader = RowReader(self.columns, self.column_range)
 
     def append(self, row: t.Any) -> None:
@@ -58,7 +54,7 @@ class Table:
         columns = tuple(
             column
             for i, column in enumerate(self.columns)
-            if not self.column_range or i in self.column_range
+            if self.column_range is None or i in self.column_range
         )
         widths = {column: len(column) for column in columns}
         lines = [" ".join(column for column in columns)]
@@ -105,7 +101,11 @@ class RangeReader:
 class RowReader:
     def __init__(self, columns=None, column_range=None):
         self.columns = (
-            {column: i for i, column in enumerate(columns) if not column_range or i in column_range}
+            {
+                column: i
+                for i, column in enumerate(columns)
+                if column_range is None or i in column_range
+            }
             if columns is not None
             else {}
         )
