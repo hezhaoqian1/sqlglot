@@ -308,6 +308,153 @@ def _is_interval(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.Interval) and extract_interval(expression) is not None
 
 
+def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> exp.DataType | None:
+    unwrapped = arg.unnest()
+    if isinstance(unwrapped, exp.Null):
+        return None
+
+    dtype = arg.type
+    if dtype is not None and not dtype.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
+        return dtype
+
+    negated = False
+    while isinstance(unwrapped, (exp.Neg, exp.Pos)):
+        if isinstance(unwrapped, exp.Neg):
+            negated = not negated
+        if unwrapped.this is None:
+            return None
+        unwrapped = unwrapped.this.unnest()
+
+    if isinstance(unwrapped, exp.Boolean):
+        return exp.DataType.build(exp.DType.BOOLEAN)
+    if isinstance(unwrapped, exp.Literal):
+        if unwrapped.is_string:
+            return exp.DataType.build(exp.DType.VARCHAR)
+        if unwrapped.is_int:
+            val = unwrapped.to_py()
+            if isinstance(val, int):
+                if negated:
+                    val = -val
+                return exp.DataType.build(dialect.integer_type_for_value(val))
+        if unwrapped.is_number:
+            return exp.DataType.build(dialect.decimal_literal_type(unwrapped.this))
+    if isinstance(unwrapped, (exp.Cast, exp.TryCast)):
+        if not unwrapped.to.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
+            return unwrapped.to
+        return None
+    if _is_date_literal(unwrapped):
+        return exp.DataType.build(exp.DType.DATE)
+    return None
+
+
+def _type_dominates(
+    kept: exp.DataType,
+    dropped: exp.DataType,
+    coerces_to: dict[exp.DType, set[exp.DType]],
+) -> bool:
+    if kept == dropped:
+        return True
+    if (
+        kept.expressions
+        or dropped.expressions
+        or kept.args.get("nested")
+        or dropped.args.get("nested")
+        or kept.is_type(*exp.DataType.NESTED_TYPES)
+        or dropped.is_type(*exp.DataType.NESTED_TYPES)
+    ):
+        return False
+    return kept.this == dropped.this or kept.this in coerces_to.get(dropped.this, ())
+
+
+def _coalesce_types_compatible(
+    kept_args: t.Sequence[exp.Expr],
+    dropped_args: t.Sequence[exp.Expr],
+    dialect: Dialect,
+    *,
+    other: exp.Expr | None = None,
+) -> bool:
+    kept_types: list[exp.DataType] = []
+    dropped_types: list[exp.DataType] = []
+    has_unknown_kept = False
+    has_unknown_dropped = False
+
+    for arg in kept_args:
+        if isinstance(arg.unnest(), exp.Null):
+            continue
+        if (kt := _coalesce_arg_type(arg, dialect)) is not None:
+            kept_types.append(kt)
+        else:
+            has_unknown_kept = True
+
+    for arg in dropped_args:
+        unwrapped = arg.unnest()
+        if isinstance(unwrapped, exp.Null):
+            continue
+        if (dt := _coalesce_arg_type(arg, dialect)) is not None:
+            dropped_types.append(dt)
+        elif not isinstance(unwrapped, exp.Column):
+            return False
+        else:
+            has_unknown_dropped = True
+
+    coerces_to = dialect.COERCES_TO or TypeAnnotator.COERCES_TO
+    other_type = _coalesce_arg_type(other, dialect) if other is not None else None
+
+    if has_unknown_dropped:
+        if any(kt.is_type(*exp.DataType.TEXT_TYPES) for kt in kept_types):
+            return False
+        if other_type is not None:
+            check_types = kept_types or dropped_types[:1]
+            if any(
+                not (
+                    _type_dominates(t1, other_type, coerces_to)
+                    or _type_dominates(other_type, t1, coerces_to)
+                )
+                for t1 in check_types
+            ):
+                return False
+
+    if not dropped_types:
+        return True
+
+    if has_unknown_kept:
+        if any(dt.is_type(*exp.DataType.TEXT_TYPES) for dt in dropped_types):
+            return False
+        if other_type is not None:
+            arg_type = _coalesce_arg_type(dropped_args[0], dialect)
+            if arg_type is not None and not (
+                _type_dominates(arg_type, other_type, coerces_to)
+                or _type_dominates(other_type, arg_type, coerces_to)
+            ):
+                return False
+
+    all_types = [*kept_types, *dropped_types]
+    for i, t1 in enumerate(all_types):
+        for t2 in all_types[i + 1 :]:
+            if not (_type_dominates(t1, t2, coerces_to) or _type_dominates(t2, t1, coerces_to)):
+                return False
+
+    if kept_types:
+        if not all(
+            any(_type_dominates(kt, dt, coerces_to) for kt in kept_types) for dt in dropped_types
+        ):
+            return False
+        if other_type is not None:
+            arg_type = _coalesce_arg_type(dropped_args[0], dialect)
+            if (
+                arg_type is not None
+                and not (
+                    _type_dominates(arg_type, other_type, coerces_to)
+                    or _type_dominates(other_type, arg_type, coerces_to)
+                )
+                and not all(_type_dominates(arg_type, kt, coerces_to) for kt in kept_types)
+            ):
+                return False
+        return True
+
+    return all(_type_dominates(dropped_types[0], dt, coerces_to) for dt in dropped_types[1:])
+
+
 def _is_nonnull_constant(expression: exp.Expr) -> bool:
     return isinstance(expression, exp.NONNULL_CONSTANTS) or _is_date_literal(expression)
 
@@ -1952,6 +2099,19 @@ class Simplifier:
                     )
                 ):
                     return expression
+                parent_other = (
+                    expression.parent.right
+                    if isinstance(expression.parent, self.COMPARISONS)
+                    and expression is expression.parent.left
+                    else expression.parent.left
+                    if isinstance(expression.parent, self.COMPARISONS)
+                    and expression is expression.parent.right
+                    else None
+                )
+                if not _coalesce_types_compatible(
+                    (expression.this,), expression.expressions, self.dialect, other=parent_other
+                ):
+                    return expression
                 if any(_has_row_cardinality_func(arg) for arg in expression.expressions):
                     return expression
                 return expression.this
@@ -2007,6 +2167,11 @@ class Simplifier:
                 for e in remaining_args
             ):
                 return expression
+
+        if not _coalesce_types_compatible(
+            remaining_args, (arg, *trailing_args), self.dialect, other=other
+        ):
+            return expression
 
         if (
             not leading_args
