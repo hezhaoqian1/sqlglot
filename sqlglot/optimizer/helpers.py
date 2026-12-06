@@ -4,6 +4,7 @@ import itertools
 import typing as t
 
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect, DialectType
 from sqlglot.optimizer.scope import (
     Scope,
     build_scope,
@@ -166,20 +167,36 @@ def unqualified_having_or_qualify_columns(scope: Scope) -> list[exp.Column]:
     return cols
 
 
-def has_unqualified_correlated_column(scope: Scope, *, include_self: bool = True) -> bool:
+def has_unqualified_correlated_column(
+    scope: Scope, *, include_self: bool = True, assume_correlated: bool = False
+) -> bool:
     for cur in scope.traverse():
         if cur is scope:
             if not include_self:
                 continue
-        elif not cur.can_be_correlated:
+        elif not assume_correlated and not cur.can_be_correlated:
             continue
 
+        cols = (
+            cur.columns if assume_correlated and not cur.can_be_correlated else cur.external_columns
+        )
         if (
-            any(not col.table for col in cur.external_columns)
+            any(not col.table for col in cols)
             or bool(unqualified_tvf_columns(cur))
             or bool(unqualified_having_or_qualify_columns(cur))
         ):
             return True
+
+        if isinstance(cur.expression, exp.SetOperation):
+            branch_exprs = {id(child.expression) for child in cur.set_operation_scopes}
+            for subq in cur.subqueries:
+                subq_expr = subq.unnest()
+                if id(subq_expr) not in branch_exprs:
+                    nested_scope = build_scope(subq_expr)
+                    if nested_scope and has_unqualified_correlated_column(
+                        nested_scope, assume_correlated=True
+                    ):
+                        return True
     return False
 
 
@@ -199,7 +216,9 @@ def has_unqualified_column(expression: exp.Expr | None) -> bool:
             subqueries.append(node)
     for subquery in subqueries:
         subquery_scope = build_scope(subquery)
-        if subquery_scope and has_unqualified_correlated_column(subquery_scope):
+        if subquery_scope and has_unqualified_correlated_column(
+            subquery_scope, assume_correlated=True
+        ):
             return True
     return False
 
@@ -369,3 +388,9 @@ def is_materialized_cte(scope: Scope) -> bool:
     while isinstance(parent, exp.Subquery):
         parent = parent.parent
     return isinstance(parent, exp.CTE) and parent.args.get("materialized") is True
+
+
+def is_implicit_lateral_dialect(dialect: DialectType) -> bool:
+    if not dialect:
+        return False
+    return any(cls.__name__ == "DuckDB" for cls in type(Dialect.get_or_raise(dialect)).__mro__)

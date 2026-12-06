@@ -21,6 +21,7 @@ from sqlglot.optimizer.helpers import (
     enclosing_semi_join,
     is_comma_join,
     is_implicit_group_by_all,
+    is_implicit_lateral_dialect,
     is_lambda_param,
 )
 from sqlglot.optimizer.resolver import Resolver
@@ -2026,9 +2027,8 @@ def _convert_columns_to_dots(
             root_name = root.name if root else column_table
             if (
                 root_name in semi_or_anti_join_tables
-                and isinstance(join := column.find_ancestor(exp.Join, exp.Select), exp.Join)
-                and join.is_semi_or_anti_join
-                and (join_name := join.alias_or_name) == root_name
+                and (join_name := enclosing_semi_join(column, scope)) is not None
+                and join_name == root_name
             ):
                 source_columns = join_columns.get(join_name)
                 if source_columns is None:
@@ -2638,6 +2638,8 @@ def _qualify_columns(
             for col_id in inner.column_index:
                 udtf_column_sources[col_id] = udtf.lateral_sources
 
+    implicit_lateral = is_implicit_lateral_dialect(resolver.dialect)
+    derived_table_allowed: dict[int, frozenset[str]] | None = None
     column_scope_map: dict[int, Scope] | None = None
 
     def _is_shadowed_in_descendant(col: exp.Column, table_name: str) -> bool:
@@ -2652,8 +2654,23 @@ def _qualify_columns(
         column_table = column.table
         column_name = column.name
 
+        is_non_lateral_derived_col = False
+        if column_table and id(column) not in scope.column_index and scope.derived_table_scopes:
+            if derived_table_allowed is None:
+                derived_table_allowed = {}
+                for dts in scope.derived_table_scopes:
+                    allowed = dts._preceding_sources if implicit_lateral else frozenset()
+                    for inner in dts.traverse():
+                        for col_id in inner.column_index:
+                            derived_table_allowed[col_id] = allowed
+            allowed_sources = derived_table_allowed.get(id(column))
+            is_non_lateral_derived_col = (
+                allowed_sources is not None and column_table not in allowed_sources
+            )
+
         if (
             column_table
+            and not is_non_lateral_derived_col
             and column_table in scope.sources
             and (
                 column_table not in scope.semi_or_anti_join_tables

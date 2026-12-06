@@ -1390,11 +1390,14 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
             lateral_sources = None
-            preceding_sources = (
-                frozenset(k for k in sources if k not in semi_anti_sources)
-                if semi_anti_sources
-                else frozenset(sources)
-            )
+            if _is_in_right_or_full_join_rhs(expression, scope.expression):
+                preceding_sources = frozenset()
+            else:
+                preceding_sources = (
+                    frozenset(k for k in sources if k not in semi_anti_sources)
+                    if semi_anti_sources
+                    else frozenset(sources)
+                )
             scope_type = ScopeType.DERIVED_TABLE
             scopes = scope.derived_table_scopes
             if node is not scope.expression and (joins := node.args.get("joins")):
@@ -1749,6 +1752,20 @@ def _enclosing_semi_join(node: exp.Expr, scope_expr: exp.Expr) -> str | None:
             return parent.alias_or_name or None
         cur = parent
     return None
+
+
+def _is_in_right_or_full_join_rhs(node: exp.Expr, scope_expr: exp.Expr) -> bool:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope_expr:
+        parent = cur.parent
+        if (
+            isinstance(parent, exp.Join)
+            and cur.arg_key == "this"
+            and parent.side in ("RIGHT", "FULL")
+        ):
+            return True
+        cur = parent
+    return False
 
 
 def _get_source_alias(expression: exp.Expr) -> str:

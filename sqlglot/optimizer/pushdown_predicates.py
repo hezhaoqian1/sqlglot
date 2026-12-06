@@ -12,8 +12,11 @@ from sqlglot.optimizer.helpers import (
     enclosing_semi_join,
     has_unqualified_column,
     is_comma_join,
+    is_implicit_lateral_dialect,
     is_materialized_cte,
     projection_has_aggregate,
+    unqualified_having_or_qualify_columns,
+    unqualified_tvf_columns,
 )
 from sqlglot.optimizer.normalize import normalized
 from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope, Scope
@@ -295,6 +298,7 @@ def pushdown(
             scope_ref_count,
             source_positions=source_positions,
             join_groups=join_groups,
+            dialect=dialect,
         )
     else:
         pushdown_dnf(
@@ -303,6 +307,7 @@ def pushdown(
             scope_ref_count,
             source_positions=source_positions,
             join_groups=join_groups,
+            dialect=dialect,
         )
 
 
@@ -312,14 +317,17 @@ def pushdown_cnf(
     scope_ref_count: Mapping[int, int],
     source_positions: Mapping[str, int] | None = None,
     join_groups: _JoinGroups | None = None,
+    dialect: DialectType = None,
 ) -> None:
     """
     If the predicates are in CNF like form, we can simply replace each block in the parent.
     """
     for predicate in predicates:
-        for name, node in nodes_for_predicate(predicate, sources, scope_ref_count).items():
+        for name, node in nodes_for_predicate(
+            predicate, sources, scope_ref_count, dialect=dialect
+        ).items():
             if isinstance(node, exp.Join):
-                predicate_tables = _predicate_table_names(predicate, name)
+                predicate_tables = _predicate_table_names(predicate, name, dialect=dialect)
 
                 if source_positions is not None and _can_push_to_join(
                     name, predicate_tables, source_positions, join_groups
@@ -342,6 +350,7 @@ def pushdown_dnf(
     scope_ref_count: Mapping[int, int],
     source_positions: Mapping[str, int] | None = None,
     join_groups: _JoinGroups | None = None,
+    dialect: DialectType = None,
 ) -> None:
     """
     If the predicates are in DNF form, we can only push down conditions that are in all blocks.
@@ -354,7 +363,7 @@ def pushdown_dnf(
     pushdown_tables: set[str] = set()
 
     for i, predicate in enumerate(predicates):
-        tables = _predicate_table_names(predicate)
+        tables = _predicate_table_names(predicate, dialect=dialect)
         if i == 0:
             pushdown_tables = tables
         else:
@@ -376,6 +385,7 @@ def pushdown_dnf(
                 sources,
                 scope_ref_count,
                 allow_uncorrelated_scalar_subquery=False,
+                dialect=dialect,
             )
 
             if table not in nodes:
@@ -396,7 +406,7 @@ def pushdown_dnf(
 
         if isinstance(table_node, exp.Join):
             if source_positions is not None:
-                predicate_tables = _predicate_table_names(predicate, table)
+                predicate_tables = _predicate_table_names(predicate, table, dialect=dialect)
                 if not _can_push_to_join(table, predicate_tables, source_positions, join_groups):
                     continue
             table_node.on(predicate, copy=False)
@@ -408,7 +418,10 @@ def pushdown_dnf(
                 table_node.where(inner_predicate, copy=False)
 
 
-def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], bool]:
+def _subquery_external_refs(
+    scope: Scope, dialect: DialectType = None
+) -> tuple[list[exp.Column], set[str], bool]:
+    implicit_lateral = is_implicit_lateral_dialect(dialect)
     ext_columns: list[exp.Column] = []
     ext_table_cols: set[str] = set()
     has_unqualified_external = False
@@ -430,8 +443,12 @@ def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], b
                     table not in semi_anti or table != enclosing_semi_join(col, cur)
                 ):
                     ext_columns.append(col)
-            elif not isinstance(cur.expression, exp.SetOperation):
+            else:
                 has_unqualified_external = True
+        if not has_unqualified_external and (
+            unqualified_having_or_qualify_columns(cur) or unqualified_tvf_columns(cur)
+        ):
+            has_unqualified_external = True
         for tc in cur.table_columns:
             if tc.name not in local and (
                 tc.name not in semi_anti or tc.name != enclosing_semi_join(tc, cur)
@@ -454,15 +471,23 @@ def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], b
                             ext_table_cols.add(node.name)
                     elif nested_scope := build_scope(node):
                         stack.append((nested_scope, bound))
+        if isinstance(cur.expression, exp.SetOperation):
+            branch_exprs = {id(child.expression) for child in cur.set_operation_scopes}
+            for subq in cur.subqueries:
+                subq_expr = subq.unnest()
+                if id(subq_expr) not in branch_exprs and (nested_scope := build_scope(subq_expr)):
+                    stack.append((nested_scope, bound))
         for child in cur.subquery_scopes:
             child_bound = local
             if semi_anti and (sj := enclosing_semi_join(child.expression, cur)):
                 child_bound = local | {sj}
             stack.append((child, child_bound))
         for child in cur.derived_table_scopes:
-            child_bound = bound | {
-                name for name in child._preceding_sources if name not in semi_anti
-            }
+            child_bound = (
+                bound | {name for name in child._preceding_sources if name not in semi_anti}
+                if implicit_lateral
+                else bound
+            )
             stack.append((child, child_bound))
         for child in itertools.chain(
             cur.cte_scopes,
@@ -493,7 +518,7 @@ def _is_pushable_join_subquery(predicate: exp.Expr, subqueries: list[exp.Expr]) 
 
 
 def _predicate_columns(
-    predicate: exp.Expr,
+    predicate: exp.Expr, dialect: DialectType = None
 ) -> tuple[list[exp.Column], set[str], list[exp.Expr], bool]:
     columns: list[exp.Column] = []
     table_columns: set[str] = set()
@@ -519,7 +544,9 @@ def _predicate_columns(
             continue
         subquery_scope = build_scope(subquery)
         if subquery_scope:
-            ext_cols, ext_table_cols, has_unqual_ext = _subquery_external_refs(subquery_scope)
+            ext_cols, ext_table_cols, has_unqual_ext = _subquery_external_refs(
+                subquery_scope, dialect=dialect
+            )
             if ext_cols or ext_table_cols or has_unqual_ext:
                 has_correlated_subquery = True
                 columns.extend(ext_cols)
@@ -527,8 +554,10 @@ def _predicate_columns(
     return columns, table_columns, subqueries, has_correlated_subquery
 
 
-def _predicate_table_names(predicate: exp.Expr, exclude: str = "") -> set[str]:
-    columns, table_columns, _, _ = _predicate_columns(predicate)
+def _predicate_table_names(
+    predicate: exp.Expr, exclude: str = "", dialect: DialectType = None
+) -> set[str]:
+    columns, table_columns, _, _ = _predicate_columns(predicate, dialect=dialect)
     tables = {c.table for c in columns if c.table} | table_columns
     tables.discard(exclude)
     return tables
@@ -637,13 +666,16 @@ def nodes_for_predicate(
     sources: Sources,
     scope_ref_count: Mapping[int, int],
     allow_uncorrelated_scalar_subquery: bool = True,
+    dialect: DialectType = None,
 ) -> dict[str, exp.Expr]:
     if predicate.find(*exp.NONDETERMINISTIC_FUNCTIONS):
         return {}
     nodes: dict[str, exp.Expr] = {}
     if has_unqualified_column(predicate):
         return {}
-    columns, table_columns, subqueries, has_correlated_subquery = _predicate_columns(predicate)
+    columns, table_columns, subqueries, has_correlated_subquery = _predicate_columns(
+        predicate, dialect=dialect
+    )
     has_subquery = bool(subqueries)
     tables = {c.table for c in columns if c.table} | table_columns
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)
