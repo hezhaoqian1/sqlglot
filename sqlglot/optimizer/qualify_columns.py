@@ -549,13 +549,23 @@ def _is_valid_order_by_alias(
     return False
 
 
+def _is_bound_in_parent(prev: Scope, cur: Scope, table: str) -> bool:
+    if prev.is_cte or prev.is_derived_table:
+        return False
+    if prev.is_udtf:
+        return table in prev.lateral_sources and table not in cur.semi_or_anti_join_tables
+    if table in cur.semi_or_anti_join_tables:
+        return enclosing_semi_join(prev.expression, cur) == table
+    return table in cur.selected_sources
+
+
 def _is_implicit_lateral_column(column: exp.Column, scope: Scope, dialect: Dialect | None) -> bool:
     if not (column.table and is_implicit_lateral_dialect(dialect)):
         return False
     cur: Scope | None = scope
     prev: Scope | None = None
     while cur is not None:
-        if prev is not None and not prev.is_cte and column.table in cur.selected_sources:
+        if prev is not None and _is_bound_in_parent(prev, cur, column.table):
             return False
         if cur.is_derived_table:
             parent = cur.parent
@@ -578,7 +588,7 @@ def _is_bound_within_derived_table(inner: Scope, dts: Scope, col_table: str) -> 
     cur: Scope | None = inner
     prev: Scope | None = None
     while cur is not None and cur is not dts:
-        if prev is not None and not prev.is_cte and col_table in cur.selected_sources:
+        if prev is not None and _is_bound_in_parent(prev, cur, col_table):
             return True
         if (
             cur.is_derived_table
@@ -589,7 +599,7 @@ def _is_bound_within_derived_table(inner: Scope, dts: Scope, col_table: str) -> 
             return True
         prev = cur
         cur = cur.parent
-    return prev is not None and not prev.is_cte and col_table in dts.selected_sources
+    return prev is not None and _is_bound_in_parent(prev, dts, col_table)
 
 
 def validate_qualify_columns(

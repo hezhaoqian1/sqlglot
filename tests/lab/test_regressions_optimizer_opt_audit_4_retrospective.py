@@ -299,6 +299,34 @@ class TestOptAudit4Retrospective(unittest.TestCase):
                 "nested_right_join_rhs_with_union",
                 "SELECT d.m FROM x AS a1 RIGHT JOIN (z AS u JOIN (SELECT u.c AS m UNION ALL SELECT u.c + 1 AS m) AS d ON TRUE) ON FALSE ORDER BY d.m NULLS LAST",
             ),
+            (
+                "later_sibling_reuses_outer_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM (SELECT a1.a AS m) AS d2, y AS a1) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "right_join_lhs_reuses_outer_alias_for_outer_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 RIGHT JOIN (SELECT a1.c AS m) AS d2 ON FALSE) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "lateral_subquery_later_sibling_reuses_outer_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM LATERAL (SELECT a1.a AS m) AS d2, y AS a1) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "lateral_subquery_preceding_sibling_shadows_outer_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1, LATERAL (SELECT a1.b AS m) AS d2) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "semi_join_on_subquery_binds_inner_rhs_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT z.c AS m FROM z SEMI JOIN y AS a1 ON EXISTS (SELECT 1 WHERE a1.b = z.c)) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "anti_join_on_subquery_binds_inner_rhs_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT z.c AS m FROM z ANTI JOIN y AS a1 ON EXISTS (SELECT 1 WHERE a1.b = z.c)) AS d ON TRUE ORDER BY d.m",
+            ),
+            (
+                "semi_join_where_subquery_escapes_to_outer_alias",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT z.c AS m FROM z SEMI JOIN y AS a1 ON a1.a = z.c WHERE EXISTS (SELECT 1 WHERE a1.c = z.c)) AS d ON TRUE ORDER BY d.m",
+            ),
         ):
             with self.subTest(label=label):
                 expected = self.duck.execute(sql).fetchall()
@@ -326,8 +354,37 @@ class TestOptAudit4Retrospective(unittest.TestCase):
                 "SELECT d.m FROM x AS a1 RIGHT JOIN (SELECT a1.a AS m UNION ALL SELECT a1.c AS m) AS d ON FALSE",
             ),
             (
-                "shadowed_inner_right_join_must_not_fall_through_to_outer_a1",
-                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 RIGHT JOIN (SELECT a1.a AS m) AS d2 ON FALSE) AS d ON TRUE",
+                "later_sibling_reuses_outer_alias_rejects_inner_only_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM (SELECT a1.b AS m) AS d2, y AS a1) AS d ON TRUE",
+            ),
+            (
+                "later_sibling_reuses_outer_alias_rejects_nonexistent_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM (SELECT a1.nonexistent AS m) AS d2, y AS a1) AS d ON TRUE",
+            ),
+            (
+                "right_join_lhs_reuses_outer_alias_rejects_inner_only_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 RIGHT JOIN (SELECT a1.b AS m) AS d2 ON FALSE) AS d ON TRUE",
+            ),
+            (
+                "right_join_lhs_reuses_outer_alias_rejects_nonexistent_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 RIGHT JOIN (SELECT a1.nonexistent AS m) AS d2 ON FALSE) AS d ON TRUE",
+            ),
+            (
+                "lateral_subquery_later_sibling_rejects_inner_only_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM LATERAL (SELECT a1.b AS m) AS d2, y AS a1) AS d ON TRUE",
+            ),
+            (
+                "semi_join_where_subquery_rejects_inner_rhs_only_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT z.c AS m FROM z SEMI JOIN y AS a1 ON a1.a = z.c WHERE EXISTS (SELECT 1 WHERE a1.b = z.c)) AS d ON TRUE",
+            ),
+            # SQLGlot intentionally enforces standard SQL lexical shadowing (unlike DuckDB's column-name fallthrough).
+            (
+                "shadowed_preceding_inner_rejects_outer_only_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 JOIN (SELECT a1.c AS m) AS d2 ON TRUE) AS d ON TRUE",
+            ),
+            (
+                "shadowed_preceding_inner_rejects_nonexistent_col",
+                "SELECT d.m FROM x AS a1 JOIN (SELECT d2.m FROM y AS a1 JOIN (SELECT a1.nonexistent AS m) AS d2 ON TRUE) AS d ON TRUE",
             ),
             (
                 "non_lateral_postgres_rejects_union_lateral_ref",
