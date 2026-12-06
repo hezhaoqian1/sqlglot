@@ -1103,9 +1103,9 @@ class SnowflakeGenerator(generator.Generator):
         return self.sql(typeof)
 
     def arraydistinct_sql(self, expression: exp.ArrayDistinct) -> str:
-        if expression.args.get("check_null"):
-            return self.func("ARRAY_DISTINCT", expression.this)
-        return self.func("ARRAY_DISTINCT", exp.ArrayCompact(this=expression.this))
+        if expression.this is not None and expression.args.get("check_null") is False:
+            return self.func("ARRAY_DISTINCT", exp.ArrayCompact(this=expression.this.copy()))
+        return self.func("ARRAY_DISTINCT", expression.this)
 
     def arraytostring_sql(self, expression: exp.ArrayToString) -> str:
         return self.func("ARRAY_TO_STRING", expression.this, expression.expression)
@@ -1229,29 +1229,71 @@ class SnowflakeGenerator(generator.Generator):
         return super().withingroup_sql(expression)
 
     def arrayslice_sql(self, expression: exp.ArraySlice) -> str:
+        start = expression.args.get("start")
         end = expression.args.get("end")
         if (
             expression.this is not None
-            and expression.args.get("zero_based")
-            and expression.args.get("is_length") is False
-            and expression.args.get("inclusive_end")
+            and start is not None
             and end is not None
+            and expression.args.get("step") is None
         ):
-            # BigQuery's end offset is inclusive, whereas Snowflake's 'to' bound is exclusive.
-            if end.is_int:
-                end_val = int(end.to_py())
-                end = (
-                    exp.ArraySize(this=expression.this.copy())
-                    if end_val == -1
-                    else exp.Literal.number(end_val + 1)
+            zero_based = bool(expression.args.get("zero_based"))
+            is_length = expression.args.get("is_length")
+
+            if zero_based and is_length is False and expression.args.get("inclusive_end"):
+                # BigQuery's end offset is inclusive, whereas Snowflake's 'to' bound is exclusive.
+                if end.is_int:
+                    end_val = int(end.to_py())
+                    end = (
+                        exp.ArraySize(this=expression.this.copy())
+                        if end_val == -1
+                        else exp.Literal.number(end_val + 1)
+                    )
+                else:
+                    end = (
+                        exp.case()
+                        .when(end.copy().eq(-1), exp.ArraySize(this=expression.this.copy()))
+                        .else_(end.copy() + 1)
+                    )
+                return self.func("ARRAY_SLICE", expression.this, start, end)
+
+            if not zero_based and is_length is True and start.is_int and end.is_int:
+                # 1-based start + length (Spark / Presto / ClickHouse) -> 0-based exclusive end.
+                start_val = int(start.to_py())
+                len_val = int(end.to_py())
+                if start_val >= 1 and len_val >= 0:
+                    return self.func(
+                        "ARRAY_SLICE",
+                        expression.this,
+                        exp.Literal.number(start_val - 1),
+                        exp.Literal.number(start_val - 1 + len_val),
+                    )
+
+            if not zero_based and is_length is False:
+                # 1-based inclusive bounds (DuckDB) -> 0-based exclusive bounds.
+                start_sf: exp.Expr = (
+                    exp.Literal.number(
+                        int(start.to_py()) - 1 if int(start.to_py()) > 0 else int(start.to_py())
+                    )
+                    if start.is_int
+                    else exp.case().when(start.copy() > 0, start.copy() - 1).else_(start.copy())
                 )
-            else:
-                end = (
-                    exp.case()
-                    .when(end.copy().eq(-1), exp.ArraySize(this=expression.this.copy()))
-                    .else_(end.copy() + 1)
-                )
-            return self.func("ARRAY_SLICE", expression.this, expression.args.get("start"), end)
+                if end.is_int:
+                    end_val = int(end.to_py())
+                    if end_val == -1:
+                        end_sf: exp.Expr = exp.ArraySize(this=expression.this.copy())
+                    elif end_val < -1:
+                        end_sf = exp.Literal.number(end_val + 1)
+                    else:
+                        end_sf = end
+                else:
+                    end_sf = (
+                        exp.case()
+                        .when(end.copy().eq(-1), exp.ArraySize(this=expression.this.copy()))
+                        .when(end.copy() < -1, end.copy() + 1)
+                        .else_(end.copy())
+                    )
+                return self.func("ARRAY_SLICE", expression.this, start_sf, end_sf)
 
         return self.function_fallback_sql(expression)
 

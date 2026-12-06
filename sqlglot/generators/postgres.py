@@ -729,6 +729,11 @@ class PostgresGenerator(generator.Generator):
             )
         )
 
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.Extract(this=exp.var("WEEK"), expression=expression.this.copy()))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
             return super().extract_sql(expression)
@@ -1358,22 +1363,33 @@ class PostgresGenerator(generator.Generator):
         #   - LIST_CONTAINS([1,2,3], 4) -> false
         #   - LIST_CONTAINS([1,2,NULL], 4) -> false (not NULL)
         #   - LIST_CONTAINS([1,2,3], NULL) -> NULL
+        #   - LIST_CONTAINS(NULL, 1) -> NULL
         #
-        # PostgreSQL equivalent: CASE WHEN value IS NULL THEN NULL
+        # PostgreSQL equivalent: CASE WHEN [array IS NULL OR] value IS NULL THEN NULL
         #                            ELSE COALESCE(value = ANY(array), FALSE) END
         value = expression.expression
         array = expression.this
+        if value is None or array is None:
+            return self.function_fallback_sql(expression)
 
+        val_lhs: exp.Expr = (
+            exp.paren(value.copy(), copy=False)
+            if isinstance(value, (exp.Between, exp.In))
+            else value
+        )
         coalesce_expr = exp.Coalesce(
-            this=value.eq(exp.Any(this=exp.paren(expression=array, copy=False))),
+            this=val_lhs.eq(exp.Any(this=exp.paren(expression=array.copy(), copy=False))),
             expressions=[exp.false()],
         )
 
-        case_expr = (
-            exp.Case()
-            .when(exp.Is(this=value, expression=exp.null()), exp.null(), copy=False)
-            .else_(coalesce_expr, copy=False)
-        )
+        cond: exp.Expr = val_lhs.is_(exp.null())
+        unwrapped_array: exp.Expr = array
+        while isinstance(unwrapped_array, exp.Paren) and unwrapped_array.this is not None:
+            unwrapped_array = unwrapped_array.this
+        if not isinstance(unwrapped_array, exp.Array):
+            cond = exp.or_(array.is_(exp.null()), cond, copy=False)
+
+        case_expr = exp.Case().when(cond, exp.null(), copy=False).else_(coalesce_expr, copy=False)
 
         return self.sql(case_expr)
 

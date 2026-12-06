@@ -69,6 +69,7 @@ class SparkGenerator(Spark2Generator):
     ORDERED_PERCENTILE_MIN_VERSIONS = dict.fromkeys(exp.PERCENTILES, (3, 3))
     LISTAGG_MIN_VERSION = (4, 0)
     SUPPORTS_DECODE_CASE = True
+    SUPPORTS_ANY_VALUE_IGNORE_NULLS = True
     SET_ASSIGNMENT_REQUIRES_VARIABLE_KEYWORD = True
 
     TYPE_MAPPING = {
@@ -164,6 +165,9 @@ class SparkGenerator(Spark2Generator):
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         return generator.Generator.ignorenulls_sql(self, expression)
+
+    def contains_sql(self, expression: exp.Contains) -> str:
+        return self.function_fallback_sql(expression)
 
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
         if self.dialect.version >= self.LISTAGG_MIN_VERSION:

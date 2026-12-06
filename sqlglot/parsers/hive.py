@@ -129,6 +129,8 @@ class HiveParser(parser.Parser):
         "SEQUENCE": exp.GenerateSeries.from_arg_list,
         "SIZE": exp.ArraySize.from_arg_list,
         "SPLIT": exp.RegexpSplit.from_arg_list,
+        "STD": exp.StddevPop.from_arg_list,
+        "STDDEV": exp.StddevPop.from_arg_list,
         "STR_TO_MAP": lambda args: exp.StrToMap(
             this=seq_get(args, 0),
             pair_delim=seq_get(args, 1) or exp.Literal.string(","),
@@ -141,6 +143,7 @@ class HiveParser(parser.Parser):
         "UNIX_TIMESTAMP": lambda args, dialect: build_formatted_time(exp.StrToUnix, default=True)(
             args or [exp.CurrentTimestamp()], dialect
         ),
+        "VARIANCE": exp.VariancePop.from_arg_list,
         "YEAR": lambda args: exp.Year(this=exp.TsOrDsToDate.from_arg_list(args)),
     }
 

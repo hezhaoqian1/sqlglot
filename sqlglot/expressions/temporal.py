@@ -287,7 +287,7 @@ class ToDays(Expression, Func):
 
 
 class Week(Expression, Func):
-    arg_types = {"this": True, "mode": False}
+    arg_types = {"this": True, "mode": False, "default_mode_zero": False}
 
 
 class WeekOfYear(Expression, Func):

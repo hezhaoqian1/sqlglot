@@ -429,3 +429,10 @@ class OracleGenerator(generator.Generator):
         if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
             return self.sql(expression.this)
         return super().ignorenulls_sql(expression)
+
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+        return self.func(
+            "TO_NUMBER", self.func("TO_CHAR", expression.this, exp.Literal.string("IW"))
+        )

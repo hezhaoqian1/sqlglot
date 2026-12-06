@@ -223,10 +223,12 @@ class Spark2Generator(HiveGenerator):
             exp.MonthsBetween: None,
             exp.RegexpReplace: None,
             exp.Right: None,
+            exp.Stddev: None,
         }.items()
         if v is not None
     }
 
+    VARIANCE_NAME = ""
     WRAP_DERIVED_VALUES = False
     CREATE_FUNCTION_RETURN_AS = False
     LEFT_RIGHT_NEGATIVE_MODE = "empty"

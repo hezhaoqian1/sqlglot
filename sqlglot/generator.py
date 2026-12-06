@@ -993,6 +993,8 @@ class Generator:
     EXPRESSIONS_WITHOUT_NESTED_CTES: t.ClassVar[set[type[exp.Expr]]] = set()
 
     RESPECT_IGNORE_NULLS_UNSUPPORTED_EXPRESSIONS: t.ClassVar[tuple[type[exp.Expr], ...]] = ()
+    SUPPORTS_ANY_VALUE_IGNORE_NULLS = False
+    ANY_VALUE_IGNORES_NULLS = False
 
     MOD_OPERATOR = "%"
 
@@ -5422,6 +5424,16 @@ class Generator:
         return f"DISTINCT{this}{on}"
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        if not self.SUPPORTS_ANY_VALUE_IGNORE_NULLS and type(self) is not Generator:
+            inner: exp.Expr | None = expression.this
+            while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+                inner = inner.this
+            if isinstance(inner, exp.AnyValue):
+                if not self.ANY_VALUE_IGNORES_NULLS:
+                    self.unsupported(
+                        f"IGNORE NULLS is not supported for ANY_VALUE in {self.dialect.__class__.__name__}"
+                    )
+                return self.sql(expression.this)
         return self._embed_ignore_nulls(expression, "IGNORE NULLS")
 
     def respectnulls_sql(self, expression: exp.RespectNulls) -> str:

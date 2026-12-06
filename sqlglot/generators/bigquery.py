@@ -901,13 +901,19 @@ class BigQueryGenerator(generator.Generator):
         return self.dateadd_sql(expression)
 
     def _trunc_unit_sql(
-        self, expression: exp.DateTrunc | exp.TimestampTrunc | exp.DatetimeTrunc
+        self, expression: exp.DateTrunc | exp.TimestampTrunc | exp.DatetimeTrunc | exp.LastDay
     ) -> str:
         unit = expression.args.get("unit")
         if isinstance(unit, (exp.Literal, exp.Var)) and unit.name.upper() == "WEEK":
             # Bare WEEK comes from Monday-default dialects; BigQuery bare WEEK is Sunday
             return "WEEK(MONDAY)"
         return unit.name if unit and unit.is_string else self.sql(unit)
+
+    def lastday_sql(self, expression: exp.LastDay) -> str:
+        unit = expression.args.get("unit")
+        if not unit:
+            return self.func("LAST_DAY", expression.this)
+        return self.func("LAST_DAY", expression.this, self._trunc_unit_sql(expression))
 
     def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
         self._warn_unsupported_arg(expression, "century_from_zero")
@@ -1312,41 +1318,104 @@ class BigQueryGenerator(generator.Generator):
         end = expression.args.get("end")
         if (
             expression.this is not None
-            and expression.args.get("zero_based")
-            and expression.args.get("is_length") is False
-            and not expression.args.get("inclusive_end")
             and start is not None
             and end is not None
+            and expression.args.get("step") is None
         ):
-            # Snowflake's 'to' bound is exclusive, whereas BigQuery's end offset is inclusive.
-            # Guard end = 0 so it stays empty rather than becoming -1 (full slice to end).
-            empty_start: exp.Expr = (
-                exp.Literal.number(1)
-                if start.is_int
-                else exp.case().when(start.copy().is_(exp.null()), exp.null()).else_(1)
-            )
-            if end.is_int:
-                end_val = int(end.to_py())
-                if end_val == 0:
-                    return self.func(
-                        "ARRAY_SLICE", expression.this, empty_start, exp.Literal.number(0)
-                    )
-                return self.func(
-                    "ARRAY_SLICE", expression.this, start, exp.Literal.number(end_val - 1)
+            zero_based = bool(expression.args.get("zero_based"))
+            is_length = expression.args.get("is_length")
+
+            if zero_based and is_length is False and not expression.args.get("inclusive_end"):
+                # Snowflake's 'to' bound is exclusive, whereas BigQuery's end offset is inclusive.
+                # Guard end = 0 so it stays empty rather than becoming -1 (full slice to end).
+                empty_start: exp.Expr = (
+                    exp.Literal.number(1)
+                    if start.is_int
+                    else exp.case().when(start.copy().is_(exp.null()), exp.null()).else_(1)
                 )
-            empty_slice = exp.ArraySlice(
-                this=expression.this.copy(), start=empty_start, end=exp.Literal.number(0)
-            )
-            shifted_slice = exp.ArraySlice(
-                this=expression.this.copy(), start=start.copy(), end=end.copy() - 1
-            )
-            case: exp.Expr = exp.case().when(end.copy().eq(0), empty_slice).else_(shifted_slice)
-            if (
-                isinstance(expression.parent, (exp.Dot, exp.Bracket))
-                and expression.parent.this is expression
-            ):
-                case = exp.paren(case, copy=False)
-            return self.sql(case)
+                if end.is_int:
+                    end_val = int(end.to_py())
+                    if end_val == 0:
+                        return self.func(
+                            "ARRAY_SLICE", expression.this, empty_start, exp.Literal.number(0)
+                        )
+                    return self.func(
+                        "ARRAY_SLICE", expression.this, start, exp.Literal.number(end_val - 1)
+                    )
+                empty_slice = exp.ArraySlice(
+                    this=expression.this.copy(), start=empty_start, end=exp.Literal.number(0)
+                )
+                shifted_slice = exp.ArraySlice(
+                    this=expression.this.copy(), start=start.copy(), end=end.copy() - 1
+                )
+                case: exp.Expr = exp.case().when(end.copy().eq(0), empty_slice).else_(shifted_slice)
+                if (
+                    isinstance(expression.parent, (exp.Dot, exp.Bracket))
+                    and expression.parent.this is expression
+                ):
+                    case = exp.paren(case, copy=False)
+                return self.sql(case)
+
+            if not zero_based and is_length is True and start.is_int and end.is_int:
+                # 1-based start + length (Spark / Presto / ClickHouse) -> 0-based inclusive end.
+                start_val = int(start.to_py())
+                len_val = int(end.to_py())
+                if start_val >= 1 and len_val >= 0:
+                    if len_val == 0:
+                        return self.func(
+                            "ARRAY_SLICE",
+                            expression.this,
+                            exp.Literal.number(1),
+                            exp.Literal.number(0),
+                        )
+                    return self.func(
+                        "ARRAY_SLICE",
+                        expression.this,
+                        exp.Literal.number(start_val - 1),
+                        exp.Literal.number(start_val + len_val - 2),
+                    )
+
+            if not zero_based and is_length is False:
+                # 1-based inclusive bounds (DuckDB) -> 0-based inclusive bounds.
+                # Guard end = 0 so it stays empty rather than becoming 0 (first element) or -1 (last).
+                start_bq: exp.Expr = (
+                    exp.Literal.number(
+                        int(start.to_py()) - 1 if int(start.to_py()) > 0 else int(start.to_py())
+                    )
+                    if start.is_int
+                    else exp.case().when(start.copy() > 0, start.copy() - 1).else_(start.copy())
+                )
+                empty_start = (
+                    exp.Literal.number(1)
+                    if start.is_int
+                    else exp.case().when(start.copy().is_(exp.null()), exp.null()).else_(1)
+                )
+                if end.is_int:
+                    end_val = int(end.to_py())
+                    if end_val == 0:
+                        return self.func(
+                            "ARRAY_SLICE", expression.this, empty_start, exp.Literal.number(0)
+                        )
+                    return self.func(
+                        "ARRAY_SLICE",
+                        expression.this,
+                        start_bq,
+                        exp.Literal.number(end_val - 1 if end_val > 0 else end_val),
+                    )
+                end_bq = exp.case().when(end.copy() > 0, end.copy() - 1).else_(end.copy())
+                empty_slice = exp.ArraySlice(
+                    this=expression.this.copy(), start=empty_start, end=exp.Literal.number(0)
+                )
+                shifted_slice = exp.ArraySlice(
+                    this=expression.this.copy(), start=start_bq, end=end_bq
+                )
+                case = exp.case().when(end.copy().eq(0), empty_slice).else_(shifted_slice)
+                if (
+                    isinstance(expression.parent, (exp.Dot, exp.Bracket))
+                    and expression.parent.this is expression
+                ):
+                    case = exp.paren(case, copy=False)
+                return self.sql(case)
 
         return self.function_fallback_sql(expression)
 

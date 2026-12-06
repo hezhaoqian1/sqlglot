@@ -267,6 +267,7 @@ class HiveGenerator(generator.Generator):
     HALF_EVEN_ROUND_NAME: str | None = "BROUND"
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
+    VARIANCE_NAME = "VAR_SAMP"
     ALTER_SET_TYPE = ""
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
@@ -376,6 +377,7 @@ class HiveGenerator(generator.Generator):
         exp.StrToUnix: _str_to_unix_sql,
         exp.StructExtract: struct_extract_sql,
         exp.StarMap: rename_func("MAP"),
+        exp.Stddev: rename_func("STDDEV_SAMP"),
         exp.Table: transforms.preprocess([transforms.unnest_generate_series]),
         exp.TimeStrToDate: rename_func("TO_DATE"),
         exp.TimeStrToTime: timestrtotime_sql,
@@ -400,6 +402,7 @@ class HiveGenerator(generator.Generator):
         exp.UnixToTime: _unix_to_time_sql,
         exp.UnixToTimeStr: rename_func("FROM_UNIXTIME"),
         exp.Unnest: rename_func("EXPLODE"),
+        exp.VariancePop: rename_func("VAR_POP"),
         exp.PartitionedByProperty: lambda self, e: f"PARTITIONED BY {self.sql(e, 'this')}",
         exp.NumberToStr: rename_func("FORMAT_NUMBER"),
         exp.National: lambda self, e: self.national_sql(e, prefix=""),
@@ -481,13 +484,32 @@ class HiveGenerator(generator.Generator):
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         this = expression.this
+        while isinstance(this, exp.IgnoreNulls):
+            this = this.this
         if isinstance(this, self.IGNORE_NULLS_FUNCS):
             return self.func(this.sql_name(), this.this, exp.true())
+        if isinstance(this, exp.AnyValue):
+            return (
+                self.func("FIRST", this.this, exp.true())
+                if this.this is not None
+                else self.func("FIRST")
+            )
+        if isinstance(this, exp.Filter):
+            inner_filter = this.this
+            while isinstance(inner_filter, exp.IgnoreNulls):
+                inner_filter = inner_filter.this
+            if isinstance(inner_filter, exp.AnyValue):
+                copied_filter = this.copy()
+                copied_filter.set("this", exp.IgnoreNulls(this=inner_filter.copy()))
+                copied_filter.parent = expression.parent
+                copied_filter.arg_key = expression.arg_key
+                copied_filter.index = expression.index
+                return self.sql(copied_filter)
         inner: exp.Expr | None = this
         while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
             inner = inner.this
         if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
-            return self.sql(this)
+            return self.sql(expression.this)
 
         return super().ignorenulls_sql(expression)
 
@@ -730,3 +752,52 @@ class HiveGenerator(generator.Generator):
             ],
         )
         return self.sql(self._wrap_predicate(expression, result))
+
+    def startswith_sql(self, expression: exp.StartsWith) -> str:
+        this = expression.this
+        prefix = expression.expression
+        if this is None or prefix is None:
+            return self.function_fallback_sql(expression)
+
+        lhs = exp.Substring(
+            this=this.copy(),
+            start=exp.Literal.number(1),
+            length=exp.Length(this=prefix.copy()),
+        )
+        rhs: exp.Expr = prefix.copy()
+        if isinstance(rhs, (exp.Connector, exp.Not, exp.Predicate)):
+            rhs = exp.paren(rhs, copy=False)
+        return self.sql(self._wrap_predicate(expression, exp.EQ(this=lhs, expression=rhs)))
+
+    def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        suffix = expression.expression
+        if this is None or suffix is None:
+            return self.function_fallback_sql(expression)
+
+        str_len = exp.Length(this=this.copy())
+        suf_len = exp.Length(this=suffix.copy())
+        start = exp.Add(
+            this=exp.Sub(this=str_len.copy(), expression=suf_len.copy()),
+            expression=exp.Literal.number(1),
+        )
+        rhs: exp.Expr = suffix.copy()
+        if isinstance(rhs, (exp.Connector, exp.Not, exp.Predicate)):
+            rhs = exp.paren(rhs, copy=False)
+        cond = exp.and_(
+            exp.GTE(this=str_len, expression=suf_len),
+            exp.EQ(this=exp.Substring(this=this.copy(), start=start), expression=rhs),
+            wrap=False,
+        )
+        return self.sql(self._wrap_predicate(expression, cond))
+
+    def contains_sql(self, expression: exp.Contains) -> str:
+        this = expression.this
+        substr = expression.expression
+        if this is None or substr is None:
+            return self.function_fallback_sql(expression)
+
+        pos = exp.StrPosition(this=this.copy(), substr=substr.copy())
+        return self.sql(
+            self._wrap_predicate(expression, exp.GT(this=pos, expression=exp.Literal.number(0)))
+        )

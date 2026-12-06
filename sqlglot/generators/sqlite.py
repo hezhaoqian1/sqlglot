@@ -693,6 +693,34 @@ class SQLiteGenerator(generator.Generator):
             return self.sql(zero_based_expr)
         return self.sql(exp.paren(zero_based_expr + 1, copy=False))
 
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        this = expression.this
+        if this is None:
+            return self.function_fallback_sql(expression)
+        if self.dialect.version >= (3, 46):
+            return self.sql(
+                exp.cast(
+                    exp.func("STRFTIME", exp.Literal.string("%V"), this.copy()),
+                    exp.DType.INT,
+                    copy=False,
+                )
+            )
+        thursday = exp.Date(
+            this=this.copy(),
+            expressions=[exp.Literal.string("-3 days"), exp.Literal.string("weekday 4")],
+        )
+        doy = exp.cast(
+            exp.func("STRFTIME", exp.Literal.string("%j"), thursday),
+            exp.DType.INT,
+            copy=False,
+        )
+        week = exp.Div(
+            this=exp.paren(doy - 1, copy=False),
+            expression=exp.Literal.number(7),
+            typed=True,
+        )
+        return self.sql(exp.paren(week + 1, copy=False))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         part = expression.name.upper()
         value = expression.expression
@@ -1231,7 +1259,10 @@ class SQLiteGenerator(generator.Generator):
                     )
                 )
 
-        is_exact_diff = isinstance(expression, (exp.TimestampDiff, exp.DatetimeDiff))
+        is_exact_diff = (
+            isinstance(expression, (exp.TimestampDiff, exp.DatetimeDiff))
+            or expression.args.get("date_part_boundary") is False
+        )
 
         def _unwrap_dt(arg: exp.Expr) -> exp.Expr:
             inner = arg.unnest()
@@ -1501,7 +1532,7 @@ class SQLiteGenerator(generator.Generator):
 
         date_expr = expression.this.copy()
         unit_expr = expression.args.get("unit")
-        dow = week_unit_to_dow(unit_expr)
+        dow = week_unit_to_dow(unit_expr, allow_literal=True)
         if dow is not None:
             sqlite_last_dow = (dow - 1) % 7
             return self.func("DATE", date_expr, exp.Literal.string(f"weekday {sqlite_last_dow}"))

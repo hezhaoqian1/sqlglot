@@ -1563,7 +1563,9 @@ def array_position_sql(
     return _array_position_sql
 
 
-def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:
+def array_slice_to_slice_sql(
+    self: Generator, expression: exp.ArraySlice, name: str = "SLICE"
+) -> str:
     start = expression.args.get("start")
     end = expression.args.get("end")
 
@@ -1585,7 +1587,7 @@ def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str
                     0,
                 )
                 return self.func(
-                    "SLICE",
+                    name,
                     expression.this,
                     exp.Literal.number(start_py + 1),
                     exp.Literal.number(length),
@@ -1593,13 +1595,13 @@ def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str
         elif 0 <= start_py <= 2**31 - 1 and 0 <= end_py <= 2**31 - 1:
             start_value = max(start_py, 1)
             return self.func(
-                "SLICE",
+                name,
                 expression.this,
                 exp.Literal.number(start_value),
                 exp.Literal.number(max(end_py - start_value + 1, 0)),
             )
 
-    return rename_func("SLICE")(self, expression)
+    return rename_func(name)(self, expression)
 
 
 @unsupported_args("accuracy")
@@ -3489,12 +3491,13 @@ def week_offset_to_dow(offset: int) -> int:
     return offset % 7 + 1
 
 
-def week_unit_to_dow(unit: exp.Expr | None) -> int | None:
+def week_unit_to_dow(unit: exp.Expr | None, allow_literal: bool = False) -> int | None:
     """
     Compute the week start day for a week-ish diff unit, e.g BigQuery's WEEK(<day>) or ISOWEEK unit parts.
 
     Args:
-        unit: The unit expression (Var for WEEK/ISOWEEK or WeekStart)
+        unit: The unit expression (Var for WEEK/ISOWEEK or WeekStart, or string Literal if allow_literal)
+        allow_literal: Whether to also recognize quoted string literals like 'week' or 'isoweek'
 
     Returns:
         The ISO 8601 day number (Monday=1, Sunday=7 etc) or None if not a week unit or if day is dynamic (not a constant).
@@ -3504,7 +3507,9 @@ def week_unit_to_dow(unit: exp.Expr | None) -> int | None:
             "WEEK(MONDAY)" -> 1
             "ISOWEEK" -> 1
     """
-    if isinstance(unit, exp.Var) and unit.name.upper() in ("WEEK", "ISOWEEK"):
+    if (
+        isinstance(unit, exp.Var) or (allow_literal and unit is not None and unit.is_string)
+    ) and unit.name.upper() in ("WEEK", "ISOWEEK"):
         return 1
 
     # Handle WeekStart expressions with explicit day
@@ -3546,7 +3551,7 @@ def no_last_day_sql(self: Generator, expression: exp.LastDay) -> str:
 
     date_expr = expression.this.copy()
     unit_expr = expression.args.get("unit")
-    dow = week_unit_to_dow(unit_expr)
+    dow = week_unit_to_dow(unit_expr, allow_literal=True)
     if dow is not None:
         shift = (8 - dow) % 7
         add_back = 6 - shift
