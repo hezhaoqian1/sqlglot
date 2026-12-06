@@ -155,6 +155,163 @@ def _build_coerces_to() -> dict[exp.DType, set[exp.DType]]:
     return result
 
 
+_COMPARISON_BINARY_TYPES = (
+    exp.EQ,
+    exp.NEQ,
+    exp.GT,
+    exp.GTE,
+    exp.LT,
+    exp.LTE,
+)
+
+_NONNULL_BINARY_TYPES = (
+    exp.Add,
+    exp.Sub,
+    exp.Mul,
+    exp.BitwiseAnd,
+    exp.BitwiseOr,
+    exp.BitwiseXor,
+    exp.BitwiseLeftShift,
+    exp.BitwiseRightShift,
+    exp.And,
+    exp.Or,
+    exp.Xor,
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+    exp.Like,
+    exp.ILike,
+    exp.RegexpLike,
+    exp.RegexpILike,
+    exp.RegexpFullMatch,
+    exp.Collate,
+    *_COMPARISON_BINARY_TYPES,
+)
+
+_NONNULL_UNARY_TYPES = (
+    exp.Alias,
+    exp.Paren,
+    exp.Not,
+    exp.Neg,
+    exp.Pos,
+    exp.BitwiseNot,
+)
+
+_EMPTY_STR_SET: frozenset[str] = frozenset()
+
+
+def _has_null_introducing_group(expression: exp.Expr) -> bool:
+    group = expression.args.get("group")
+    if not isinstance(group, exp.Group):
+        return False
+    return any(group.args.get(key) for key in ("rollup", "cube", "grouping_sets", "totals")) or any(
+        e.find(exp.Rollup, exp.Cube, exp.GroupingSets) for e in group.expressions
+    )
+
+
+def _source_alias_name(node: exp.Expr) -> str:
+    alias_name = node.alias_or_name
+    if not alias_name:
+        alias_arg = node.args.get("alias")
+        if isinstance(alias_arg, exp.TableAlias) and len(alias_arg.columns) == 1:
+            alias_name = alias_arg.columns[0].name
+    return alias_name
+
+
+def _has_with_fill(expression: exp.Expr) -> bool:
+    order = expression.args.get("order")
+    return isinstance(order, exp.Order) and any(
+        isinstance(ordered, exp.Ordered) and bool(ordered.args.get("with_fill"))
+        for ordered in order.expressions
+    )
+
+
+def _is_nested_type(dtype: exp.DataType | None) -> bool:
+    return dtype is not None and (
+        bool(dtype.args.get("nested")) or dtype.is_type(*exp.DataType.NESTED_TYPES)
+    )
+
+
+def _walk_joins(
+    joins: list[exp.Expr] | None,
+    preceding: set[str],
+    force_nullable: bool,
+    nullable: set[str],
+) -> set[str]:
+    for join in joins or ():
+        if not isinstance(join, exp.Join) or not isinstance(join.this, exp.Expr):
+            continue
+        side = join.side
+        method = join.method
+        kind = join.kind
+        rhs_nullable = (
+            force_nullable
+            or side in ("LEFT", "FULL")
+            or method == "POSITIONAL"
+            or kind in ("OUTER", "PASTE")
+            or bool(join.args.get("match_condition"))
+            or (isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is False)
+        )
+        lhs_nullable = side in ("RIGHT", "FULL") or method == "POSITIONAL" or kind == "PASTE"
+        rhs_aliases = _collect_join_aliases(join.this, rhs_nullable, nullable)
+        if nested_joins := join.args.get("joins"):
+            rhs_aliases = _walk_joins(nested_joins, rhs_aliases, rhs_nullable, nullable)
+        if lhs_nullable:
+            nullable.update(preceding)
+        preceding.update(rhs_aliases)
+    return preceding
+
+
+def _collect_join_aliases(node: exp.Expr, force_nullable: bool, nullable: set[str]) -> set[str]:
+    if isinstance(node, exp.Final) and isinstance(node.this, exp.Expr):
+        aliases = _collect_join_aliases(node.this, force_nullable, nullable)
+        if joins := node.args.get("joins"):
+            aliases = _walk_joins(joins, set(aliases), force_nullable, nullable)
+        return aliases
+
+    if isinstance(node, exp.Lateral):
+        lateral_nullable = (
+            force_nullable or bool(node.args.get("outer")) or node.args.get("cross_apply") is False
+        )
+        aliases = set()
+        alias_name = _source_alias_name(node)
+        if not alias_name and isinstance(node.this, exp.Expr):
+            alias_name = _source_alias_name(node.this)
+        if alias_name:
+            aliases.add(alias_name)
+            if lateral_nullable:
+                nullable.add(alias_name)
+        if joins := node.args.get("joins"):
+            aliases = _walk_joins(joins, set(aliases), force_nullable, nullable)
+        return aliases
+
+    if (
+        isinstance(node, exp.Subquery)
+        and not node.args.get("alias")
+        and not node.args.get("pivots")
+        and not isinstance(node.this, exp.UNWRAPPED_QUERIES)
+        and isinstance(node.this, exp.Expr)
+    ):
+        aliases = _collect_join_aliases(node.this, force_nullable, nullable)
+    else:
+        aliases = set()
+        pivots = node.args.get("pivots")
+        alias_name = _source_alias_name(node)
+        if alias_name:
+            aliases.add(alias_name)
+            if force_nullable or pivots:
+                nullable.add(alias_name)
+        for pivot in pivots or ():
+            if pivot.alias:
+                aliases.add(pivot.alias)
+                nullable.add(pivot.alias)
+
+    joins = node.args.get("joins")
+    if joins:
+        aliases = _walk_joins(joins, set(aliases), force_nullable, nullable)
+
+    return aliases
+
+
 _PARAM_CHANGING_FUNCS = (
     exp.Concat,
     exp.ConcatWs,
@@ -293,12 +450,16 @@ class TypeAnnotator:
             tuple[Scope, str], dict[str, exp.DataType | exp.DType]
         ] = {}
 
+        # Maps Scope to source aliases that may be NULL-extended (None = all sources nullable)
+        self._nullable_sources: dict[Scope, frozenset[str] | None] = {}
+
     def clear(self) -> None:
         self._visited.clear()
         self._null_expressions.clear()
         self._setop_column_types.clear()
         self._table_column_aliases.clear()
         self._scope_source_selects.clear()
+        self._nullable_sources.clear()
 
     # TODO (mypyc): should be expression: E -> E but mypyc resolves the TypeVar
     # to the isinstance-narrowed type, causing runtime type check failures.
@@ -577,6 +738,137 @@ class TypeAnnotator:
 
         return {}
 
+    def _get_nullable_sources(self, scope: Scope) -> frozenset[str] | None:
+        if scope in self._nullable_sources:
+            return self._nullable_sources[scope]
+
+        expression = scope.expression
+        if (
+            not isinstance(expression, exp.Select)
+            or scope.pivots
+            or _has_null_introducing_group(expression)
+        ):
+            self._nullable_sources[scope] = None
+            return None
+
+        from_ = expression.args.get("from_")
+        joins = expression.args.get("joins")
+        laterals = expression.args.get("laterals")
+        if not from_ and not joins and not laterals:
+            self._nullable_sources[scope] = _EMPTY_STR_SET
+            return _EMPTY_STR_SET
+
+        nullable: set[str] = set()
+        preceding: set[str] = set()
+        if isinstance(from_, exp.From) and isinstance(from_.this, exp.Expr):
+            preceding = _collect_join_aliases(from_.this, False, nullable)
+            if from_joins := from_.args.get("joins"):
+                preceding = _walk_joins(from_joins, preceding, False, nullable)
+
+        _walk_joins(joins, preceding, False, nullable)
+
+        for lateral in laterals or ():
+            if isinstance(lateral, exp.Lateral) and lateral.args.get("outer"):
+                alias_name = _source_alias_name(lateral)
+                if alias_name:
+                    nullable.add(alias_name)
+
+        result = frozenset(nullable) if nullable else _EMPTY_STR_SET
+        self._nullable_sources[scope] = result
+        return result
+
+    def _owning_scope(self, source_scope: Scope, table_name: str) -> Scope | None:
+        owner: Scope | None = source_scope
+        while (
+            owner is not None
+            and table_name in owner.lateral_sources
+            and table_name not in owner.selected_sources
+        ):
+            owner = owner.parent
+        return owner
+
+    def _is_column_nullable_in_scope(
+        self, use_scope: Scope, owner_scope: Scope, table_name: str
+    ) -> bool:
+        cur: Scope | None = use_scope
+        while cur is not None:
+            if _has_null_introducing_group(cur.expression):
+                return True
+            if cur is owner_scope:
+                break
+            cur = cur.parent
+
+        nullable_sources = self._get_nullable_sources(owner_scope)
+        return nullable_sources is None or table_name in nullable_sources
+
+    def _is_scope_column_nonnull(
+        self, owner_scope: Scope, source: Scope, table_name: str, col_name: str
+    ) -> bool:
+        expression = source.expression
+        if not isinstance(expression, exp.Select):
+            return False
+
+        if _has_with_fill(expression):
+            return False
+
+        selected = owner_scope.selected_sources.get(table_name)
+        ref_node: exp.Expr | None = selected[0] if selected is not None else None
+        if ref_node is None and isinstance(expression.parent, exp.Subquery):
+            ref_node = expression.parent
+        if ref_node is not None and ref_node.args.get("pivots"):
+            return False
+
+        parent = expression.parent
+        while isinstance(parent, exp.Subquery):
+            if parent.args.get("pivots") or _has_with_fill(parent):
+                return False
+            parent = parent.parent
+        if isinstance(parent, exp.CTE):
+            with_ = parent.parent
+            if isinstance(with_, exp.With) and with_.args.get("recursive"):
+                return False
+
+        selects = expression.selects
+        if any(s.is_star or isinstance(s, exp.Aliases) for s in selects):
+            return False
+
+        ref_columns = (
+            ref_node.alias_column_names
+            if isinstance(ref_node, (exp.Table, exp.Subquery, exp.Lateral))
+            else []
+        )
+        outer_columns = source.outer_columns
+        alias_columns: list[str] = []
+        if ref_columns or outer_columns:
+            max_len = max(len(ref_columns), len(outer_columns))
+            if max_len > len(selects):
+                return False
+            alias_columns = [
+                (
+                    ref_columns[i]
+                    if i < len(ref_columns) and ref_columns[i]
+                    else outer_columns[i]
+                    if i < len(outer_columns) and outer_columns[i]
+                    else ""
+                )
+                for i in range(max_len)
+            ]
+
+        col_lower = col_name.lower()
+        matched = False
+        for i, select in enumerate(selects):
+            output_name = (
+                alias_columns[i]
+                if i < len(alias_columns) and alias_columns[i]
+                else select.alias_or_name
+            )
+            if output_name.lower() == col_lower:
+                if select.meta_get("nonnull") is not True:
+                    return False
+                if output_name == col_name:
+                    matched = True
+        return matched
+
     def annotate_scope(self, scope: Scope) -> None:
         # Iterate through all the expressions of the current scope in post-order, and annotate
         self.annotate_expression(scope.expression, scope)
@@ -640,8 +932,22 @@ class TypeAnnotator:
             if scope and isinstance(expr, exp.Column) and expr.table and not expr.is_star:
                 source = None
                 source_scope: Scope | None = scope
+                prev_scope: Scope | None = None
                 while source_scope and not source:
                     if (
+                        prev_scope is not None
+                        and (
+                            (
+                                prev_scope.is_derived_table
+                                and (
+                                    expr.table not in prev_scope._preceding_sources
+                                    or expr.table in source_scope.semi_or_anti_join_tables
+                                )
+                            )
+                            or prev_scope.is_cte
+                            or prev_scope.is_udtf
+                        )
+                    ) or (
                         source_scope.is_udtf
                         and source_scope.parent
                         and expr.table in source_scope.parent.semi_or_anti_join_tables
@@ -658,13 +964,8 @@ class TypeAnnotator:
                         ):
                             source = None
                     if not source:
-                        if source_scope.is_cte or source_scope.is_udtf:
-                            while source_scope and (source_scope.is_cte or source_scope.is_udtf):
-                                source_scope = source_scope.parent
-                            if source_scope:
-                                source_scope = source_scope.parent
-                        else:
-                            source_scope = source_scope.parent
+                        prev_scope = source_scope
+                        source_scope = source_scope.parent
 
                 if isinstance(source, exp.Table):
                     source_id = id(source)
@@ -733,8 +1034,27 @@ class TypeAnnotator:
 
                 self._restore_dot_parts(expr)
 
-                if expr.type and expr.type.args.get("nullable") is False:
+                is_nonnull = False
+                if source is not None and source_scope is not None:
+                    owner_scope = self._owning_scope(source_scope, expr.table)
+                    if owner_scope is not None and not self._is_column_nullable_in_scope(
+                        scope, owner_scope, expr.table
+                    ):
+                        if isinstance(source, exp.Table):
+                            is_nonnull = bool(
+                                expr.type
+                                and expr.type.args.get("nullable") is False
+                                and not source.args.get("pivots")
+                            )
+                        else:
+                            is_nonnull = self._is_scope_column_nonnull(
+                                owner_scope, source, expr.table, expr.name
+                            )
+
+                if is_nonnull:
                     expr.meta["nonnull"] = True
+                else:
+                    expr.meta.pop("nonnull", None)
                 continue
 
             if isinstance(expr, exp.SetOperation):
@@ -1079,6 +1399,7 @@ class TypeAnnotator:
             expression_sql = expression.sql(self.dialect)
             logger.warning(f"Failed to annotate badly formed binary expression: {expression_sql}")
             self._set_type(expression, None)
+            expression.meta.pop("nonnull", None)
             return expression
 
         left_type = left.type.this if left.type else exp.DType.UNKNOWN
@@ -1144,10 +1465,24 @@ class TypeAnnotator:
                 if stripped is not expression.type:
                     self._set_type(expression, stripped)
 
-        if isinstance(expression, exp.Is) or (
-            left.meta_get("nonnull") is True and right.meta_get("nonnull") is True
-        ):
+        is_nonnull = isinstance(expression, exp.Is) or (
+            isinstance(expression, _NONNULL_BINARY_TYPES)
+            and left.meta_get("nonnull") is True
+            and right.meta_get("nonnull") is True
+            and all(
+                (opt := expression.args.get(arg)) is None
+                or (isinstance(opt, exp.Expr) and opt.meta_get("nonnull") is True)
+                for arg in ("flag", "options", "escape")
+            )
+            and not (
+                isinstance(expression, _COMPARISON_BINARY_TYPES)
+                and (_is_nested_type(left.type) or _is_nested_type(right.type))
+            )
+        )
+        if is_nonnull:
             expression.meta["nonnull"] = True
+        else:
+            expression.meta.pop("nonnull", None)
 
         return expression
 
@@ -1167,8 +1502,13 @@ class TypeAnnotator:
         else:
             self._set_type(expression, expression.this.type)
 
-        if expression.this.meta_get("nonnull") is True:
+        if (
+            isinstance(expression, _NONNULL_UNARY_TYPES)
+            and expression.this.meta_get("nonnull") is True
+        ):
             expression.meta["nonnull"] = True
+        else:
+            expression.meta.pop("nonnull", None)
 
         return expression
 
