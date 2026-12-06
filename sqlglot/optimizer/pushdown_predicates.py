@@ -2,15 +2,17 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
+import itertools
 import typing as t
 
 from sqlglot import Dialect, Schema, exp
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
-    external_table_column_names,
+    enclosing_semi_join,
     has_unqualified_column,
     is_comma_join,
+    is_materialized_cte,
     projection_has_aggregate,
 )
 from sqlglot.optimizer.normalize import normalized
@@ -369,7 +371,12 @@ def pushdown_dnf(
         incomplete = False
 
         for predicate in predicates:
-            nodes = nodes_for_predicate(predicate, sources, scope_ref_count)
+            nodes = nodes_for_predicate(
+                predicate,
+                sources,
+                scope_ref_count,
+                allow_uncorrelated_scalar_subquery=False,
+            )
 
             if table not in nodes:
                 # An arm that can't be pushed would leave an incomplete OR, so skip this table
@@ -401,31 +408,123 @@ def pushdown_dnf(
                 table_node.where(inner_predicate, copy=False)
 
 
-def _predicate_columns(predicate: exp.Expr) -> tuple[list[exp.Column], set[str], bool]:
+def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], bool]:
+    ext_columns: list[exp.Column] = []
+    ext_table_cols: set[str] = set()
+    has_unqualified_external = False
+    stack: list[tuple[Scope, frozenset[str]]] = [(scope, frozenset())]
+    while stack:
+        cur, bound = stack.pop()
+        semi_anti = cur.semi_or_anti_join_tables
+        local = bound | {name for name, _ in cur.references if name not in semi_anti}
+        if cur is not scope and cur.is_udtf:
+            parent_semi_anti = cur.parent.semi_or_anti_join_tables if cur.parent else ()
+            local |= {name for name in cur.lateral_sources if name not in parent_semi_anti}
+        col_index = cur.column_index
+        for col in cur.columns:
+            if id(col) not in col_index:
+                continue
+            table = col.table
+            if table:
+                if table not in local and (
+                    table not in semi_anti or table != enclosing_semi_join(col, cur)
+                ):
+                    ext_columns.append(col)
+            elif not cur.sources and not isinstance(cur.expression, exp.SetOperation):
+                has_unqualified_external = True
+        for tc in cur.table_columns:
+            if tc.name not in local and (
+                tc.name not in semi_anti or tc.name != enclosing_semi_join(tc, cur)
+            ):
+                ext_table_cols.add(tc.name)
+        for _, reference in cur.references:
+            unwrapped = reference.unnest()
+            if isinstance(unwrapped, exp.Values):
+                for node in find_all_in_scope(
+                    unwrapped, exp.Column, exp.TableColumn, *exp.UNWRAPPED_QUERIES
+                ):
+                    if isinstance(node, exp.Column):
+                        if node.table:
+                            if node.table not in bound:
+                                ext_columns.append(node)
+                        else:
+                            has_unqualified_external = True
+                    elif isinstance(node, exp.TableColumn):
+                        if node.name not in bound:
+                            ext_table_cols.add(node.name)
+                    elif nested_scope := build_scope(node):
+                        stack.append((nested_scope, bound))
+        for child in cur.subquery_scopes:
+            child_bound = local
+            if semi_anti and (sj := enclosing_semi_join(child.expression, cur)):
+                child_bound = local | {sj}
+            stack.append((child, child_bound))
+        for child in itertools.chain(
+            cur.cte_scopes,
+            cur.derived_table_scopes,
+            cur.udtf_scopes,
+            cur.set_operation_scopes,
+        ):
+            stack.append((child, bound))
+    return ext_columns, ext_table_cols, has_unqualified_external
+
+
+def _is_pushable_join_subquery(predicate: exp.Expr, subqueries: list[exp.Expr]) -> bool:
+    if (
+        not isinstance(predicate, (exp.GT, exp.GTE, exp.LT, exp.LTE))
+        or len(subqueries) != 1
+        or not isinstance(subqueries[0], exp.Select)
+    ):
+        return False
+    left, right = predicate.this, predicate.expression
+    return (
+        isinstance(left, exp.Column)
+        and isinstance(right, exp.Subquery)
+        and right.this is subqueries[0]
+    ) or (
+        isinstance(right, exp.Column)
+        and isinstance(left, exp.Subquery)
+        and left.this is subqueries[0]
+    )
+
+
+def _predicate_columns(
+    predicate: exp.Expr,
+) -> tuple[list[exp.Column], set[str], list[exp.Expr], bool]:
     columns: list[exp.Column] = []
     table_columns: set[str] = set()
     subqueries: list[exp.Expr] = []
-    for node in find_all_in_scope(predicate, exp.Column, exp.TableColumn, *exp.UNWRAPPED_QUERIES):
+    for node in find_all_in_scope(
+        predicate, exp.Column, exp.TableColumn, *exp.UNWRAPPED_QUERIES, exp.Values
+    ):
         if isinstance(node, exp.Column):
             columns.append(node)
         elif isinstance(node, exp.TableColumn):
             table_columns.add(node.name)
         else:
             subqueries.append(node)
-    has_subquery = bool(subqueries)
+    has_correlated_subquery = False
     for subquery in subqueries:
+        if isinstance(subquery, exp.Values):
+            for node in find_all_in_scope(subquery, exp.Column, exp.TableColumn):
+                has_correlated_subquery = True
+                if isinstance(node, exp.Column):
+                    columns.append(node)
+                else:
+                    table_columns.add(node.name)
+            continue
         subquery_scope = build_scope(subquery)
         if subquery_scope:
-            if subquery_scope.external_columns:
-                columns.extend(subquery_scope.external_columns)
-            table_columns.update(
-                external_table_column_names(subquery_scope, assume_correlated=True)
-            )
-    return columns, table_columns, has_subquery
+            ext_cols, ext_table_cols, has_unqual_ext = _subquery_external_refs(subquery_scope)
+            if ext_cols or ext_table_cols or has_unqual_ext:
+                has_correlated_subquery = True
+                columns.extend(ext_cols)
+                table_columns.update(ext_table_cols)
+    return columns, table_columns, subqueries, has_correlated_subquery
 
 
 def _predicate_table_names(predicate: exp.Expr, exclude: str = "") -> set[str]:
-    columns, table_columns, _ = _predicate_columns(predicate)
+    columns, table_columns, _, _ = _predicate_columns(predicate)
     tables = {c.table for c in columns if c.table} | table_columns
     tables.discard(exclude)
     return tables
@@ -485,12 +584,23 @@ def _columns_resolvable_in_select(
     table: str,
     columns: list[exp.Column],
 ) -> bool:
+    has_star = False
     select_names: set[str] = set()
     select_names_lower: Counter[str] = Counter()
     for projection in select.selects:
         if projection.is_star:
-            star = projection.this if isinstance(projection, exp.Column) else projection
-            if isinstance(star, exp.Star) and (star.args.get("replace") or star.args.get("rename")):
+            has_star = True
+            if isinstance(projection, exp.Column):
+                if (
+                    projection.db
+                    or projection.catalog
+                    or (projection.table and projection.table != table)
+                ):
+                    return False
+                star = projection.this
+            else:
+                star = projection
+            if not isinstance(star, exp.Star) or any(star.args.values()):
                 return False
             continue
         name = projection.alias if isinstance(projection, exp.Alias) else projection.name
@@ -508,6 +618,8 @@ def _columns_resolvable_in_select(
         if col.table != table:
             continue
         lower_name = col.name.lower()
+        if has_star and lower_name in select_names_lower:
+            return False
         if col.name in select_names and select_names_lower[lower_name] == 1:
             continue
         if lower_name in select_names_lower or not single_matching_source:
@@ -520,13 +632,15 @@ def nodes_for_predicate(
     predicate: exp.Expr,
     sources: Sources,
     scope_ref_count: Mapping[int, int],
+    allow_uncorrelated_scalar_subquery: bool = True,
 ) -> dict[str, exp.Expr]:
     if predicate.find(*exp.NONDETERMINISTIC_FUNCTIONS):
         return {}
     nodes: dict[str, exp.Expr] = {}
     if has_unqualified_column(predicate):
         return {}
-    columns, table_columns, has_subquery = _predicate_columns(predicate)
+    columns, table_columns, subqueries, has_correlated_subquery = _predicate_columns(predicate)
+    has_subquery = bool(subqueries)
     tables = {c.table for c in columns if c.table} | table_columns
     where_condition = isinstance(predicate.find_ancestor(exp.Join, exp.Where), exp.Where)
 
@@ -579,7 +693,14 @@ def nodes_for_predicate(
                 or node.kind == "ARRAY"
                 or node.is_semi_or_anti_join
                 or isinstance(node.this, exp.Lateral)
-                or (has_subquery and isinstance(predicate, exp.EQ))
+                or (
+                    has_subquery
+                    and (
+                        not allow_uncorrelated_scalar_subquery
+                        or has_correlated_subquery
+                        or not _is_pushable_join_subquery(predicate, subqueries)
+                    )
+                )
             ):
                 return {}
             else:
@@ -604,8 +725,10 @@ def nodes_for_predicate(
             # we can't push down predicates to select statements if they are referenced in
             # multiple places.
             if (
-                not node.args.get("group")
+                node.args.get("from_")
+                and not node.args.get("group")
                 and scope_ref_count[id(source)] < 2
+                and not (isinstance(source, Scope) and is_materialized_cte(source))
                 and not has_subquery
                 and not has_alias_column_names
                 # These clauses select rows before the outer predicate runs

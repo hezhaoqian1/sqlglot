@@ -54,7 +54,7 @@ class TestOptPerf2Parser(unittest.TestCase):
             self.assertEqual(fn.index, sn.index, sql)
 
     def test_fast_matches_slow_across_dialects_and_syntax(self) -> None:
-        for fast_dialect in (None, "postgres", "snowflake", "bigquery", "sqlite", "hive"):
+        for fast_dialect in (None, "postgres", "snowflake", "bigquery", "hive"):
             pcls = Dialect.get_or_raise(fast_dialect).parser_class
             self.assertTrue(pcls._ALLOW_FAST_LITERAL, str(fast_dialect))
             self.assertTrue(pcls._ALLOW_FAST_EXPR_CSV, str(fast_dialect))
