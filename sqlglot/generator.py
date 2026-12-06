@@ -6408,6 +6408,41 @@ class Generator:
             return exp.paren(result, copy=False)
         return result
 
+    def _is_boolean_predicate_context(self, expression: exp.Expr) -> bool:
+        node: exp.Expr = expression
+        parent = node.parent
+        while isinstance(parent, exp.Paren):
+            node = parent
+            parent = node.parent
+
+        return (
+            isinstance(
+                parent,
+                (
+                    exp.Where,
+                    exp.Having,
+                    exp.Qualify,
+                    exp.Connector,
+                    exp.Not,
+                    exp.Check,
+                    exp.CheckColumnConstraint,
+                ),
+            )
+            or (
+                isinstance(parent, exp.If)
+                and (node is parent.this or node.arg_key == "this")
+                and not (isinstance(parent.parent, exp.Case) and parent.parent.this is not None)
+            )
+            or (
+                isinstance(parent, (exp.Join, exp.Merge))
+                and (node is parent.args.get("on") or node.arg_key == "on")
+            )
+            or (
+                isinstance(parent, exp.When)
+                and (node is parent.args.get("condition") or node.arg_key == "condition")
+            )
+        )
+
     def nanvl_sql(self, expression: exp.Nanvl) -> str:
         this = expression.this
         expr = expression.expression

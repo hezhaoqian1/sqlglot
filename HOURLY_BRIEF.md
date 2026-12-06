@@ -1,12 +1,12 @@
 # HOURLY_BRIEF.md — SQLGlot Hardening Lab Brief
 
-**Updated**: 2026-12-07 01:59 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, pushed to `github` fork at `b9dcd1e` — **398 local commits**, full `unittest` **`2,862/2,862` OK** with `SQLGLOT_TEST_MAX_WORKERS=2`, 33-dialect AST gate `1,982/2,015`, 0 unintended diffs)
+**Updated**: 2026-12-07 04:19 +08:00 | **Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, pushed to `github` fork at `0fafe36` — **412 local commits**, full `unittest` **`2,886/2,886` OK** with `SQLGLOT_TEST_MAX_WORKERS=2`, 33-dialect AST gate `1,982/2,015`, 0 unintended diffs)
 
 ---
 
-## 0.0b 跨方言聚合专题（`AGG-1a`–`1d`，15 笔提交）+ 全 33 具名方言覆盖矩阵 + `AUDIT-FIX-11`–`13` + 搭档合入汇总（`cdebd3f`–`b9dcd1e`）
+## 0.0b 跨方言聚合专题（`AGG-1a`–`1d` + `AUDIT-FIX-14`，17 笔提交）+ 全 33 具名方言覆盖矩阵 + `AUDIT-FIX-11`–`15` + 搭档合入汇总（`cdebd3f`–`0fafe36`）
 
-> 本阶段围绕**跨方言条件/布尔聚合**（`AGG-1a`–`1d`，共 **15 笔提交**，其中 `AGG-1c1/1c2/1d` 全部按**单方言逐笔提交**）、主机内存保护（`9cba5cc` `SQLGLOT_TEST_MAX_WORKERS` 并与搭档 `87d665b` 去重）、第 6/7 轮只读深审修复（`AUDIT-FIX-11`–`13`）、以及搭档 `oss-sqlglot-2` 的 **4 次零冲突 `--no-ff` 合入**（`OPT-SIMP-1`、`EXEC-7`、`e723ba0`、`OPT-AUDIT-4 R2 + EXEC-8`）共推进 **43 个提交**（`355 -> 398`），全量纯 Python `unittest` 升至 **`2,862 / 2,862 OK`**（`SQLGLOT_TEST_MAX_WORKERS=2`），33 方言 AST 门禁 **`1,982 / 2,015`（0 新增差异）**。
+> 本阶段围绕**跨方言条件/布尔聚合**（`AGG-1a`–`1d` 15 笔 + `AUDIT-FIX-14a/14b` 2 笔边界收尾，共 **17 笔提交**，其中 `AGG-1c1/1c2/1d` 全部按**单方言逐笔提交**）、主机内存保护（`9cba5cc` `SQLGLOT_TEST_MAX_WORKERS` 并与搭档 `87d665b` 去重）、第 6/7 轮只读深审修复（`AUDIT-FIX-11`–`15`）、以及搭档 `oss-sqlglot-2` 的 **5 次零冲突 `--no-ff` 合入**（`OPT-SIMP-1`、`EXEC-7`、`e723ba0`、`OPT-AUDIT-4 R2 + EXEC-8`、`OPT-ELIM-2a/2b R2 + PERF-10a R2`）共推进 **57 个提交**（`355 -> 412`），全量纯 Python `unittest` 升至 **`2,886 / 2,886 OK`**（`SQLGLOT_TEST_MAX_WORKERS=2`），33 方言 AST 门禁 **`1,982 / 2,015`（0 新增差异）**。
 
 ### 一、本轮方言聚合（`AGG-1a`–`1d`）已补方言与函数汇总
 
@@ -27,30 +27,25 @@
 | `AGG-1d` | `97aba11` | **Dremio** | `BOOL_OR` / `BOOL_AND` | 核验 Dremio 官方文档确认 `BOOL_OR(b1, b2)`/`BOOL_AND(b1, b2)` 为双参标量函数，聚合改用 3VL 安全 `CASE WHEN` |
 | `AGG-1d` | `3c2602e` | **Drill** | `BOOL_OR` / `BOOL_AND` | 映射 Apache Drill 原生单参聚合 `BOOL_OR` / `BOOL_AND` |
 | `AGG-1d` | `670c547` | **Exasol** | `COUNT_IF` | 接入 `count_if_to_count`，生成 Exasol 原生 `COUNT(IF x > 0 THEN 1 ELSE NULL ENDIF)` |
+| `AUDIT-FIX-14a/14b` | `e715fd2`, `7687586` | **Base / T-SQL / Oracle / Teradata / Dremio / ClickHouse / Hive** | `BOOL_OR` / `BOOL_AND` 边界加固 | 提升 `_is_boolean_predicate_context` 至基类；解包 `Order`/`IgnoreNulls`（`Distinct` 前后与内层）；扩充 8 个非 `Predicate` 布尔函数与 `is_type(BOOLEAN)`（T-SQL `bool_col_is_predicate=False` 防 `BIT` `Msg 4145`）；Oracle/Teradata/Dremio 谓词上下文补 `= 1`（不越 `Filter`/`Window`）；Oracle/Teradata/Dremio/ClickHouse/Hive 剥离外层 `IGNORE NULLS` |
 
-> **小计**：`COUNT_IF` 共补齐/修复 **16 个具名方言 + DuckDB `< 1.2`**；`BOOL_OR`/`BOOL_AND` 共补齐/修复 **14 个具名方言**（Oracle、SQLite、T-SQL、Fabric、MySQL、Doris、StarRocks、Teradata、Hive、DuckDB、SingleStore、ClickHouse、Dremio、Drill）；DuckDB 同步修复 `BOOLXOR_AGG` 的 `DISTINCT`/`ORDER BY`/`IGNORE NULLS`。
+> **小计**：`COUNT_IF` 共补齐/修复 **16 个具名方言 + DuckDB `< 1.2`**；`BOOL_OR`/`BOOL_AND` 共补齐/修复 **14 个具名方言**（Oracle、SQLite、T-SQL、Fabric、MySQL、Doris、StarRocks、Teradata、Hive、DuckDB、SingleStore、ClickHouse、Dremio、Drill）并完成全部 `ORDER BY` / 布尔函数 / `BOOLEAN` 列 / 谓词 `= 1` / 外层 `IGNORE NULLS` 边界收尾；DuckDB 同步修复 `BOOLXOR_AGG` 的 `DISTINCT`/`ORDER BY`/`IGNORE NULLS`。
 
-### 二、全 33 具名方言 `AGG-1` 覆盖盘点与剩余未覆盖项（`HEAD = b9dcd1e` 实测）
+### 二、全 33 具名方言 `AGG-1` 覆盖盘点与剩余未覆盖项（`HEAD = 0fafe36` 实测）
 
 | 聚合函数 | 原生支持（已正确映射） | 本轮已补模拟 / 加固 | 仍未覆盖（输出回退原函数名或已知缺陷） |
 | :--- | :--- | :--- | :--- |
-| **`COUNT_IF`** | **10 个**：`athena`, `bigquery` (`COUNTIF`), `clickhouse` (`countIf`), `databricks`, `duckdb >= 1.2` (`COUNT_IF((...) IS TRUE)`), `dune`, `presto`, `snowflake`, `spark`, `trino` | **16 个**（+ `duckdb < 1.2`）：`doris`, `exasol`, `fabric`, `hive`, `materialize`, `mysql`, `oracle`, `postgres`, `redshift`, `risingwave`, `singlestore`, `spark2`, `sqlite`, `starrocks`, `teradata`, `tsql` | **7 个**：SQL 引擎 **`dremio`, `drill`, `druid`**（缺原生 `COUNT_IF`，可补 `count_if_to_count`）；BI/DSL 方言 **`dax`, `prql`, `solr`, `tableau`** |
-| **`BOOL_OR` / `BOOL_AND`** | **15 个**：`athena`, `bigquery` (`LOGICAL_OR/AND`), `databricks`, `drill` *(本轮 `3c2602e`)*, `duckdb` *(本轮 `557b131`)*, `dune`, `materialize`, `postgres`, `presto`, `redshift`, `risingwave`, `snowflake` (`BOOLOR_AGG/BOOLAND_AGG`), `spark`, `spark2`, `trino` | **12 个**：`clickhouse`, `doris`, `dremio`, `fabric`, `hive`, `mysql`, `oracle`, `singlestore`, `sqlite`, `starrocks`, `teradata`, `tsql` *(另 `drill`/`duckdb` 已计入左侧原生)* | **6 个**：SQL 引擎 **`exasol`**（原生为 `ANY`/`SOME`/`EVERY`）、**`druid`**；BI/DSL 方言 **`dax`, `prql`, `solr`, `tableau`** |
-| **`BOOLXOR_AGG`** | **1 个**：`snowflake` | **1 个**：`duckdb`（`COUNT_IF(CAST(x AS BOOLEAN)) = 1` — **已知缺口**：空表/全 NULL 组返 `FALSE` 非 Snowflake 的 `NULL`） | **31 个**：除 `snowflake`/`duckdb` 外全部回退为 `BOOLXOR_AGG(x)` |
+| **`COUNT_IF`** | **10 个**：`athena`, `bigquery` (`COUNTIF`), `clickhouse` (`countIf`), `databricks`, `duckdb >= 1.2` (`COUNT_IF((...) IS TRUE)`), `dune`, `presto`, `snowflake`, `spark`, `trino` | **16 个**（+ `duckdb < 1.2`）：`doris`, `exasol`, `fabric`, `hive`, `materialize`, `mysql`, `oracle`, `postgres`, `redshift`, `risingwave`, `singlestore`, `spark2`, `sqlite`, `starrocks`, `teradata`, `tsql` | **7 个**：SQL 引擎 **`dremio`, `drill`, `druid`**（缺原生 `COUNT_IF`，0 引脚可补）；BI/DSL 方言 **`dax`, `prql`, `solr`, `tableau`** |
+| **`BOOL_OR` / `BOOL_AND`** | **15 个**：`athena`, `bigquery` (`LOGICAL_OR/AND`), `databricks`, `drill` *(本轮 `3c2602e`)*, `duckdb` *(本轮 `557b131`)*, `dune`, `materialize`, `postgres`, `presto`, `redshift`, `risingwave`, `snowflake` (`BOOLOR_AGG/BOOLAND_AGG`), `spark`, `spark2`, `trino` | **12 个**：`clickhouse`, `doris`, `dremio`, `fabric`, `hive`, `mysql`, `oracle`, `singlestore`, `sqlite`, `starrocks`, `teradata`, `tsql` *(另 `drill`/`duckdb` 已计入左侧原生；全部边界已在 `e715fd2`/`7687586` 收尾)* | **6 个**：SQL 引擎 **`exasol`**（原生为 `ANY`/`SOME`/`EVERY`，注意勿动 `EVERY` 解析引脚）、**`druid`**（0 引脚可补 `case_when=True, predicate_eq_one=True`）；BI/DSL 方言 **`dax`, `prql`, `solr`, `tableau`** |
+| **`BOOLXOR_AGG`** | **1 个**：`snowflake` | **1 个**：`duckdb >= 1.2`（`COUNT_IF(CAST(x AS BOOLEAN)) = 1`，DuckDB 2.0.1 实测空表/全 NULL 均正确返 `[(None,)]`；仅 **`duckdb < 1.2`** 走 `count_if_to_count` 返 `FALSE` 且 `OVER`/`FILTER` 位置待加固） | **31 个**：除 `snowflake`/`duckdb` 外全部回退为 `BOOLXOR_AGG(x)` |
 
-**仍待补齐的聚合边界与下一阶段 `AGG-2` 缺口（实测已确认）**：
-1. **`AGG-1` 剩余边界（即将于 `AUDIT-FIX-14` 修复，0 引脚）**：
-   - `build_logical_agg_max_min` 漏解包内层 `exp.Order`（`BOOL_OR(x > 0 ORDER BY y)` 产出非法 `ORDER BY y <> 0`）；
-   - `_LOGICAL_AGG_PREDICATE_TYPES` 漏非 `Predicate` 布尔函数（`JSONExists`/`JSONBExists`/`StartsWith`/`EndsWith`/`Contains`/`Booland`/`Boolor`/`Boolnot`）与 `is_type(BOOLEAN)`；
-   - Oracle / Teradata / Dremio 在 `HAVING` / `CASE WHEN` / `NOT` / `IIF` 谓词上下文裸输出 `1`/`0` 报错，需补 `= 1`；
-   - Oracle / ClickHouse / Dremio 未剥离外层 `IGNORE NULLS`。
-2. **`AGG-2` 其他聚合函数未覆盖缺口（已实测采样全 33 方言）**：
-   - **`ANY_VALUE(x)` 泄露 `IGNORE NULLS` 语法崩库**：DuckDB 解析 `ANY_VALUE(x)` 为 `IgnoreNulls(AnyValue(x))`，转译至 **Snowflake、BigQuery、Presto/Trino/Athena/Dune、Oracle、ClickHouse、T-SQL/Fabric（`MAX(x) IGNORE NULLS`）、Hive/Spark2（`FIRST(x) IGNORE NULLS`）、Redshift、Teradata、Exasol、Dremio、Drill、Druid** 全部输出非法 `IGNORE NULLS`（Spark 3+/Databricks 原生支持需保留）。
-   - **`STDDEV` / `VARIANCE` 静默分母错误（P0）**：**Hive** `STD`/`STDDEV`/`VARIANCE` 为总体（`STDDEV_POP`/`VAR_POP`）非样本（`spark2.py` 需恢复样本映射）；**Oracle** `STDDEV` 缺 `single_value_returns_zero`；**T-SQL/Fabric** 缺 `STDEVP`/`VAR`/`VARP`/`APPROX_COUNT_DISTINCT` 双向映射。
-   - **`MEDIAN`**：**BigQuery**、**T-SQL/Fabric** `SUPPORTS_MEDIAN` 误为 `True`（输出不存在的 `MEDIAN(x)`）；**SingleStore** 应为 `True`（误退化为 `PERCENTILE_CONT`）；**MySQL / Presto / Trino / SQLite / Hive** 退化为不存在的 `PERCENTILE_CONT(x, 0.5)` 且缺告警。
-   - **`BIT_AND` / `BIT_OR` / `BIT_XOR`**：**MySQL / ClickHouse** 空表或全 NULL 组返 `UINT64_MAX`/`-1`/`0` 非 `NULL`（有上游引脚）；**Oracle** 缺 `BIT_{AND,OR,XOR}_AGG`；**Trino** 缺 `BITWISE_XOR_AGG` 告警；**T-SQL/Fabric/Hive/Teradata/Exasol/Drill/Druid** 全部回退为 `BITWISE_AND_AGG(x)`。
+**仍待补齐的下一阶段 `AGG-2` 缺口（已实测采样全 33 方言）**：
+1. **`ANY_VALUE(x)` 泄露 `IGNORE NULLS` 语法崩库**：DuckDB 解析 `ANY_VALUE(x)` 为 `IgnoreNulls(AnyValue(x))`，转译至 **Snowflake、BigQuery、Presto/Trino/Athena/Dune、Oracle、ClickHouse、T-SQL/Fabric（`MAX(x) IGNORE NULLS`）、Hive/Spark2（`FIRST(x) IGNORE NULLS`）、Redshift、Teradata、Exasol、Dremio、Drill、Druid** 全部输出非法 `IGNORE NULLS`（Spark 3+/Databricks 原生支持需保留）。
+2. **`STDDEV` / `VARIANCE` 静默分母错误（P0）**：**Hive** `STD`/`STDDEV`/`VARIANCE` 为总体（`STDDEV_POP`/`VAR_POP`）非样本（`spark2.py` 需恢复样本映射）；**Oracle** `STDDEV` 缺 `single_value_returns_zero`；**T-SQL/Fabric** 缺 `STDEVP`/`VAR`/`VARP`/`APPROX_COUNT_DISTINCT` 双向映射。
+3. **`MEDIAN`**：**BigQuery**、**T-SQL/Fabric** `SUPPORTS_MEDIAN` 误为 `True`（输出不存在的 `MEDIAN(x)`）；**SingleStore** 应为 `True`（误退化为 `PERCENTILE_CONT`）；**MySQL / Presto / Trino / SQLite / Hive** 退化为不存在的 `PERCENTILE_CONT(x, 0.5)` 且缺告警。
+4. **`BIT_AND` / `BIT_OR` / `BIT_XOR`**：**MySQL / ClickHouse** 空表或全 NULL 组返 `UINT64_MAX`/`-1`/`0` 非 `NULL`（有上游引脚）；**Oracle** 缺 `BIT_{AND,OR,XOR}_AGG`；**Trino** 缺 `BITWISE_XOR_AGG` 告警；**T-SQL/Fabric/Hive/Teradata/Exasol/Drill/Druid** 全部回退为 `BITWISE_AND_AGG(x)`。
 
-### 三、同期审计修复、工程加固与搭档合入（`0ce03f9`–`b9dcd1e`）
+### 三、同期审计修复、工程加固与搭档合入（`0ce03f9`–`0fafe36`）
 
 | Commit | 批次 / 涉及模块 | 原来错成什么样 | 修复与验证结果 |
 | :--- | :--- | :--- | :--- |
@@ -62,11 +57,13 @@
 | `1a56c84` | merge `e723ba0` + `87d665b` | `Tokenizer._CORE_TABLES_CACHE` 运行时污染类属性 + 清理搭档重复 `test_max_workers()` | 模块级 `WeakKeyDictionary` + 双冷进程测试，零冲突合入（`13/13 OK`） |
 | `c2f3494` | merge `OPT-AUDIT-4 R2` + `EXEC-8` | R1 退回修复 `qualify_columns.py` `_is_bound_in_parent` + 执行器 `FILTER`/惰性 `COALESCE`/`IF`/`NULL` 安全等值/`NaN` 去重 | `766f0a09` 双项 `APPROVE`，零冲突合入 `7f98c8a`（`253/253 OK`） |
 | `b9dcd1e` | `AUDIT-FIX-13`（4 文件） | **`connector_sql` 绕过 `TRANSFORMS[exp.Xor]`** 致 7 方言 `c AND BOOLXOR(a, b)` / `a OR b XOR c` 吐非法 `XOR` 崩库；`bool_xor_sql`/`_xor_sql`/`xor_sql` 缺内外层括号静默算错；`no_filter_sql` 漏解包内层 `Limit`/`Order`/`HavingMax`/`IgnoreNulls`/`RespectNulls`；`median_sql`/`variance_sql` `copy=False` 篡改 | 补 `TRANSFORMS` 门控与完整 `Xor` 优先级（DuckDB 2.0.1 & SQLite 3.53.1 全 27 行 3VL 真值表一致）、循环解包 `no_filter_sql` 修饰符、修复 `median_sql`/`variance_sql` 非破坏拷贝（TDD RED `42 FAIL/5 ERR` -> **`2,862/2,862 OK`**） |
+| `e715fd2` / `7687586` | `AUDIT-FIX-14a/14b`（4 + 6 文件） | `BOOL_OR`/`BOOL_AND` 内层 `Order` 产非法 `ORDER BY y <> 0`、8 类布尔函数/`BOOLEAN` 列被加 `<> 0`（Oracle `ORA-00907`/Dremio 类型错）、Oracle/Teradata/Dremio 谓词上下文裸 `1`/`0` 报错、外层 `IGNORE NULLS` 泄露 | 提升 `_is_boolean_predicate_context`、双侧解包 `Order`/`IgnoreNulls`、T-SQL `bool_col_is_predicate=False` 守卫、谓词上下文 `= 1`（不越 `Filter`/`Window`）、5 方言剥离外层 `IGNORE NULLS`（TDD RED `25 FAIL/1 ERR` -> **`2,871/2,871 OK`**） |
+| `3ed0d21` | `AUDIT-FIX-15`（5 文件） | 执行器 `SUM/ARRAY_AGG/FIRST` + `IGNORE/RESPECT NULLS` + `FILTER` 报 `SyntaxError`/`NameError` 或漏滤 `None`；DuckDB `_bitwise_agg_sql` 缺 `None`/`Distinct` 且 `annotate_types` 原地污染；`dialect.py` 6 处 `copy=False` 篡改；`parser.py` 吞 `||`/`&`/`|`/`^` 换行注释 | 共享 `_distinct_agg_arg_sql` 统一处理单/多参 `DISTINCT` 与 `IgnoreNulls`/`RespectNulls`、DuckDB 递归强转与 `arg.copy()`、消除 6 处 `copy=False` 篡改、保真位运算/拼接注释（`c3250500` R2 `APPROVE`，**`2,875/2,875 OK`**） |
+| `0fafe36` | merge `OPT-ELIM-2a/2b R2` + `PERF-10a R2` | 搭档 `9fc2ffe` + `32626eb` + `17b55e5`（未提升局部 `WITH` 遮蔽 CTE、隐式 lateral 派生表防误提、每层 `RIGHT`/`FULL JOIN` 仅藏自身 LHS 含 `Join.joins`、`case_insensitive` 局部源）+ `01aae31` + `713c145`（`pushdown_predicates` 缓存提速 `1.70x` wide views / `1.25x` TPC-H + 空引号别名 `""` 修复） | R1 检出 2 项回归退回，R2 获 `c3250500` 双项 `APPROVE`，零冲突 `--no-ff` 合入，全量纯 Python `unittest` **`2,886/2,886 OK`**（`447.4s`）、AST 门禁 `1,982/2,015` 0 新增差异 |
 
 ### 四、当前待办与协作状态
-- **已退役 3 个 100h+ 旧子代理**（`766f0a09` / `57d1231f` / `af53f5e2`），其全部未消化结论（Round-7/8、数组/日期 Top-10 P0、`STR-5c`/`AGG-2`）已完整归档至 `SYNC.md` `[2026-12-07 01:59]` 与 `MEMORY.md`，轮换新子代理接手。
-- **搭档待审合**：`OPT-ELIM-2a/2b`（`9fc2ffe`, `32626eb`）+ `PERF-10a`（`01aae31`，`670c547..01aae31`，6 文件零重叠），已派新 `Pre-Commit Reviewer` 纯静态审查。
-- **逐批执行队列（先 RED 复现再修，单方言/单切口提交）**：`AUDIT-FIX-14` → `AUDIT-FIX-15` → 数组/日期 0 引脚 P0 → `STR-5c` & `AGG-2` → 优化器 Round-8 P0（避开搭档 `PERF-10b` 锁 `simplify.py`）。
+- **3 个全新零 Python 只读常驻子代理已稳定接手**（`c3250500` / `9dac2fbc` / `5d621760`），退役旧子代理的全部线索已归档 `SYNC.md` `[2026-12-07 01:59]` & `[02:29]`；15 分钟守护心跳 `task-10151` 运行中。
+- **双边零重叠分工已锁定**：搭档 `oss-sqlglot-2` 独占优化器/执行器侧（`OPT-TYPE-2` `annotate_types.py` → `OPT-SIMP-2` `simplify.py` → `EXEC-9a/9b` `planner.py`/`env.py` → Round-8 纯优化器 P0）；我方专注方言转译/生成器/解析器侧：**`ARR-DT-1`**（DuckDB `ArrayOverlaps` 括号 & `ArrayContains` `Boolean(False)`、`week_unit_to_dow` 引号 `'week'`、SQLite `DateDiff(date_part_boundary=False)`）→ `ArraySlice`/`ArrayDistinct`/`Week` → `STR-5c` & `AGG-2` → Round-8 #5 `arrayany_sql`。
 
 ---
 
