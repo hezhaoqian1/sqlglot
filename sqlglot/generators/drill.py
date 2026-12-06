@@ -82,6 +82,8 @@ class DrillGenerator(generator.Generator):
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("LEVENSHTEIN_DISTANCE")
         ),
+        exp.LogicalOr: rename_func("BOOL_OR"),
+        exp.LogicalAnd: rename_func("BOOL_AND"),
         exp.PartitionedByProperty: lambda self, e: f"PARTITION BY {self.sql(e, 'this')}",
         exp.RegexpLike: rename_func("REGEXP_MATCHES"),
         exp.StrToDate: _str_to_date,
