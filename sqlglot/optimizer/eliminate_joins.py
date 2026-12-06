@@ -7,6 +7,7 @@ from sqlglot import Schema, expressions as exp
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
+    enclosing_semi_join,
     has_unqualified_correlated_column,
     is_auto_grouping_element,
     is_comma_join,
@@ -285,10 +286,8 @@ def _join_is_used(scope: Scope, join: exp.Join, alias: str, inner_source: Scope)
         ):
             return True
 
-        if (
-            any(name == alias for name, _ in child.references)
-            or alias in child.semi_or_anti_join_tables
-        ):
+        semi_anti = child.semi_or_anti_join_tables
+        if any(name == alias and name not in semi_anti for name, _ in child.references):
             continue
 
         if any(
@@ -298,7 +297,9 @@ def _join_is_used(scope: Scope, join: exp.Join, alias: str, inner_source: Scope)
             return True
 
         if any(
-            tc.name.lower() == alias_lower and id(tc) not in on_clause_nodes
+            tc.name.lower() == alias_lower
+            and id(tc) not in on_clause_nodes
+            and (tc.name not in semi_anti or enclosing_semi_join(tc, child) != tc.name)
             for tc in child.table_columns
         ):
             return True
@@ -307,11 +308,16 @@ def _join_is_used(scope: Scope, join: exp.Join, alias: str, inner_source: Scope)
             isinstance(star, exp.Column)
             and star.table.lower() == alias_lower
             and id(star) not in on_clause_nodes
+            and (star.table not in semi_anti or enclosing_semi_join(star, child) != star.table)
             for star in child.stars
         ):
             return True
 
-        stack.extend(child.subquery_scopes)
+        stack.extend(
+            sub
+            for sub in child.subquery_scopes
+            if alias not in semi_anti or enclosing_semi_join(sub.expression, child) != alias
+        )
         stack.extend(child.set_operation_scopes)
 
     return False

@@ -21,6 +21,20 @@ if t.TYPE_CHECKING:
 _DERIVED_TABLE_PRESERVED_ARGS = frozenset(("this", "alias", "joins"))
 
 
+def _is_non_deduplicable_root_cte(cte: exp.CTE, recursive: bool) -> bool:
+    if cte.args.get("scalar") or cte.args.get("key_expressions") or not cte.this:
+        return True
+    if not recursive:
+        return False
+    alias = cte.alias
+    if not alias:
+        return False
+    alias_lower = alias.lower()
+    return any(
+        not table.db and table.name.lower() == alias_lower for table in cte.this.find_all(exp.Table)
+    )
+
+
 def _find_cte(expression: exp.Expr) -> exp.CTE | None:
     parent = expression.parent
     while isinstance(parent, exp.Subquery):
@@ -124,6 +138,7 @@ def eliminate_subqueries(expression: E) -> E:
             if (
                 not cte_parent.alias_column_names
                 and _is_deduplicable_cte(cte_parent.this)
+                and not _is_non_deduplicable_root_cte(cte_parent, bool(recursive))
                 and cte_parent.this not in existing_ctes
             ):
                 existing_ctes[cte_parent.this] = cte_parent.alias
