@@ -729,6 +729,11 @@ class PostgresGenerator(generator.Generator):
             )
         )
 
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+        return self.sql(exp.Extract(this=exp.var("WEEK"), expression=expression.this.copy()))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
             return super().extract_sql(expression)

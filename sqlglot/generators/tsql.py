@@ -519,6 +519,11 @@ class TSQLGenerator(generator.Generator):
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return self.func("DATEPART", "WEEKDAY", expression.this)
 
+    def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
+        if expression.this is None:
+            return self.function_fallback_sql(expression)
+        return self.func("DATEPART", "ISO_WEEK", expression.this)
+
     def dayofweekiso_sql(self, expression: exp.DayOfWeekIso) -> str:
         dow = exp.DayOfWeek(this=expression.this.copy()) if expression.this else exp.DayOfWeek()
         zero_based_expr = exp.paren(exp.paren(dow + 5, copy=False) % 7, copy=False)

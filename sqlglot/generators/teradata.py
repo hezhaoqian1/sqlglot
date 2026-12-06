@@ -199,7 +199,12 @@ class TeradataGenerator(generator.Generator):
             and spec.text("end_side").upper() == "FOLLOWING"
         ):
             # This is the default frame of window aggregates with ORDER BY in Teradata
-            expression.set("spec", None)
+            copied = expression.copy()
+            copied.set("spec", None)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            return super().window_sql(copied)
 
         return super().window_sql(expression)
 
