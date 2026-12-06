@@ -355,10 +355,10 @@ def _ts_or_ds_add_sql(self: BigQueryGenerator, expression: exp.TsOrDsAdd) -> str
 
 
 def _ts_or_ds_diff_sql(self: BigQueryGenerator, expression: exp.TsOrDsDiff) -> str:
-    expression.this.replace(exp.cast(expression.this, exp.DType.TIMESTAMP))
-    expression.expression.replace(exp.cast(expression.expression, exp.DType.TIMESTAMP))
+    this = exp.cast(expression.this, exp.DType.TIMESTAMP)
+    expr = exp.cast(expression.expression, exp.DType.TIMESTAMP)
     unit = unit_to_var(expression)
-    return self.func("DATE_DIFF", expression.this, expression.expression, unit)
+    return self.func("DATE_DIFF", this, expr, unit)
 
 
 def _unix_to_time_sql(self: BigQueryGenerator, expression: exp.UnixToTime) -> str:
@@ -1207,7 +1207,10 @@ class BigQueryGenerator(generator.Generator):
 
     def version_sql(self, expression: exp.Version) -> str:
         if expression.name == "TIMESTAMP":
-            expression.set("this", "SYSTEM_TIME")
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", "SYSTEM_TIME")
+            expression = copied
         return super().version_sql(expression)
 
     def contains_sql(self, expression: exp.Contains) -> str:
