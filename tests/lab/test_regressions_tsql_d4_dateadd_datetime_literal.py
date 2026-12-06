@@ -9,6 +9,12 @@ from sqlglot import ErrorLevel, parse_one
 
 
 class TestTSQLD4DateAddDateTimeLiteral(unittest.TestCase):
+    def setUp(self) -> None:
+        self.con = duckdb.connect()
+
+    def tearDown(self) -> None:
+        self.con.close()
+
     def test_tsql_dateadd_datetime_literals_duckdb_live(self):
         cases = [
             (
@@ -70,7 +76,7 @@ class TestTSQLD4DateAddDateTimeLiteral(unittest.TestCase):
                 duck_sql = parse_one(tsql, read="tsql").sql(
                     "duckdb", unsupported_level=ErrorLevel.RAISE
                 )
-                row = duckdb.execute(duck_sql).fetchone()
+                row = self.con.execute(duck_sql).fetchone()
                 assert row is not None
                 self.assertEqual(row[0], expected, msg=f"duckdb sql: {duck_sql}")
 
@@ -107,7 +113,7 @@ class TestTSQLD4DateAddDateTimeLiteral(unittest.TestCase):
                 duck_sql = parse_one(sql, read=dialect).sql(
                     "duckdb", unsupported_level=ErrorLevel.RAISE
                 )
-                row = duckdb.execute(duck_sql).fetchone()
+                row = self.con.execute(duck_sql).fetchone()
                 assert row is not None
                 self.assertEqual(row[0], expected, msg=f"duckdb sql: {duck_sql}")
 
