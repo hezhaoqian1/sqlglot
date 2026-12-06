@@ -3324,9 +3324,15 @@ class DuckDBGenerator(generator.Generator):
 
             # Overflow or nanoseconds detected - use INTERVAL arithmetic
             if nano:
-                sec = sec + nano.pop() / exp.Literal.number(1000000000.0)
+                sec = sec.copy() + nano.copy() / exp.Literal.number(1000000000.0)
+            else:
+                sec = sec.copy()
 
-            total_seconds = hour * exp.Literal.number(3600) + minute * exp.Literal.number(60) + sec
+            total_seconds = (
+                hour.copy() * exp.Literal.number(3600)
+                + minute.copy() * exp.Literal.number(60)
+                + sec
+            )
 
             return self.sql(
                 exp.Add(
@@ -3339,9 +3345,13 @@ class DuckDBGenerator(generator.Generator):
 
         # Default: MAKE_TIME
         if nano:
-            expression.set(
-                "sec", expression.args["sec"] + nano.pop() / exp.Literal.number(1000000000.0)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set(
+                "sec",
+                copied.args["sec"] + copied.args["nano"].pop() / exp.Literal.number(1000000000.0),
             )
+            expression = copied
 
         return rename_func("MAKE_TIME")(self, expression)
 
@@ -3581,7 +3591,10 @@ class DuckDBGenerator(generator.Generator):
                     f"Sampling method {method} is not supported with a discrete sample count, "
                     "defaulting to reservoir sampling"
                 )
-                expression.set("method", exp.var("RESERVOIR"))
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("method", exp.var("RESERVOIR"))
+                expression = copied
 
         return super().tablesample_sql(expression, tablesample_keyword=tablesample_keyword)
 
@@ -3618,13 +3631,22 @@ class DuckDBGenerator(generator.Generator):
             and not expression.method
             and (expression.kind in ("", "INNER", "OUTER"))
         ):
-            # Some dialects support `LEFT/INNER JOIN UNNEST(...)` without an explicit ON clause
-            # DuckDB doesn't, but we can just add a dummy ON clause that is always true
-            if isinstance(expression.this, exp.Unnest):
-                return super().join_sql(expression.on(exp.true()))
+            # Some dialects support `LEFT/INNER JOIN UNNEST(...)` or `LEFT JOIN LATERAL (...)`
+            # without an explicit ON clause. DuckDB requires ON TRUE to preserve join semantics.
+            if isinstance(expression.this, exp.Unnest) or (
+                isinstance(expression.this, exp.Lateral)
+                and (expression.side or expression.kind)
+                and expression.this.args.get("cross_apply") is None
+            ):
+                copied = expression.on(exp.true())
+                copied.parent = expression.parent
+                return super().join_sql(copied, join_op=join_op)
 
-            expression.set("side", None)
-            expression.set("kind", None)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("side", None)
+            copied.set("kind", None)
+            expression = copied
 
         return super().join_sql(expression, join_op=join_op)
 
@@ -5342,11 +5364,13 @@ class DuckDBGenerator(generator.Generator):
         return self.func("DATE_SUB", unit_to_str(expression), expr, this)
 
     def trim_sql(self, expression: exp.Trim) -> str:
-        expression.this.replace(_cast_to_varchar(expression.this))
-        if expression.expression:
-            expression.expression.replace(_cast_to_varchar(expression.expression))
+        copied = expression.copy()
+        copied.parent = expression.parent
+        copied.set("this", _cast_to_varchar(copied.this))
+        if copied.expression:
+            copied.set("expression", _cast_to_varchar(copied.expression))
 
-        result_sql = super().trim_sql(expression)
+        result_sql = super().trim_sql(copied)
         return _gen_with_cast_to_blob(self, expression, result_sql)
 
     def round_sql(self, expression: exp.Round) -> str:

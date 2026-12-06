@@ -569,33 +569,37 @@ class TSQLGenerator(generator.Generator):
         return self.sql(result)
 
     def timefromparts_sql(self, expression: exp.TimeFromParts) -> str:
-        nano = expression.args.get("nano")
+        copied = expression.copy()
+        copied.parent = expression.parent
+        nano = copied.args.get("nano")
         if nano is not None:
             nano.pop()
             self.unsupported("Specifying nanoseconds is not supported in TIMEFROMPARTS.")
 
-        if expression.args.get("fractions") is None:
-            expression.set("fractions", exp.Literal.number(0))
-        if expression.args.get("precision") is None:
-            expression.set("precision", exp.Literal.number(0))
+        if copied.args.get("fractions") is None:
+            copied.set("fractions", exp.Literal.number(0))
+        if copied.args.get("precision") is None:
+            copied.set("precision", exp.Literal.number(0))
 
-        return rename_func("TIMEFROMPARTS")(self, expression)
+        return rename_func("TIMEFROMPARTS")(self, copied)
 
     def timestampfromparts_sql(self, expression: exp.TimestampFromParts) -> str:
-        zone = expression.args.get("zone")
+        copied = expression.copy()
+        copied.parent = expression.parent
+        zone = copied.args.get("zone")
         if zone is not None:
             zone.pop()
             self.unsupported("Time zone is not supported in DATETIMEFROMPARTS.")
 
-        nano = expression.args.get("nano")
+        nano = copied.args.get("nano")
         if nano is not None:
             nano.pop()
             self.unsupported("Specifying nanoseconds is not supported in DATETIMEFROMPARTS.")
 
-        if expression.args.get("milli") is None:
-            expression.set("milli", exp.Literal.number(0))
+        if copied.args.get("milli") is None:
+            copied.set("milli", exp.Literal.number(0))
 
-        return rename_func("DATETIMEFROMPARTS")(self, expression)
+        return rename_func("DATETIMEFROMPARTS")(self, copied)
 
     def setitem_sql(self, expression: exp.SetItem) -> str:
         this = expression.this
@@ -639,7 +643,16 @@ class TSQLGenerator(generator.Generator):
     def create_sql(self, expression: exp.Create) -> str:
         kind = expression.kind
         exists = expression.args.get("exists")
-        expression.set("exists", None)
+        if (
+            exists
+            or kind in ("VIEW", "FUNCTION")
+            or (kind == "TABLE" and (expression.expression or expression.find(exp.LikeProperty)))
+        ):
+            copied = expression.copy()
+            copied.parent = expression.parent
+            expression = copied
+            if exists:
+                expression.set("exists", None)
 
         like_property = expression.find(exp.LikeProperty)
         if like_property:
@@ -713,7 +726,12 @@ class TSQLGenerator(generator.Generator):
             # If the Into expression has a temporary property, push this down to the Identifier
             table = expression.find(exp.Table)
             if table and isinstance(table.this, exp.Identifier):
-                table.this.set("temporary", True)
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied_table = copied.find(exp.Table)
+                if copied_table and isinstance(copied_table.this, exp.Identifier):
+                    copied_table.this.set("temporary", True)
+                expression = copied
 
         return f"{self.seg('INTO')} {self.sql(expression, 'this')}"
 

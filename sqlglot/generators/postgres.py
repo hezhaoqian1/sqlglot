@@ -258,7 +258,10 @@ def _json_extract_sql(
 
         # JSON_EXTRACT_PATH requires a key, so use an empty variadic array for the root path
         if len(path.expressions) == 1 and isinstance(path.expressions[0], exp.JSONPathRoot):
-            expression.set("expression", exp.Variadic(this=exp.Literal.string("{}")))
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("expression", exp.Variadic(this=exp.Literal.string("{}")))
+            expression = copied
 
         if expression.args.get("only_json_types"):
             return json_extract_segments(name, quoted_index=False, op=op)(self, expression)

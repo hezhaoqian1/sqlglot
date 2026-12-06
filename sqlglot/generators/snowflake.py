@@ -1063,16 +1063,16 @@ class SnowflakeGenerator(generator.Generator):
 
         # If an ORDER BY clause is present, we need to remove it from ARRAY_AGG
         # and add it later as part of the WITHIN GROUP clause
-        order = this if isinstance(this, exp.Order) else None
-        if order:
-            expression.set("this", order.this.pop())
+        if isinstance(this, exp.Order):
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied_order = copied.this
+            assert isinstance(copied_order, exp.Order)
+            copied.set("this", copied_order.this.pop())
+            expr_sql = super().arrayagg_sql(copied)
+            return self.sql(exp.WithinGroup(this=expr_sql, expression=copied_order))
 
-        expr_sql = super().arrayagg_sql(expression)
-
-        if order:
-            expr_sql = self.sql(exp.WithinGroup(this=expr_sql, expression=order))
-
-        return expr_sql
+        return super().arrayagg_sql(expression)
 
     def generateseries_sql(self, expression: exp.GenerateSeries) -> str:
         start = expression.args.get("start")
