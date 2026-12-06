@@ -6,7 +6,7 @@ from sqlglot.dialects.dialect import (
     json_path_key_only_name,
     rename_func,
     bool_xor_sql,
-    count_if_to_sum,
+    count_if_to_count,
     timestamptrunc_sql,
     date_add_interval_sql,
     timestampdiff_sql,
@@ -180,7 +180,7 @@ class SingleStoreGenerator(MySQLGenerator):
         exp.DayOfMonth: rename_func("DAY"),
         exp.Hll: rename_func("APPROX_COUNT_DISTINCT"),
         exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),
-        exp.CountIf: count_if_to_sum,
+        exp.CountIf: count_if_to_count,
         exp.LogicalOr: lambda self, e: f"MAX(ABS({self.sql(e, 'this')}))",
         exp.LogicalAnd: lambda self, e: f"MIN(ABS({self.sql(e, 'this')}))",
         exp.ApproxQuantile: unsupported_args("accuracy", "weight")(

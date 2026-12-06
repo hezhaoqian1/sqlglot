@@ -1714,6 +1714,45 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
     agg_arg = seq_get(agg.expressions, 0) if isinstance(agg, exp.Anonymous) else agg.this
     cond = expression.expression.this
 
+    # Folding the condition into COUNT_IF's predicate avoids an IF that returns a predicate, which
+    # dialects without a boolean type (e.g. T-SQL) reject
+    if isinstance(agg, exp.CountIf):
+        rewritten: exp.Expr | None = None
+        if isinstance(agg_arg, exp.Distinct):
+            inner_cond = seq_get(agg_arg.expressions, 0)
+            if inner_cond is not None:
+                rewritten = exp.CountIf(
+                    this=exp.Distinct(expressions=[exp.and_(cond, inner_cond)])
+                )
+        elif agg_arg is not None:
+            rewritten = exp.CountIf(this=exp.and_(cond, agg_arg))
+        if rewritten is not None:
+            rewritten.parent = expression.parent
+            rewritten.arg_key = expression.arg_key
+            rewritten.index = expression.index
+            return self.sql(rewritten)
+
+    # `COUNT(*/t.*) FILTER (WHERE cond)` counts qualifying rows, but a star can't be an IF
+    # argument: `IF(cond, *, NULL)` expands to multiple columns once the table has 2+ of
+    # them. Each dialect generates CountIf in its own way instead, e.g. COUNT_IF or COUNTIF.
+    if isinstance(agg, exp.Count) and (agg_arg is None or agg_arg.is_star):
+        rewritten_count = exp.CountIf(this=cond.copy())
+        rewritten_count.parent = expression.parent
+        rewritten_count.arg_key = expression.arg_key
+        rewritten_count.index = expression.index
+        return self.sql(rewritten_count)
+
+    copied = expression.copy()
+    copied.parent = expression.parent
+    copied.arg_key = expression.arg_key
+    copied.index = expression.index
+    agg = copied.this
+    if isinstance(agg, exp.IgnoreNulls):
+        agg = agg.this
+
+    agg_arg = seq_get(agg.expressions, 0) if isinstance(agg, exp.Anonymous) else agg.this
+    cond = copied.expression.this
+
     if isinstance(agg, exp.WithinGroup):
         # Ordered-set aggregates take their input from the ORDER BY key, so the
         # condition has to wrap that instead of the aggregate's own argument
@@ -1722,7 +1761,7 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
                 key = ordered.this
                 key.replace(exp.If(this=cond.copy(), true=key.copy(), false=exp.null()))
 
-            return self.sql(expression.this)
+            return self.sql(copied.this)
 
         # Besides the ordered-set aggregates, these are the only functions that take WITHIN GROUP
         # and the input values as arguments, so anything else can't be rewritten correctly
@@ -1730,18 +1769,7 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
             agg_arg = agg_arg.this
         else:
             self.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
-            return self.sql(expression.this)
-
-    # Folding the condition into COUNT_IF's predicate avoids an IF that returns a predicate, which
-    # dialects without a boolean type (e.g. T-SQL) reject
-    if isinstance(agg, exp.CountIf) and not isinstance(agg_arg, exp.Distinct):
-        return self.sql(exp.CountIf(this=exp.and_(cond, agg_arg)))
-
-    # `COUNT(*/t.*) FILTER (WHERE cond)` counts qualifying rows, but a star can't be an IF
-    # argument: `IF(cond, *, NULL)` expands to multiple columns once the table has 2+ of
-    # them. Each dialect generates CountIf in its own way instead, e.g. COUNT_IF or COUNTIF.
-    if isinstance(agg, exp.Count) and (agg_arg is None or agg_arg.is_star):
-        return self.sql(exp.CountIf(this=cond))
+            return self.sql(copied.this)
 
     # `DISTINCT` and `ORDER BY` are part of the aggregate's own argument list, so the
     # condition has to wrap the values underneath them rather than the whole clause --
@@ -1755,17 +1783,22 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
         targets = [agg_arg]
 
     for target in targets:
-        target.replace(exp.If(this=cond.copy(), true=target.copy(), false=exp.null()))
+        if isinstance(target, exp.Expr):
+            target.replace(exp.If(this=cond.copy(), true=target.copy(), false=exp.null()))
 
     # In dialects where ARRAY_AGG keeps NULLs (e.g. BigQuery, which even fails on them), the
     # rows that don't satisfy the condition have to be dropped explicitly
     if isinstance(agg, exp.ArrayAgg) and self.dialect.ARRAY_AGG_INCLUDES_NULLS:
         # IGNORE NULLS already drops them, so no extra FILTER (WHERE x IS NOT NULL) is needed
         agg.set("nulls_excluded", None)
-        if agg is expression.this:
-            return self.sql(exp.IgnoreNulls(this=agg))
+        if agg is copied.this:
+            ignored = exp.IgnoreNulls(this=agg)
+            ignored.parent = expression.parent
+            ignored.arg_key = expression.arg_key
+            ignored.index = expression.index
+            return self.sql(ignored)
 
-    return self.sql(expression.this)
+    return self.sql(copied.this)
 
 
 def property_sql(self: Generator, expression: exp.Property) -> str:
@@ -2406,6 +2439,22 @@ def min_or_least(self: Generator, expression: exp.Min) -> str:
 def max_or_greatest(self: Generator, expression: exp.Max) -> str:
     name = "GREATEST" if expression.expressions else "MAX"
     return rename_func(name)(self, expression)
+
+
+def count_if_to_count(self: Generator, expression: exp.CountIf) -> str:
+    cond = expression.this
+    is_distinct = isinstance(cond, exp.Distinct)
+    if is_distinct:
+        cond = seq_get(cond.expressions, 0)
+
+    if cond is None:
+        return self.func("COUNT")
+
+    if_expr: exp.Expr = exp.If(this=cond.copy(), true=exp.Literal.number(1), false=exp.null())
+    if is_distinct:
+        if_expr = exp.Distinct(expressions=[if_expr])
+
+    return self.func("COUNT", if_expr)
 
 
 def count_if_to_sum(self: Generator, expression: exp.CountIf) -> str:

@@ -13,7 +13,7 @@ from sqlglot.dialects.dialect import (
     array_concat_sql,
     array_position_sql,
     bool_xor_sql,
-    count_if_to_sum,
+    count_if_to_count,
     date_delta_to_binary_sql,
     datestrtodate_sql,
     filter_array_using_unnest,
@@ -684,7 +684,7 @@ class PostgresGenerator(generator.Generator):
         exp.UnixToTime: _unix_to_time_sql,
         exp.Levenshtein: _levenshtein_sql,
         exp.JSONBObjectAgg: rename_func("JSONB_OBJECT_AGG"),
-        exp.CountIf: count_if_to_sum,
+        exp.CountIf: count_if_to_count,
         exp.FileFormatProperty: lambda self, e: f"USING {self.sql(e, 'this')}",
         exp.TableSpaceProperty: lambda self, e: f"TABLESPACE {self.sql(e, 'this')}",
     }

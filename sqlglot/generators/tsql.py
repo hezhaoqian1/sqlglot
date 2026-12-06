@@ -741,9 +741,21 @@ class TSQLGenerator(generator.Generator):
 
     def countif_sql(self, expression: exp.CountIf) -> str:
         # T-SQL has no COUNT_IF, so count the rows where the predicate holds instead
-        return self.func(
-            "COUNT", exp.If(this=expression.this, true=exp.Literal.number(1), false=exp.null())
+        cond = expression.this
+        is_distinct = isinstance(cond, exp.Distinct)
+        if is_distinct:
+            cond = seq_get(cond.expressions, 0)
+
+        if cond is None:
+            return self.func("COUNT")
+
+        if_expr: exp.Expr = transforms.ensure_bools(
+            exp.If(this=cond.copy(), true=exp.Literal.number(1), false=exp.null())
         )
+        if is_distinct:
+            if_expr = exp.Distinct(expressions=[if_expr])
+
+        return self.func("COUNT", if_expr)
 
     def datediff_sql(self, expression: exp.DateDiff) -> str:
         func_name = "DATEDIFF_BIG" if expression.args.get("big_int") else "DATEDIFF"

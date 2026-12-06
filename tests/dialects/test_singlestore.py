@@ -359,7 +359,7 @@ class TestSingleStore(Validator):
             },
         )
         self.validate_all(
-            "SELECT SUM(IF(age > 18, 1, 0)) FROM `users`",
+            "SELECT COUNT(IF(age > 18, 1, NULL)) FROM `users`",
             read={"": "SELECT COUNT_IF(age > 18) FROM users"},
         )
         self.validate_all(

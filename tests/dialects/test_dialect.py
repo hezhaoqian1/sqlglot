@@ -3764,10 +3764,10 @@ SELECT
                 "databricks": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
                 "presto": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
                 "snowflake": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
-                "sqlite": "SELECT SUM(IIF(col % 2 = 0, 1, 0)) FROM foo",
+                "sqlite": "SELECT COUNT(IIF(col % 2 = 0, 1, NULL)) FROM foo",
                 "tsql": "SELECT COUNT(IIF(col % 2 = 0, 1, NULL)) FROM foo",
-                "postgres": "SELECT SUM(CASE WHEN col % 2 = 0 THEN 1 ELSE 0 END) FROM foo",
-                "redshift": "SELECT SUM(CASE WHEN col % 2 = 0 THEN 1 ELSE 0 END) FROM foo",
+                "postgres": "SELECT COUNT(CASE WHEN col % 2 = 0 THEN 1 ELSE NULL END) FROM foo",
+                "redshift": "SELECT COUNT(CASE WHEN col % 2 = 0 THEN 1 ELSE NULL END) FROM foo",
             },
         )
         self.validate_all(
@@ -3781,7 +3781,7 @@ SELECT
                 "": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
                 "databricks": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
                 "presto": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
-                "sqlite": "SELECT SUM(IIF(col % 2 = 0, 1, 0)) FILTER(WHERE col < 1000) FROM foo",
+                "sqlite": "SELECT COUNT(IIF(col % 2 = 0, 1, NULL)) FILTER(WHERE col < 1000) FROM foo",
                 "tsql": "SELECT COUNT(IIF(col < 1000 AND col % 2 = 0, 1, NULL)) FROM foo",
             },
         )
