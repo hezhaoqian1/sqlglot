@@ -236,16 +236,31 @@ class TestOptAudit4Retrospective(unittest.TestCase):
         )
         self.assertEqual(self.duck.execute(q_cte).fetchall(), expected_cte)
 
-        # Doubly nested RIGHT JOIN: innermost RHS excludes both outer LHS (`a`) and middle (`b`, `c`).
+        # Outer RIGHT JOIN containing middle INNER JOIN containing inner RIGHT JOIN:
+        # `a` (outer RIGHT LHS) and `c` (inner RIGHT LHS) are hidden, while `b` (middle INNER LHS) stays visible.
         doubly_nested = parse_one(
             "SELECT d.m FROM x AS a RIGHT JOIN "
-            "(y AS b JOIN (z AS c RIGHT JOIN (SELECT 1 AS m) AS d ON FALSE) ON TRUE) ON FALSE",
+            "(y AS b JOIN (z AS c RIGHT JOIN (SELECT b.b AS m) AS d ON FALSE) ON TRUE) ON FALSE",
             read="duckdb",
+        )
+        self.assertEqual(
+            self.duck.execute(doubly_nested.sql("duckdb")).fetchall(),
+            [(row[0],) for row in self.duck.execute("SELECT b FROM y").fetchall()],
         )
         root_scope = build_scope(doubly_nested)
         assert root_scope is not None
         d_scope = root_scope.derived_table_scopes[0]
-        self.assertEqual(d_scope._preceding_sources, frozenset())
+        self.assertEqual(d_scope._preceding_sources, frozenset({"b"}))
+
+        # Triply nested RIGHT JOIN: every preceding source (`a`, `b`, `c`) is on a RIGHT JOIN LHS and hidden.
+        triply_nested = parse_one(
+            "SELECT d.m FROM x AS a RIGHT JOIN "
+            "(y AS b RIGHT JOIN (z AS c RIGHT JOIN (SELECT 1 AS m) AS d ON FALSE) ON TRUE) ON FALSE",
+            read="duckdb",
+        )
+        root_scope_triple = build_scope(triply_nested)
+        assert root_scope_triple is not None
+        self.assertEqual(root_scope_triple.derived_table_scopes[0]._preceding_sources, frozenset())
 
         # Outer RIGHT JOIN containing middle RIGHT JOIN containing INNER JOIN: only innermost sibling `c` is visible.
         nested_inner = parse_one(

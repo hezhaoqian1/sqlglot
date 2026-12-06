@@ -228,41 +228,75 @@ def _has_lost_outer_source(scope: Scope, root: Scope) -> bool:
 
 
 def _matches_local_source(
-    target: Scope, col: exp.Column | exp.TableColumn, semi_join_name: str | None = None
+    target: Scope,
+    col: exp.Column | exp.TableColumn,
+    semi_join_name: str | None = None,
+    *,
+    case_insensitive: bool = False,
 ) -> bool:
     semi_anti = target.semi_or_anti_join_tables
+    if case_insensitive:
+        semi_anti_cmp: t.Collection[str] = {s.lower() for s in semi_anti} if semi_anti else ()
+        semi_join_cmp = semi_join_name.lower() if semi_join_name is not None else None
+    else:
+        semi_anti_cmp = semi_anti
+        semi_join_cmp = semi_join_name
+
     if isinstance(col, exp.TableColumn) or not col.db:
         name = col.name if isinstance(col, exp.TableColumn) else col.table
-        if name in semi_anti:
-            return name == semi_join_name
+        name_cmp = name.lower() if case_insensitive else name
+        if name_cmp in semi_anti_cmp:
+            return name_cmp == semi_join_cmp
         if any(
-            not isinstance(table.parent, exp.TableArgument) and table.alias_or_name == name
+            not isinstance(table.parent, exp.TableArgument)
+            and (table.alias_or_name.lower() if case_insensitive else table.alias_or_name)
+            == name_cmp
             for table in target.tables
         ):
             return True
-        return any(dt.alias == name for dt in target.derived_tables) or any(
-            u.expression.alias == name for u in target.udtf_scopes
+        return any(
+            (dt.alias.lower() if case_insensitive else dt.alias) == name_cmp
+            for dt in target.derived_tables
+        ) or any(
+            (u.expression.alias.lower() if case_insensitive else u.expression.alias) == name_cmp
+            for u in target.udtf_scopes
         )
 
     root_name = col.parts[0].name
-    if root_name in semi_anti:
-        if root_name == semi_join_name:
+    root_cmp = root_name.lower() if case_insensitive else root_name
+    if root_cmp in semi_anti_cmp:
+        if root_cmp == semi_join_cmp:
             return True
     else:
-        if any(dt.alias == root_name for dt in target.derived_tables) or any(
-            u.expression.alias == root_name for u in target.udtf_scopes
+        if any(
+            (dt.alias.lower() if case_insensitive else dt.alias) == root_cmp
+            for dt in target.derived_tables
+        ) or any(
+            (u.expression.alias.lower() if case_insensitive else u.expression.alias) == root_cmp
+            for u in target.udtf_scopes
         ):
             return True
 
+    target_parts = (
+        (col.catalog.lower(), col.db.lower(), col.table.lower())
+        if case_insensitive
+        else (col.catalog, col.db, col.table)
+    )
     for table in target.tables:
         if isinstance(table.parent, exp.TableArgument):
             continue
         alias_or_name = table.alias_or_name
-        if alias_or_name in semi_anti and alias_or_name != semi_join_name:
+        alias_cmp = alias_or_name.lower() if case_insensitive else alias_or_name
+        if alias_cmp in semi_anti_cmp and alias_cmp != semi_join_cmp:
             continue
-        if alias_or_name == root_name:
+        if alias_cmp == root_cmp:
             return True
-        if (table.catalog, table.db, alias_or_name) == (col.catalog, col.db, col.table):
+        table_parts = (
+            (table.catalog.lower(), table.db.lower(), alias_cmp)
+            if case_insensitive
+            else (table.catalog, table.db, alias_or_name)
+        )
+        if table_parts == target_parts:
             return True
     return False
 
@@ -368,7 +402,9 @@ def _matches_enclosing_source(scope: Scope, root: Scope, col: exp.Column | exp.T
         if (
             cur.is_subquery
             and not parent.is_udtf
-            and _matches_local_source(parent, col, enclosing_semi_join(cur.expression, parent))
+            and _matches_local_source(
+                parent, col, enclosing_semi_join(cur.expression, parent), case_insensitive=True
+            )
         ):
             return True
         cur = parent

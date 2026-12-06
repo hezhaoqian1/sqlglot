@@ -624,6 +624,173 @@ class TestOptElim2CteAndLateral(unittest.TestCase):
         self.assertIsNotNone(root_with)
         self.assertEqual([cte.alias for cte in root_with.expressions], ["d"])
 
+    def test_2b_right_full_join_outer_preceding_visibility_and_case_folding(self) -> None:
+        cases = [
+            (
+                "cross_join_nested_right_join_lateral",
+                "SELECT a.id, l.v FROM ta AS a "
+                "CROSS JOIN (u_noarr AS b RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE) "
+                "ORDER BY a.id, l.v",
+            ),
+            (
+                "cross_join_nested_right_join_unnest",
+                "SELECT a.id, u.v FROM ta AS a "
+                "CROSS JOIN (u_noarr AS b RIGHT JOIN UNNEST(a.arr) AS u(v) ON TRUE) "
+                "ORDER BY a.id, u.v",
+            ),
+            (
+                "comma_join_right_join_lateral",
+                "SELECT a.id, l.v FROM ta AS a, "
+                "u_noarr AS b RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE "
+                "ORDER BY a.id, l.v",
+            ),
+            (
+                "comma_join_inner_then_right_join_lateral",
+                "SELECT a.id, l.v FROM ta AS a, "
+                "u_noarr AS b INNER JOIN ua AS c ON b.id = c.id "
+                "RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE "
+                "ORDER BY a.id, l.v",
+            ),
+            (
+                "left_join_nested_full_join_lateral",
+                "SELECT a.id, l.v FROM ta AS a "
+                "LEFT JOIN (u_noarr AS b FULL JOIN LATERAL (SELECT a.x AS v) AS l ON FALSE) ON TRUE "
+                "ORDER BY a.id, l.v NULLS LAST",
+            ),
+            (
+                "double_nested_right_join_sees_middle_source",
+                "SELECT b.id, l.v FROM ta AS a "
+                "RIGHT JOIN (ua AS b CROSS JOIN (u_noarr AS c RIGHT JOIN LATERAL (SELECT b.z AS v) AS l ON TRUE)) ON FALSE "
+                "ORDER BY b.id, l.v",
+            ),
+            (
+                "parenthesized_right_join_rhs_sees_own_sibling",
+                "SELECT b.id, l.v FROM "
+                "(ta AS a RIGHT JOIN (ua AS b CROSS JOIN LATERAL (SELECT b.z AS v) AS l) ON FALSE) "
+                "ORDER BY b.id, l.v",
+            ),
+            (
+                "double_parenthesized_right_join_rhs_sees_own_sibling",
+                "SELECT c.id, l.v FROM "
+                "((ta AS a CROSS JOIN u_noarr AS b) RIGHT JOIN (ua AS c CROSS JOIN LATERAL (SELECT c.z AS v) AS l) ON FALSE) "
+                "ORDER BY c.id, l.v",
+            ),
+            (
+                "nested_shadowed_alias_binds_inner_not_outer",
+                "SELECT outer_a.id, sub.v FROM ta AS a, "
+                "(SELECT a.id, l.v FROM ua AS a "
+                " CROSS JOIN (u_noarr AS b RIGHT JOIN LATERAL (SELECT a.z AS v) AS l ON TRUE)) AS sub, "
+                "ta AS outer_a "
+                "WHERE outer_a.id = 1 AND sub.id = 1 ORDER BY outer_a.id, sub.v",
+            ),
+            (
+                "cross_join_nested_right_join_implicit_lateral_derived",
+                "SELECT a.id, d.v FROM ta AS a "
+                "CROSS JOIN (u_noarr AS b RIGHT JOIN (SELECT a.x AS v) AS d ON TRUE) "
+                "ORDER BY a.id, d.v",
+            ),
+            (
+                "comma_join_right_join_implicit_lateral_derived",
+                "SELECT a.id, d.v FROM ta AS a, "
+                "u_noarr AS b RIGHT JOIN (SELECT a.x AS v) AS d ON TRUE "
+                "ORDER BY a.id, d.v",
+            ),
+            (
+                "right_join_lhs_still_hidden_falls_through_to_outer_scope",
+                "SELECT a.id, (SELECT COUNT(*) FROM ua AS a "
+                " RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE) AS cnt "
+                "FROM ta AS a ORDER BY a.id",
+            ),
+            (
+                "case_insensitive_enclosing_local_source_inside_subquery_with",
+                "SELECT O.id, d.v FROM a AS O, "
+                "(SELECT (WITH w AS (SELECT o.x AS k) SELECT w.k FROM w) AS v) AS d "
+                "ORDER BY O.id",
+            ),
+            (
+                "case_insensitive_enclosing_table_alias_inside_scalar_subquery",
+                "SELECT O.id, (SELECT d.v FROM (SELECT (SELECT o.x) AS v) AS d) AS r "
+                "FROM a AS O ORDER BY O.id",
+            ),
+            (
+                "case_insensitive_subquery_attached_with_inside_scalar_subquery",
+                "SELECT O.id, ("
+                "  SELECT d.v FROM ("
+                "    SELECT (WITH w AS (SELECT o.x AS k) (SELECT w.k FROM w) LIMIT 1) AS v"
+                "  ) AS d"
+                ") AS r FROM a AS O ORDER BY O.id",
+            ),
+            (
+                "ansi_nested_join_on_unnest_owner_is_join",
+                "SELECT a.id, ("
+                "  SELECT l.v FROM u_noarr AS k "
+                "  LEFT JOIN UNNEST([1]) AS a(z) "
+                "    RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE "
+                "  ON TRUE LIMIT 1"
+                ") AS v FROM ta AS a ORDER BY a.id",
+            ),
+            (
+                "ansi_nested_join_on_unnest_sibling_has_joins",
+                "SELECT a.id, ("
+                "  SELECT l.v FROM u_noarr AS k "
+                "  LEFT JOIN UNNEST([1]) AS m(z) "
+                "    INNER JOIN ua AS a ON m.z = a.id "
+                "  ON TRUE "
+                "  RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE LIMIT 1"
+                ") AS v FROM ta AS a ORDER BY a.id",
+            ),
+            (
+                "ansi_nested_join_on_unnest_rhs_inner_join_lateral",
+                "SELECT a.id, ("
+                "  SELECT l.v FROM ua AS a "
+                "  RIGHT JOIN UNNEST([1]) AS m(z) "
+                "    INNER JOIN LATERAL (SELECT m.z + a.x AS v) AS l ON TRUE "
+                "  ON TRUE LIMIT 1"
+                ") AS v FROM ta AS a ORDER BY a.id",
+            ),
+            (
+                "from_unnest_right_join_lateral_hides_lhs",
+                "SELECT a.id, ("
+                "  SELECT l.v FROM UNNEST([1]) AS a(z) "
+                "  RIGHT JOIN LATERAL (SELECT a.x AS v) AS l ON TRUE LIMIT 1"
+                ") AS v FROM ta AS a ORDER BY a.id",
+            ),
+        ]
+        for label, sql in cases:
+            with self.subTest(label=label):
+                self._assert_duckdb_parity(sql)
+
+        # Verify standalone eliminate_subqueries does not hoist d or bind hidden LHS.
+        for label, sql in (
+            (
+                "standalone_cross_right_derived",
+                "SELECT a.id, d.v FROM ta AS a "
+                "CROSS JOIN (u_noarr AS b RIGHT JOIN (SELECT a.x AS v) AS d ON TRUE) "
+                "ORDER BY a.id, d.v",
+            ),
+            (
+                "standalone_comma_right_derived",
+                "SELECT a.id, d.v FROM ta AS a, "
+                "u_noarr AS b RIGHT JOIN (SELECT a.x AS v) AS d ON TRUE "
+                "ORDER BY a.id, d.v",
+            ),
+            (
+                "standalone_case_insensitive_enclosing_alias",
+                "SELECT O.id, ("
+                "  SELECT d.v FROM ("
+                "    SELECT (WITH w AS (SELECT o.x AS k) (SELECT w.k FROM w) LIMIT 1) AS v"
+                "  ) AS d"
+                ") AS r FROM a AS O ORDER BY O.id",
+            ),
+        ):
+            with self.subTest(label=label):
+                rewritten = eliminate_subqueries(parse_one(sql, read="duckdb"))
+                self.assertEqual(
+                    self.con.execute(rewritten.sql("duckdb")).fetchall(),
+                    self.con.execute(sql).fetchall(),
+                    rewritten.sql("duckdb"),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
