@@ -28,6 +28,7 @@ from tests.helpers import (
     TPCH_SCHEMA,
     _extract_meta,
     assert_logger_contains,
+    get_test_max_workers,
     load_sql_fixture_pairs,
     load_sql_fixtures,
     string_to_bool,
@@ -108,7 +109,10 @@ class TestOptimizer(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.pool = ProcessPoolExecutor(mp_context=get_context("spawn"))
+        cls.pool = ProcessPoolExecutor(
+            max_workers=get_test_max_workers(),
+            mp_context=get_context("spawn"),
+        )
         cls.addClassCleanup(cls.pool.shutdown)
         sqlglot.schema = MappingSchema()
         cls.conn = duckdb.connect()

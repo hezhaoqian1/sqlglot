@@ -65,6 +65,17 @@ def string_to_bool(string):
 
 SKIP_INTEGRATION = string_to_bool(os.environ.get("SKIP_INTEGRATION", "0").lower())
 
+
+def get_test_max_workers():
+    raw = os.environ.get("SQLGLOT_TEST_MAX_WORKERS", "").strip()
+    if not raw:
+        return None
+    workers = int(raw)
+    if workers < 1:
+        raise ValueError(f"SQLGLOT_TEST_MAX_WORKERS must be >= 1, got {raw!r}")
+    return workers
+
+
 TPCH_SCHEMA = {
     "lineitem": {
         "l_orderkey": "bigint",

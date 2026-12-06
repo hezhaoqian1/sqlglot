@@ -24,6 +24,7 @@ from tests.helpers import (
     SKIP_INTEGRATION,
     TPCH_SCHEMA,
     TPCDS_SCHEMA,
+    get_test_max_workers,
     load_sql_fixture_pairs,
 )
 
@@ -174,6 +175,7 @@ class TestExecutor(unittest.TestCase):
 
     def _mp_execute(self, schema, tables, sqls, tpch):
         with ProcessPoolExecutor(
+            max_workers=get_test_max_workers(),
             mp_context=get_context("spawn"),
             initializer=initializer,
             initargs=(schema, tables),
@@ -1774,3 +1776,16 @@ class TestExecutor(unittest.TestCase):
             "SELECT COUNT(DISTINCT a, b) AS c FROM t", schema=schema, tables={"t": rows}
         )
         self.assertEqual(result.rows, [(2,)])
+
+    def test_max_workers_env(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(get_test_max_workers())
+        with mock.patch.dict("os.environ", {"SQLGLOT_TEST_MAX_WORKERS": " 2 "}, clear=True):
+            self.assertEqual(get_test_max_workers(), 2)
+            with mock.patch("tests.test_executor.ProcessPoolExecutor") as pool_cls:
+                self._mp_execute({}, {}, [], True)
+                self.assertEqual(pool_cls.call_args.kwargs["max_workers"], 2)
+        for bad in ("0", "-1", "abc"):
+            with mock.patch.dict("os.environ", {"SQLGLOT_TEST_MAX_WORKERS": bad}, clear=True):
+                with self.assertRaises(ValueError):
+                    get_test_max_workers()
