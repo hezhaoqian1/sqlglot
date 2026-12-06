@@ -1042,6 +1042,7 @@ class Generator:
         "_escape_table_no_backslash",
         "_quote_json_path_key_using_brackets",
         "_dispatch",
+        "_skipped_comment_exprs",
     )
 
     def __init__(
@@ -1117,6 +1118,7 @@ class Generator:
             dispatch = _build_dispatch(cls)
             _DISPATCH_CACHE[cls] = dispatch
         self._dispatch = dispatch
+        self._skipped_comment_exprs: set[int] = set()
 
     def generate(self, expression: exp.Expr, copy: bool = True) -> str:
         """
@@ -1136,7 +1138,16 @@ class Generator:
         expression = self.preprocess(expression)
 
         self.unsupported_messages = []
-        sql = self.sql(expression)
+        prev_skipped = self._skipped_comment_exprs
+        if prev_skipped:
+            self._skipped_comment_exprs = set()
+        try:
+            sql = self.sql(expression)
+        finally:
+            if prev_skipped:
+                self._skipped_comment_exprs = prev_skipped
+            else:
+                self._skipped_comment_exprs.clear()
         # A trailing newline in a raw command can terminate a line comment.
         sql = sql.lstrip() if isinstance(expression, exp.Command) else sql.strip()
 
@@ -1328,13 +1339,16 @@ class Generator:
         else:
             raise ValueError(f"Unsupported expression type {expression.__class__.__name__}")
 
-        return (
-            self.maybe_comment(sql, expression)
-            if self.comments
+        if self._skipped_comment_exprs and id(expression) in self._skipped_comment_exprs:
+            self._skipped_comment_exprs.discard(id(expression))
+        elif (
+            self.comments
             and comment
             and (expression.comments or not self._default_maybe_comment)
-            else sql
-        )
+        ):
+            sql = self.maybe_comment(sql, expression)
+
+        return sql
 
     def uncache_sql(self, expression: exp.Uncache) -> str:
         table = self.sql(expression, "this")
@@ -1780,10 +1794,13 @@ class Generator:
 
     def cte_sql(self, expression: exp.CTE) -> str:
         alias = expression.args.get("alias")
-        if alias:
-            alias.add_comments(expression.pop_comments())
+        if self.comments and alias and expression.comments:
+            alias = alias.copy()
+            alias.parent = expression
+            alias.add_comments(expression.comments)
+            self._skipped_comment_exprs.add(id(expression))
 
-        alias_sql = self.sql(expression, "alias")
+        alias_sql = self.sql(alias)
 
         materialized = expression.args.get("materialized")
         if materialized is False:
@@ -3923,6 +3940,8 @@ class Generator:
 
     def query_modifiers(self, expression: exp.Expr, *sqls: str) -> str:
         limit = expression.args.get("limit")
+        if isinstance(expression, exp.Select) and isinstance(limit, exp.Limit) and self.LIMIT_IS_TOP:
+            limit = None
 
         if self.LIMIT_FETCH == "LIMIT" and isinstance(limit, exp.Fetch):
             count = limit.args.get("count")
@@ -4012,12 +4031,16 @@ class Generator:
     def after_limit_modifiers(self, expression: exp.Expr) -> list[str]:
         locks = self.expressions(expression, key="locks", sep=" ")
         locks = f" {locks}" if locks else ""
-        return [locks, self.sql(expression, "sample")]
+        sample = (
+            ""
+            if isinstance(expression, exp.Subquery) and self.dialect.ALIAS_POST_TABLESAMPLE
+            else self.sql(expression, "sample")
+        )
+        return [locks, sample]
 
     def select_sql(self, expression: exp.Select) -> str:
         into = expression.args.get("into")
-        if not self.SUPPORTS_SELECT_INTO and into:
-            into.pop()
+        skip_into = bool(not self.SUPPORTS_SELECT_INTO and into)
 
         hint = self.sql(expression, "hint")
         distinct = self.sql(expression, "distinct")
@@ -4027,7 +4050,6 @@ class Generator:
         limit = expression.args.get("limit")
         if isinstance(limit, exp.Limit) and self.LIMIT_IS_TOP:
             top = self.limit_sql(limit, top=True)
-            limit.pop()
         else:
             top = ""
 
@@ -4070,24 +4092,31 @@ class Generator:
         sql = self.query_modifiers(
             expression,
             f"SELECT{top_distinct}{operation_modifiers}{kind}{expressions}",
-            self.sql(expression, "into", comment=False),
+            "" if skip_into else self.sql(expression, "into", comment=False),
             self.sql(expression, "from_", comment=False),
         )
 
         # If both the CTE and SELECT clauses have comments, generate the latter earlier
-        if expression.args.get("with_"):
+        has_with = bool(expression.args.get("with_"))
+        if has_with:
             sql = self.maybe_comment(sql, expression)
-            expression.pop_comments()
+            if self.comments and expression.comments:
+                self._skipped_comment_exprs.add(id(expression))
 
         sql = self.prepend_ctes(expression, sql)
 
         if self.STAR_EXCLUDE_REQUIRES_DERIVED_TABLE and exclude:
-            expression.set("exclude", None)
-            subquery = expression.subquery(copy=False)
-            star = exp.Star(except_=exclude)
+            copied = expression.copy()
+            copied.set("exclude", None)
+            if skip_into:
+                copied.set("into", None)
+            if not has_with:
+                copied.comments = None
+            subquery = copied.subquery(copy=False)
+            star = exp.Star(except_=[e.copy() for e in exclude])
             sql = self.sql(exp.select(star).from_(subquery, copy=False))
 
-        if not self.SUPPORTS_SELECT_INTO and into:
+        if skip_into and into:
             if into.args.get("temporary"):
                 table_kind = " TEMPORARY"
             elif self.SUPPORTS_UNLOGGED_TABLES and into.args.get("unlogged"):
@@ -4140,9 +4169,6 @@ class Generator:
         if self.dialect.ALIAS_POST_TABLESAMPLE and sample:
             alias = f"{sample}{alias}"
 
-            # Set to None so it's not generated again by self.query_modifiers()
-            expression.set("sample", None)
-
         pivots = self.expressions(expression, key="pivots", sep="", flat=True)
         sql = self.query_modifiers(expression, self.wrap(expression), alias, pivots)
         return self.prepend_ctes(expression, sql)
@@ -4159,8 +4185,8 @@ class Generator:
 
         if self.UNNEST_WITH_ORDINALITY:
             if alias and isinstance(offset, exp.Expr):
-                alias.append("columns", offset)
-                expression.set("offset", None)
+                alias = alias.copy()
+                alias.append("columns", offset.copy())
 
         if alias and self.dialect.UNNEST_COLUMN_ONLY:
             columns = alias.columns

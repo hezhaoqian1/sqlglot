@@ -800,7 +800,10 @@ class MySQLGenerator(generator.Generator):
 
             mapped = self.CAST_MAPPING.get(to.this)
             if mapped:
-                to.set("this", mapped)
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.args["to"].set("this", mapped)
+                return super().cast_sql(copied)
         return super().cast_sql(expression)
 
     def show_sql(self, expression: exp.Show) -> str:

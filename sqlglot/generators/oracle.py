@@ -220,7 +220,12 @@ class OracleGenerator(generator.Generator):
         param_constraint = expression.find(exp.InOutColumnConstraint)
         if param_constraint:
             sep = f" {self.sql(param_constraint)} "
-            param_constraint.pop()
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied_param = copied.find(exp.InOutColumnConstraint)
+            if copied_param:
+                copied_param.pop()
+            return super().columndef_sql(copied, sep)
         return super().columndef_sql(expression, sep)
 
     def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:

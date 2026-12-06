@@ -19,7 +19,7 @@ from sqlglot.dialects.dialect import (
 )
 from sqlglot.errors import UnsupportedError
 from sqlglot.generator import unsupported_args
-from sqlglot.optimizer.scope import build_scope, find_in_scope
+from sqlglot.optimizer.scope import build_scope, find_all_in_scope, find_in_scope
 from sqlglot.parsers.exasol import DATE_UNITS
 
 
@@ -49,6 +49,13 @@ def _add_local_prefix_for_aliases(expression: exp.Expr, dialect: Dialect) -> exp
     def _key(ident: exp.Identifier) -> str:
         return dialect.normalize_identifier(ident.copy()).this
 
+    def _in_scope_columns(node: exp.Expr) -> list[exp.Column]:
+        return [
+            col
+            for col in node.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Subquery)))
+            if isinstance(col, exp.Column) and not col.table
+        ]
+
     if isinstance(expression, exp.Select):
         aliases: dict[str, exp.Identifier] = {
             _key(alias): alias
@@ -56,43 +63,83 @@ def _add_local_prefix_for_aliases(expression: exp.Expr, dialect: Dialect) -> exp
             if isinstance(sel, exp.Alias) and (alias := sel.args.get("alias"))
         }
 
-        table = expression.find(exp.Table)
-        table_ident = table.this if table else None
+        has_unquoted_local_table = any(
+            isinstance(table.this, exp.Identifier)
+            and table.this.name.upper() == "LOCAL"
+            and not bool(table.this.args.get("quoted"))
+            for table in find_all_in_scope(expression, exp.Table)
+        )
 
-        if (
-            table_ident
-            and table_ident.name.upper() == "LOCAL"
-            and not bool(table_ident.args.get("quoted"))
-        ):
-            table_ident.replace(exp.to_identifier(table_ident.name.upper(), quoted=True))
+        needs_alias_prefix = False
+        if aliases:
+            for key in ("where", "group", "having"):
+                if arg := expression.args.get(key):
+                    if any(_key(col.this) in aliases for col in _in_scope_columns(arg)):
+                        needs_alias_prefix = True
+                        break
 
-        def prefix_local(node: exp.Expr, visible_aliases: dict[str, exp.Identifier]) -> exp.Expr:
-            if isinstance(node, exp.Column) and not node.table:
-                alias = visible_aliases.get(_key(node.this))
-                if alias is not None:
-                    return exp.Column(
-                        this=alias,
-                        table=exp.to_identifier("LOCAL", quoted=False),
-                    )
-            return node
+            if not needs_alias_prefix:
+                seen_keys: set[str] = set()
+                for sel in expression.selects:
+                    target = sel.this if isinstance(sel, exp.Alias) else sel
+                    if seen_keys and any(
+                        _key(col.this) in seen_keys for col in _in_scope_columns(target)
+                    ):
+                        needs_alias_prefix = True
+                        break
+                    if isinstance(sel, exp.Alias) and (alias_node := sel.args.get("alias")):
+                        seen_keys.add(_key(alias_node))
 
-        for key in ("where", "group", "having"):
-            if arg := expression.args.get(key):
-                expression.set(key, arg.transform(lambda node: prefix_local(node, aliases)))
+        if not has_unquoted_local_table and not needs_alias_prefix:
+            return expression
 
-        seen_aliases: dict[str, exp.Identifier] = {}
-        new_selects: list[exp.Expr] = []
-        for sel in expression.selects:
-            if isinstance(sel, exp.Alias):
-                inner = sel.this.transform(lambda node: prefix_local(node, seen_aliases))
-                sel.set("this", inner)
+        copied = expression.copy()
+        copied.parent = expression.parent
 
-                if alias_node := sel.args.get("alias"):
-                    seen_aliases[_key(alias_node)] = alias_node
-                new_selects.append(sel)
-            else:
-                new_selects.append(sel.transform(lambda node: prefix_local(node, seen_aliases)))
-        expression.set("expressions", new_selects)
+        if has_unquoted_local_table:
+            for table in find_all_in_scope(copied, exp.Table):
+                table_ident = table.this
+                if (
+                    isinstance(table_ident, exp.Identifier)
+                    and table_ident.name.upper() == "LOCAL"
+                    and not bool(table_ident.args.get("quoted"))
+                ):
+                    table_ident.replace(exp.to_identifier(table_ident.name.upper(), quoted=True))
+
+        if needs_alias_prefix:
+            copied_aliases: dict[str, exp.Identifier] = {
+                _key(alias): alias
+                for sel in copied.selects
+                if isinstance(sel, exp.Alias) and (alias := sel.args.get("alias"))
+            }
+
+            def _rewrite_in_scope(node: exp.Expr, visible_aliases: dict[str, exp.Identifier]) -> None:
+                if not visible_aliases:
+                    return
+                for col in _in_scope_columns(node):
+                    alias = visible_aliases.get(_key(col.this))
+                    if alias is not None:
+                        col.replace(
+                            exp.Column(
+                                this=alias.copy(),
+                                table=exp.to_identifier("LOCAL", quoted=False),
+                            )
+                        )
+
+            for key in ("where", "group", "having"):
+                if arg := copied.args.get(key):
+                    _rewrite_in_scope(arg, copied_aliases)
+
+            seen_aliases: dict[str, exp.Identifier] = {}
+            for sel in list(copied.selects):
+                if isinstance(sel, exp.Alias):
+                    _rewrite_in_scope(sel.this, seen_aliases)
+                    if alias_node := sel.args.get("alias"):
+                        seen_aliases[_key(alias_node)] = alias_node
+                else:
+                    _rewrite_in_scope(sel, seen_aliases)
+
+        return copied
 
     return expression
 
@@ -219,15 +266,17 @@ def _qualify_unscoped_star(expression: exp.Expr) -> exp.Expr:
         exp.Column(this=bare_star_expr.copy(), table=ident) for ident in table_identifiers
     ]
 
+    copied = expression.copy()
+    copied.parent = expression.parent
     new_select_expressions: list[exp.Expr] = []
 
-    for select_expr in select_expressions:
-        new_select_expressions.extend(qualified_star_columns) if is_bare_star(
+    for select_expr in copied.expressions:
+        new_select_expressions.extend(col.copy() for col in qualified_star_columns) if is_bare_star(
             select_expr
         ) else new_select_expressions.append(select_expr)
 
-    expression.set("expressions", new_select_expressions)
-    return expression
+    copied.set("expressions", new_select_expressions)
+    return copied
 
 
 def _add_date_sql(self: ExasolGenerator, expression: DATE_ADD_OR_SUB) -> str:
@@ -266,9 +315,11 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
             raise UnsupportedError(
                 "GROUP BY ALL with star projection and aggregates is not supported by Exasol"
             )
-        expression.set("distinct", exp.Distinct())
-        expression.set("group", None)
-        return expression
+        copied = expression.copy()
+        copied.parent = expression.parent
+        copied.set("distinct", exp.Distinct())
+        copied.set("group", None)
+        return copied
 
     group_positions = [
         exp.Literal.number(i)
@@ -276,14 +327,17 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
         if not find_in_scope(proj, exp.AggFunc)
     ]
 
+    copied = expression.copy()
+    copied.parent = expression.parent
     if not group_positions:
-        expression.set("group", None)
-        return expression
+        copied.set("group", None)
+        return copied
 
-    group.set("expressions", group_positions)
-    group.set("all", None)
+    copied_group = copied.args["group"]
+    copied_group.set("expressions", group_positions)
+    copied_group.set("all", None)
 
-    return expression
+    return copied
 
 
 class ExasolGenerator(generator.Generator):
@@ -975,20 +1029,21 @@ class ExasolGenerator(generator.Generator):
         if not expression.args.get("full_match"):
             pattern = expression.expression
             if pattern.is_string:
-                expression.set("expression", exp.Literal.string(f".*{pattern.name}.*"))
+                new_pattern: exp.Expr = exp.Literal.string(f".*{pattern.name}.*")
             else:
-                expression.set(
-                    "expression",
-                    exp.Paren(
-                        this=exp.Concat(
-                            expressions=[
-                                exp.Literal.string(".*"),
-                                pattern,
-                                exp.Literal.string(".*"),
-                            ]
-                        )
-                    ),
+                new_pattern = exp.Paren(
+                    this=exp.Concat(
+                        expressions=[
+                            exp.Literal.string(".*"),
+                            pattern.copy(),
+                            exp.Literal.string(".*"),
+                        ]
+                    )
                 )
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("expression", new_pattern)
+            return self.binary(copied, "REGEXP_LIKE")
         return self.binary(expression, "REGEXP_LIKE")
 
     def regexpextract_sql(self, expression: exp.RegexpExtract) -> str:
