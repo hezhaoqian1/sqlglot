@@ -8293,8 +8293,14 @@ class Parser:
                     this.add_comments(dot_comments)
                 elif isinstance(this, exp.Column) and isinstance(this.this, exp.Identifier):
                     this.this.add_comments(dot_comments)
-                elif isinstance(this, exp.Dot) and isinstance(this.expression, exp.Identifier):
-                    this.expression.add_comments(dot_comments)
+                elif isinstance(this, exp.Dot):
+                    rhs = this.expression
+                    while isinstance(rhs, exp.Dot):
+                        rhs = rhs.expression
+                    if isinstance(rhs, exp.Expr):
+                        rhs.add_comments(dot_comments)
+                elif isinstance(this, exp.Expr):
+                    this.add_comments(dot_comments)
 
             if op:
                 this = op(self, this, field)

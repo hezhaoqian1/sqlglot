@@ -3693,13 +3693,19 @@ class DuckDBGenerator(generator.Generator):
 
         # For ARRAY_AGG, DuckDB requires ORDER BY inside the function, not in WITHIN GROUP
         # Transform: ARRAY_AGG(x) WITHIN GROUP (ORDER BY y) -> ARRAY_AGG(x ORDER BY y)
-        if isinstance(func, exp.ArrayAgg):
+        outer_ignore_nulls = isinstance(func, exp.IgnoreNulls) and isinstance(
+            func.this, exp.ArrayAgg
+        )
+        if isinstance(func, exp.ArrayAgg) or outer_ignore_nulls:
             if not isinstance(order := expression.expression, exp.Order):
                 return self.sql(func)
 
+            array_agg = func.this if outer_ignore_nulls else func
             # Save the original column for FILTER clause (before wrapping with Order)
-            copied_func = func.copy()
-            copied_func.parent = func.parent
+            copied_func = array_agg.copy()
+            copied_func.parent = expression
+            if outer_ignore_nulls:
+                copied_func.set("nulls_excluded", True)
             if isinstance(copied_func.this, exp.IgnoreNulls):
                 copied_func.set("this", copied_func.this.this)
                 copied_func.set("nulls_excluded", True)
@@ -3728,8 +3734,12 @@ class DuckDBGenerator(generator.Generator):
             # https://duckdb.org/docs/sql/aggregates#ordered-set-aggregate-functions
             order_col = expression.find(exp.Ordered)
             if order_col:
-                func.set("expression", func.this)
-                func.set("this", order_col.this)
+                copied_pct = func.copy()
+                copied_pct.parent = func.parent
+                copied_pct.set("expression", copied_pct.this)
+                copied_pct.set("this", order_col.this.copy())
+                this = self.sql(copied_pct).removesuffix(")")
+                return f"{this}{expression_sql})"
 
         this = self.sql(expression, "this").removesuffix(")")
 
@@ -4741,6 +4751,22 @@ class DuckDBGenerator(generator.Generator):
             copied.set("nulls_excluded", True)
             return self.sql(copied)
 
+        if isinstance(this, exp.WithinGroup) and isinstance(this.this, exp.ArrayAgg):
+            copied_wg = this.copy()
+            copied_wg.parent = expression.parent
+            copied_wg.this.set("nulls_excluded", True)
+            return self.sql(copied_wg)
+
+        if isinstance(this, exp.Filter) and (
+            isinstance(this.this, exp.ArrayAgg)
+            or (isinstance(this.this, exp.WithinGroup) and isinstance(this.this.this, exp.ArrayAgg))
+        ):
+            copied_f = this.copy()
+            copied_f.parent = expression.parent
+            agg = copied_f.this.this if isinstance(copied_f.this, exp.WithinGroup) else copied_f.this
+            agg.set("nulls_excluded", True)
+            return self.sql(copied_f)
+
         if isinstance(this, exp.First):
             this = exp.AnyValue(this=this.this)
 
@@ -5737,7 +5763,13 @@ class DuckDBGenerator(generator.Generator):
         if (
             (
                 isinstance(expression.this, exp.IgnoreNulls)
-                and isinstance(expression.this.this, exp.ArrayAgg)
+                and (
+                    isinstance(expression.this.this, exp.ArrayAgg)
+                    or (
+                        isinstance(expression.this.this, exp.WithinGroup)
+                        and isinstance(expression.this.this.this, exp.ArrayAgg)
+                    )
+                )
             )
             or (
                 isinstance(expression.this, exp.ArrayAgg)
@@ -5751,20 +5783,34 @@ class DuckDBGenerator(generator.Generator):
             )
             or (
                 isinstance(expression.this, exp.WithinGroup)
-                and isinstance(expression.this.this, exp.ArrayAgg)
-                and isinstance(expression.this.this.this, exp.IgnoreNulls)
+                and (
+                    (
+                        isinstance(expression.this.this, exp.ArrayAgg)
+                        and isinstance(expression.this.this.this, exp.IgnoreNulls)
+                    )
+                    or (
+                        isinstance(expression.this.this, exp.IgnoreNulls)
+                        and isinstance(expression.this.this.this, exp.ArrayAgg)
+                    )
+                )
             )
         ):
             copied = expression.copy()
             copied.parent = expression.parent
             if isinstance(copied.this, exp.IgnoreNulls):
-                agg = copied.this.this
+                inner = copied.this.this
+                agg = inner.this if isinstance(inner, exp.WithinGroup) else inner
                 agg.set("nulls_excluded", True)
-                copied.set("this", agg)
+                copied.set("this", inner)
             elif isinstance(copied.this, exp.WithinGroup):
-                agg = copied.this.this
-                agg.set("this", agg.this.this)
-                agg.set("nulls_excluded", True)
+                if isinstance(copied.this.this, exp.IgnoreNulls):
+                    agg = copied.this.this.this
+                    agg.set("nulls_excluded", True)
+                    copied.this.set("this", agg)
+                else:
+                    agg = copied.this.this
+                    agg.set("this", agg.this.this)
+                    agg.set("nulls_excluded", True)
             else:
                 agg = copied.this
                 if isinstance(agg.this, exp.IgnoreNulls):

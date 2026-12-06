@@ -851,9 +851,16 @@ class TSQLGenerator(generator.Generator):
         return super().alter_sql(expression)
 
     def drop_sql(self, expression: exp.Drop) -> str:
-        if expression.args["kind"] == "VIEW":
-            for table in expression.args.get("tables") or []:
-                table.set("catalog", None)
+        if expression.args.get("kind") == "VIEW" and any(
+            isinstance(table, exp.Expr) and table.args.get("catalog")
+            for table in expression.args.get("tables") or []
+        ):
+            copied = expression.copy()
+            copied.parent = expression.parent
+            for table in copied.args.get("tables") or []:
+                if isinstance(table, exp.Expr):
+                    table.set("catalog", None)
+            return super().drop_sql(copied)
         return super().drop_sql(expression)
 
     def options_modifier(self, expression: exp.Expr) -> str:

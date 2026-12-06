@@ -33,22 +33,76 @@ from sqlglot.dialects.dialect import (
 )
 from sqlglot.dialects.hive import Hive
 from sqlglot.generator import unsupported_args
-from sqlglot.helper import is_float
+from sqlglot.helper import find_new_name, is_float
 from sqlglot.optimizer.scope import find_all_in_scope
 
 
 def _rewrite_delete_alias_columns(
     delete: exp.Delete,
     alias_lower: str,
-    table_ident: exp.Identifier | None,
+    target_table: exp.Table,
 ) -> None:
+    table_ident = target_table.this if isinstance(target_table.this, exp.Identifier) else None
+    db_ident = (
+        target_table.args.get("db")
+        if isinstance(target_table.args.get("db"), exp.Identifier)
+        else None
+    )
+    catalog_ident = (
+        target_table.args.get("catalog")
+        if isinstance(target_table.args.get("catalog"), exp.Identifier)
+        else None
+    )
+    target_name_lower = table_ident.name.lower() if table_ident and table_ident.name else ""
+    target_db_lower = db_ident.name.lower() if db_ident and db_ident.name else ""
+    target_cat_lower = catalog_ident.name.lower() if catalog_ident and catalog_ident.name else ""
+
     target_names = {alias_lower}
-    if table_ident and table_ident.name:
-        target_names.add(table_ident.name.lower())
+    if target_name_lower:
+        target_names.add(target_name_lower)
 
     where = delete.args.get("where")
     if not where:
         return
+
+    def _set_target_qualifier(col: exp.Column) -> None:
+        col.set("table", table_ident.copy() if table_ident else None)
+        col.set("db", db_ident.copy() if db_ident else None)
+        col.set("catalog", catalog_ident.copy() if catalog_ident else None)
+
+    def _rewrite_col(
+        col: exp.Column,
+        renames: dict[tuple[str, str, str], str],
+        can_rewrite_alias: bool,
+    ) -> bool:
+        if col.table:
+            new_alias = renames.get(
+                (col.catalog.lower(), col.db.lower(), col.table.lower())
+            )
+            if new_alias is not None:
+                col.set("table", exp.to_identifier(new_alias))
+                col.set("db", None)
+                col.set("catalog", None)
+                return False
+        if (
+            can_rewrite_alias
+            and not col.db
+            and not col.catalog
+            and col.table.lower() == alias_lower
+        ):
+            _set_target_qualifier(col)
+            return True
+        return False
+
+    used_names: set[str] = set(target_names)
+    for node in delete.find_all(exp.Table, exp.Subquery, exp.CTE, exp.UDTF, exp.Column):
+        if isinstance(node, exp.Column):
+            if node.table:
+                used_names.add(node.table.lower())
+        else:
+            name = node.alias_or_name
+            if name:
+                used_names.add(name.lower())
 
     nested_queries: list[exp.Query] = []
     for node in find_all_in_scope(where, exp.Column, *exp.UNWRAPPED_QUERIES):
@@ -58,25 +112,42 @@ def _rewrite_delete_alias_columns(
         elif isinstance(node, exp.Query):
             nested_queries.append(node)
 
-    stack: list[tuple[exp.Query, frozenset[str]]] = [(q, frozenset()) for q in nested_queries]
+    def _filter_renames_by_unqualified(
+        renames_map: dict[tuple[str, str, str], str], names: set[str]
+    ) -> dict[tuple[str, str, str], str]:
+        return {k: v for k, v in renames_map.items() if k[0] or k[1] or k[2] not in names}
+
+    stack: list[tuple[exp.Query, frozenset[str], dict[tuple[str, str, str], str]]] = [
+        (q, frozenset(), {}) for q in nested_queries
+    ]
     while stack:
-        query, shadowed = stack.pop()
+        query, shadowed, renames = stack.pop()
         cte_names: set[str] = set()
         if with_ := query.args.get("with_"):
             all_cte_names = {cte.alias.lower() for cte in with_.expressions if cte.alias}
             cte_shadowed = shadowed | all_cte_names if with_.recursive else shadowed
+            cte_renames = (
+                _filter_renames_by_unqualified(renames, all_cte_names)
+                if with_.recursive
+                else dict(renames)
+            )
             for cte in with_.expressions:
-                if alias_lower not in cte_shadowed and isinstance(cte.this, exp.Expr):
+                if (alias_lower not in cte_shadowed or cte_renames) and isinstance(
+                    cte.this, exp.Expr
+                ):
                     cte_query = cte.this.unnest()
                     if isinstance(cte_query, exp.Query):
-                        stack.append((cte_query, cte_shadowed))
+                        stack.append((cte_query, cte_shadowed, dict(cte_renames)))
                 if cte.alias:
                     cte_lower = cte.alias.lower()
                     cte_names.add(cte_lower)
                     if not with_.recursive:
                         cte_shadowed = cte_shadowed | {cte_lower}
+                        cte_renames = _filter_renames_by_unqualified(cte_renames, {cte_lower})
 
         local_names: set[str] = set(cte_names)
+        local_shadow_keys: set[tuple[str, str, str]] = {("", "", name) for name in cte_names}
+        local_renames: dict[tuple[str, str, str], str] = {}
         single_table: exp.Table | None = None
         source_count = 0
 
@@ -85,36 +156,146 @@ def _rewrite_delete_alias_columns(
             joins = query.args.get("joins") or []
             sources = ([from_.this] if from_ and from_.this else []) + [j.this for j in joins]
             derived_shadowed = shadowed | cte_names
+            derived_renames = _filter_renames_by_unqualified(renames, cte_names)
+            query_has_alias_ref = alias_lower not in derived_shadowed and any(
+                not c.db and not c.catalog and c.table.lower() == alias_lower
+                for c in query.find_all(exp.Column)
+            )
+            source_aliases_lower = {
+                src.alias_or_name.lower() for src in sources if src is not None and src.alias_or_name
+            }
+            alias_shadowed_by_source = alias_lower in source_aliases_lower
+
             for src in sources:
                 if src is None:
                     continue
                 source_count += 1
+                preceding_shadowed = shadowed | local_names
+                preceding_renames = {
+                    k: v for k, v in renames.items() if k not in local_shadow_keys
+                } | local_renames
+
                 if isinstance(src, exp.Subquery):
-                    if alias_lower not in derived_shadowed and isinstance(
+                    if (alias_lower not in derived_shadowed or derived_renames) and isinstance(
                         inner := src.unnest(), exp.Query
                     ):
-                        stack.append((inner, derived_shadowed))
+                        stack.append((inner, derived_shadowed, dict(derived_renames)))
                 elif isinstance(src, exp.Lateral):
-                    lateral_shadowed = shadowed | local_names
-                    if alias_lower not in lateral_shadowed and isinstance(src.this, exp.Expr):
+                    if (alias_lower not in preceding_shadowed or preceding_renames) and isinstance(
+                        src.this, exp.Expr
+                    ):
                         inner = src.this.unnest()
                         if isinstance(inner, exp.Query):
-                            stack.append((inner, lateral_shadowed))
-                alias_or_name = src.alias_or_name
-                if alias_or_name:
-                    local_names.add(alias_or_name.lower())
+                            stack.append((inner, preceding_shadowed, dict(preceding_renames)))
+                        else:
+                            for node in src.this.walk(
+                                prune=lambda n: isinstance(n, (exp.Query, exp.Subquery))
+                            ):
+                                if isinstance(node, exp.Column):
+                                    _rewrite_col(
+                                        node,
+                                        preceding_renames,
+                                        alias_lower not in preceding_shadowed,
+                                    )
+                                elif isinstance(node, exp.Query):
+                                    stack.append(
+                                        (node, preceding_shadowed, dict(preceding_renames))
+                                    )
+                elif isinstance(src, exp.UDTF):
+                    if alias_lower not in preceding_shadowed or preceding_renames:
+                        for arg_key, arg_val in src.args.items():
+                            if arg_key == "alias" or not arg_val:
+                                continue
+                            roots = arg_val if isinstance(arg_val, list) else [arg_val]
+                            for root in roots:
+                                if not isinstance(root, exp.Expr):
+                                    continue
+                                for node in root.walk(
+                                    prune=lambda n: isinstance(n, (exp.Query, exp.Subquery))
+                                ):
+                                    if isinstance(node, exp.Column):
+                                        _rewrite_col(
+                                            node,
+                                            preceding_renames,
+                                            alias_lower not in preceding_shadowed,
+                                        )
+                                    elif isinstance(node, exp.Query):
+                                        stack.append(
+                                            (node, preceding_shadowed, dict(preceding_renames))
+                                        )
+
+                # If an inner source collides with the outer target table qualifier
+                # while this subquery references the outer DELETE alias, re-alias the
+                # inner source so rewritten outer target refs stay unambiguous.
+                src_name_lower = src.alias_or_name.lower() if src.alias_or_name else ""
+                collides_with_target = False
+                if (
+                    query_has_alias_ref
+                    and not alias_shadowed_by_source
+                    and target_name_lower
+                    and src_name_lower
+                    and src_name_lower != alias_lower
+                ):
+                    if target_db_lower:
+                        if isinstance(src, exp.Table) and not src.alias:
+                            src_db_lower = src.db.lower()
+                            src_cat_lower = src.catalog.lower()
+                            collides_with_target = (
+                                src.name.lower() == target_name_lower
+                                and (
+                                    (src_cat_lower, src_db_lower)
+                                    == (target_cat_lower, target_db_lower)
+                                    or not src_db_lower
+                                )
+                            )
+                    else:
+                        collides_with_target = src_name_lower == target_name_lower
+
+                if collides_with_target:
+                    fresh_alias = find_new_name(used_names, "_t")
+                    used_names.add(fresh_alias)
+                    if isinstance(src, exp.Table) and not src.alias:
+                        src_cat = src.catalog.lower()
+                        src_db = src.db.lower()
+                        src_tbl = src.name.lower()
+                        local_renames[(src_cat, src_db, src_tbl)] = fresh_alias
+                        if src_cat and src_db:
+                            local_renames[("", src_db, src_tbl)] = fresh_alias
+                        local_renames[("", "", src_tbl)] = fresh_alias
+                        src.set("alias", exp.TableAlias(this=exp.to_identifier(fresh_alias)))
+                    elif isinstance(src.args.get("alias"), exp.TableAlias):
+                        local_renames[("", "", src_name_lower)] = fresh_alias
+                        src.args["alias"].set("this", exp.to_identifier(fresh_alias))
+                    fresh_lower = fresh_alias.lower()
+                    local_names.add(fresh_lower)
+                    local_shadow_keys.add(("", "", fresh_lower))
+                else:
+                    if isinstance(src, exp.Table) and not src.alias and src.name:
+                        src_cat = src.catalog.lower()
+                        src_db = src.db.lower()
+                        src_tbl = src.name.lower()
+                        local_names.add(src_tbl)
+                        local_shadow_keys.add((src_cat, src_db, src_tbl))
+                        if src_cat and src_db:
+                            local_shadow_keys.add(("", src_db, src_tbl))
+                        local_shadow_keys.add(("", "", src_tbl))
+                    elif src_name_lower:
+                        local_names.add(src_name_lower)
+                        local_shadow_keys.add(("", "", src_name_lower))
+
                 if isinstance(src, exp.Table) and not joins:
                     single_table = src
 
         next_shadowed = shadowed | local_names
-        if alias_lower in next_shadowed:
+        next_renames = {
+            k: v for k, v in renames.items() if k not in local_shadow_keys
+        } | local_renames
+        if alias_lower in next_shadowed and not next_renames:
             continue
 
         query_cols: list[exp.Column] = []
         child_queries: list[exp.Query] = []
-        for node in find_all_in_scope(
-            query, exp.Column, *exp.UNWRAPPED_QUERIES, include_udtfs=True
-        ):
+        for node in find_all_in_scope(query, exp.Column, *exp.UNWRAPPED_QUERIES):
             if node is query:
                 continue
             if isinstance(node, exp.Column):
@@ -122,14 +303,15 @@ def _rewrite_delete_alias_columns(
             elif isinstance(node, exp.Query):
                 child_queries.append(node)
 
+        can_rewrite_alias = alias_lower not in next_shadowed
         has_correlated_alias = False
         for col in query_cols:
-            if not col.db and not col.catalog and col.table.lower() == alias_lower:
+            if _rewrite_col(col, next_renames, can_rewrite_alias):
                 has_correlated_alias = True
-                col.set("table", table_ident.copy() if table_ident else None)
 
         if (
             not has_correlated_alias
+            and not next_renames
             and source_count == 1
             and single_table is not None
             and single_table.db
@@ -144,7 +326,7 @@ def _rewrite_delete_alias_columns(
                     col.set("catalog", None)
 
         for child in child_queries:
-            stack.append((child, next_shadowed))
+            stack.append((child, next_shadowed, dict(next_renames)))
 
 
 DATE_ADD_OR_SUB = t.Union[
@@ -897,10 +1079,9 @@ class PrestoGenerator(generator.Generator):
             table_alias = table.args.get("alias")
             if table_alias:
                 alias_lower = table_alias.name.lower()
-                table_ident = table.this if isinstance(table.this, exp.Identifier) else None
                 table_alias.pop()
                 if alias_lower:
-                    _rewrite_delete_alias_columns(copied, alias_lower, table_ident)
+                    _rewrite_delete_alias_columns(copied, alias_lower, table)
 
         return super().delete_sql(copied)
 
