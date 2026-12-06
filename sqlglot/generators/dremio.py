@@ -5,6 +5,7 @@ import typing as t
 from sqlglot import expressions as exp
 from sqlglot import generator
 from sqlglot.dialects.dialect import (
+    logical_agg_to_max_min,
     rename_func,
     no_trycast_sql,
 )
@@ -65,6 +66,8 @@ class DremioGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.BitwiseAndAgg: rename_func("BIT_AND"),
         exp.BitwiseOrAgg: rename_func("BIT_OR"),
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
         exp.ToChar: rename_func("TO_CHAR"),
         exp.TimeToStr: lambda self, e: self.func("TO_CHAR", e.this, self.format_time(e)),
         exp.TryCast: no_trycast_sql,
