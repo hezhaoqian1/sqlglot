@@ -362,3 +362,10 @@ def is_positional_ordinal_slot(node: exp.Expr) -> bool:
         "cube",
         "rollup",
     )
+
+
+def is_materialized_cte(scope: Scope) -> bool:
+    parent = scope.expression.parent
+    while isinstance(parent, exp.Subquery):
+        parent = parent.parent
+    return isinstance(parent, exp.CTE) and parent.args.get("materialized") is True

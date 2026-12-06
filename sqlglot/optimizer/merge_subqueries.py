@@ -12,6 +12,7 @@ from sqlglot.optimizer.helpers import (
     external_table_column_names,
     is_comma_join,
     is_implicit_group_by_all,
+    is_materialized_cte,
     is_positional_literal,
     is_positional_ordinal_slot,
     projection_has_aggregate,
@@ -643,6 +644,8 @@ def _mergeable(
         not isinstance(outer, exp.Select)
         or outer.is_star
         or not isinstance(inner_select, exp.Select)
+        or inner_select.is_star
+        or is_materialized_cte(inner_scope)
         or any(v for k, v in inner_select.args.items() if k in UNMERGABLE_ARGS)
         or _has_subquery_modifiers(inner_scope)
         or inner_select.args.get("from_") is None
@@ -691,8 +694,7 @@ def _mergeable(
     outer_cols = inner_scope.outer_columns
     has_alias_cols = bool(source_alias_cols or outer_cols)
     if has_alias_cols and (
-        any(s.is_star for s in inner_select.selects)
-        or len(source_alias_cols) > len(inner_select.selects)
+        len(source_alias_cols) > len(inner_select.selects)
         or len(outer_cols) > len(inner_select.selects)
     ):
         return False
