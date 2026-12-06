@@ -122,6 +122,8 @@ class Spark2Parser(HiveParser):
             end=seq_get(args, 2),
             is_length=True,
         ),
+        "STD": exp.Stddev.from_arg_list,
+        "STDDEV": exp.Stddev.from_arg_list,
         "TIMESTAMP": build_as_cast("timestamp"),
         "TO_TIMESTAMP": lambda args, dialect: (
             build_as_cast("timestamp")(args)
@@ -131,6 +133,7 @@ class Spark2Parser(HiveParser):
         "TO_UNIX_TIMESTAMP": exp.StrToUnix.from_arg_list,
         "TO_UTC_TIMESTAMP": _build_utc_timestamp(exp.FromTimeZone, "TO_UTC_TIMESTAMP"),
         "TRUNC": lambda args: exp.DateTrunc(unit=seq_get(args, 1), this=seq_get(args, 0)),
+        "VARIANCE": exp.Variance.from_arg_list,
         "WEEKDAY": _build_ts_or_ds_to_date(exp.DayOfWeekIso, zero_based=True),
         "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),
     }

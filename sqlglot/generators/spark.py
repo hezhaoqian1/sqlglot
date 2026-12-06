@@ -165,6 +165,9 @@ class SparkGenerator(Spark2Generator):
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         return generator.Generator.ignorenulls_sql(self, expression)
 
+    def contains_sql(self, expression: exp.Contains) -> str:
+        return self.function_fallback_sql(expression)
+
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
         if self.dialect.version >= self.LISTAGG_MIN_VERSION:
             return groupconcat_sql(self, expression)
