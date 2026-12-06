@@ -1386,23 +1386,39 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
 
         preceding_sources: frozenset[str] = frozenset()
         if isinstance(expression, exp.UDTF):
-            lateral_sources = (
-                {k: v for k, v in sources.items() if k not in semi_anti_sources}
-                if semi_anti_sources
-                else sources
-            )
+            hidden = _right_or_full_join_hidden(expression, scope.expression)
+            if hidden is not None:
+                hidden_exact, hidden_subtrees = hidden
+                lateral_sources: dict[str, exp.Table | Scope] | None = {
+                    k: v
+                    for k, v in sources.items()
+                    if (semi_anti_sources is None or k not in semi_anti_sources)
+                    and (src_node := source_nodes.get(k)) is not None
+                    and not _is_hidden_source(
+                        src_node, hidden_exact, hidden_subtrees, scope.expression
+                    )
+                }
+            else:
+                lateral_sources = (
+                    {k: v for k, v in sources.items() if k not in semi_anti_sources}
+                    if semi_anti_sources
+                    else sources
+                )
             scope_type = ScopeType.UDTF
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
             lateral_sources = None
-            rhs_root = _innermost_right_or_full_join_rhs(expression, scope.expression)
-            if rhs_root is not None:
+            hidden = _right_or_full_join_hidden(expression, scope.expression)
+            if hidden is not None:
+                hidden_exact, hidden_subtrees = hidden
                 preceding_sources = frozenset(
                     k
                     for k in sources
                     if (semi_anti_sources is None or k not in semi_anti_sources)
                     and (src_node := source_nodes.get(k)) is not None
-                    and _is_descendant_of(src_node, rhs_root, scope.expression)
+                    and not _is_hidden_source(
+                        src_node, hidden_exact, hidden_subtrees, scope.expression
+                    )
                 )
             else:
                 preceding_sources = (
@@ -1767,24 +1783,83 @@ def _enclosing_semi_join(node: exp.Expr, scope_expr: exp.Expr) -> str | None:
     return None
 
 
-def _innermost_right_or_full_join_rhs(node: exp.Expr, scope_expr: exp.Expr) -> exp.Expr | None:
+def _is_comma_join(join: exp.Join) -> bool:
+    return (
+        not any(join.args.get(k) for k in exp.Join.QUALIFIERS)
+        and not join.args.get("match_condition")
+        and not (
+            isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None
+        )
+    )
+
+
+def _right_or_full_join_hidden(
+    node: exp.Expr, scope_expr: exp.Expr
+) -> tuple[set[int], set[int]] | None:
+    """Return `(hidden_exact, hidden_subtrees)` of source node IDs on the LHS of every
+    enclosing RIGHT/FULL JOIN whose RHS contains `node`, stopping at comma-join boundaries."""
+    hidden_exact: set[int] | None = None
+    hidden_subtrees: set[int] | None = None
     cur: exp.Expr | None = node
     while cur is not None and cur is not scope_expr:
         parent = cur.parent
         if (
             isinstance(parent, exp.Join)
-            and cur.arg_key == "this"
+            and cur.arg_key in ("this", "joins")
             and parent.side in ("RIGHT", "FULL")
         ):
-            return cur
+            owner = parent.parent
+            if owner is not None:
+                siblings: list[exp.Expr] = owner.args.get("joins") or []
+                idx = next((i for i, j in enumerate(siblings) if j is parent), -1)
+                if idx < 0:
+                    cur = parent
+                    continue
+                if hidden_exact is None:
+                    hidden_exact = set()
+                    hidden_subtrees = set()
+                assert hidden_subtrees is not None
+                hit_comma = False
+                for i in range(idx - 1, -1, -1):
+                    sib = siblings[i]
+                    if isinstance(sib, exp.Join):
+                        hidden_subtrees.add(id(sib))
+                        if _is_comma_join(sib):
+                            hit_comma = True
+                            break
+                if not hit_comma:
+                    if isinstance(owner, exp.Select):
+                        from_ = owner.args.get("from_")
+                        if isinstance(from_, exp.From) and isinstance(from_.this, exp.Expr):
+                            hidden_subtrees.add(id(from_.this))
+                    else:
+                        # Avoid marking owner's entire subtree, which also contains `joins` (RHS).
+                        hidden_exact.add(id(owner))
+                        if (
+                            isinstance(owner, (exp.Join, exp.From))
+                            or (isinstance(owner, exp.Subquery) and not owner.args.get("alias"))
+                        ) and isinstance(owner.this, exp.Expr):
+                            hidden_subtrees.add(id(owner.this))
         cur = parent
-    return None
+    if hidden_exact is None:
+        return None
+    assert hidden_subtrees is not None
+    return hidden_exact, hidden_subtrees
 
 
-def _is_descendant_of(node: exp.Expr, ancestor: exp.Expr, scope_expr: exp.Expr) -> bool:
+def _is_hidden_source(
+    node: exp.Expr,
+    hidden_exact: set[int],
+    hidden_subtrees: set[int],
+    scope_expr: exp.Expr,
+) -> bool:
+    if id(node) in hidden_exact:
+        return True
+    if not hidden_subtrees:
+        return False
     cur: exp.Expr | None = node
     while cur is not None and cur is not scope_expr:
-        if cur is ancestor:
+        if id(cur) in hidden_subtrees:
             return True
         cur = cur.parent
     return False

@@ -7,6 +7,7 @@ from collections import defaultdict
 from sqlglot import expressions as exp
 from sqlglot.helper import find_new_name
 from sqlglot.optimizer.helpers import (
+    SHADOWED_OUTER_META,
     enclosing_semi_join,
     is_lambda_param,
     unqualified_tvf_columns,
@@ -227,63 +228,196 @@ def _has_lost_outer_source(scope: Scope, root: Scope) -> bool:
 
 
 def _matches_local_source(
-    target: Scope, col: exp.Column | exp.TableColumn, semi_join_name: str | None = None
+    target: Scope,
+    col: exp.Column | exp.TableColumn,
+    semi_join_name: str | None = None,
+    *,
+    case_insensitive: bool = False,
 ) -> bool:
     semi_anti = target.semi_or_anti_join_tables
+    if case_insensitive:
+        semi_anti_cmp: t.Collection[str] = {s.lower() for s in semi_anti} if semi_anti else ()
+        semi_join_cmp = semi_join_name.lower() if semi_join_name is not None else None
+    else:
+        semi_anti_cmp = semi_anti
+        semi_join_cmp = semi_join_name
+
     if isinstance(col, exp.TableColumn) or not col.db:
         name = col.name if isinstance(col, exp.TableColumn) else col.table
-        if name in semi_anti:
-            return name == semi_join_name
+        name_cmp = name.lower() if case_insensitive else name
+        if name_cmp in semi_anti_cmp:
+            return name_cmp == semi_join_cmp
         if any(
-            not isinstance(table.parent, exp.TableArgument) and table.alias_or_name == name
+            not isinstance(table.parent, exp.TableArgument)
+            and (table.alias_or_name.lower() if case_insensitive else table.alias_or_name)
+            == name_cmp
             for table in target.tables
         ):
             return True
-        return any(dt.alias == name for dt in target.derived_tables) or any(
-            u.expression.alias == name for u in target.udtf_scopes
+        return any(
+            (dt.alias.lower() if case_insensitive else dt.alias) == name_cmp
+            for dt in target.derived_tables
+        ) or any(
+            (u.expression.alias.lower() if case_insensitive else u.expression.alias) == name_cmp
+            for u in target.udtf_scopes
         )
 
     root_name = col.parts[0].name
-    if root_name in semi_anti:
-        if root_name == semi_join_name:
+    root_cmp = root_name.lower() if case_insensitive else root_name
+    if root_cmp in semi_anti_cmp:
+        if root_cmp == semi_join_cmp:
             return True
     else:
-        if any(dt.alias == root_name for dt in target.derived_tables) or any(
-            u.expression.alias == root_name for u in target.udtf_scopes
+        if any(
+            (dt.alias.lower() if case_insensitive else dt.alias) == root_cmp
+            for dt in target.derived_tables
+        ) or any(
+            (u.expression.alias.lower() if case_insensitive else u.expression.alias) == root_cmp
+            for u in target.udtf_scopes
         ):
             return True
 
+    target_parts = (
+        (col.catalog.lower(), col.db.lower(), col.table.lower())
+        if case_insensitive
+        else (col.catalog, col.db, col.table)
+    )
     for table in target.tables:
         if isinstance(table.parent, exp.TableArgument):
             continue
         alias_or_name = table.alias_or_name
-        if alias_or_name in semi_anti and alias_or_name != semi_join_name:
+        alias_cmp = alias_or_name.lower() if case_insensitive else alias_or_name
+        if alias_cmp in semi_anti_cmp and alias_cmp != semi_join_cmp:
             continue
-        if alias_or_name == root_name:
+        if alias_cmp == root_cmp:
             return True
-        if (table.catalog, table.db, alias_or_name) == (col.catalog, col.db, col.table):
+        table_parts = (
+            (table.catalog.lower(), table.db.lower(), alias_cmp)
+            if case_insensitive
+            else (table.catalog, table.db, alias_or_name)
+        )
+        if table_parts == target_parts:
             return True
     return False
 
 
-def _matches_lateral_source(udtf: Scope, col: exp.Column | exp.TableColumn) -> bool:
-    semi_anti = udtf.parent.semi_or_anti_join_tables if udtf.parent else ()
+def _matches_named_sources(
+    allowed: t.Collection[str],
+    sources: t.Mapping[str, t.Any],
+    semi_anti: t.Collection[str],
+    col: exp.Column | exp.TableColumn,
+    *,
+    case_insensitive: bool = False,
+) -> bool:
     if isinstance(col, exp.TableColumn) or not col.db:
         name = col.name if isinstance(col, exp.TableColumn) else col.table
-        return name in udtf.lateral_sources and name not in semi_anti
+        if name in allowed and name not in semi_anti:
+            return True
+        if not case_insensitive:
+            return False
+        name_lower = name.lower()
+        return any(k.lower() == name_lower and k not in semi_anti for k in allowed)
 
     root_name = col.parts[0].name
-    if root_name in udtf.lateral_sources and root_name not in semi_anti:
+    if root_name in allowed and root_name not in semi_anti:
         return True
+    if case_insensitive:
+        root_lower = root_name.lower()
+        if any(k.lower() == root_lower and k not in semi_anti for k in allowed):
+            return True
+        target = (col.catalog.lower(), col.db.lower(), col.table.lower())
+        return any(
+            name in allowed
+            and name not in semi_anti
+            and isinstance(src, exp.Table)
+            and (src.catalog.lower(), src.db.lower(), src.alias_or_name.lower()) == target
+            for name, src in sources.items()
+        )
     return any(
-        name not in semi_anti
+        name in allowed
+        and name not in semi_anti
         and isinstance(src, exp.Table)
         and (src.catalog, src.db, src.alias_or_name) == (col.catalog, col.db, col.table)
-        for name, src in udtf.lateral_sources.items()
+        for name, src in sources.items()
     )
 
 
-def _is_internal_source(child: Scope, scope: Scope, col: exp.Column | exp.TableColumn) -> bool:
+def _matches_lateral_source(
+    udtf: Scope, col: exp.Column | exp.TableColumn, *, case_insensitive: bool = False
+) -> bool:
+    if not udtf.lateral_sources:
+        return False
+    semi_anti = udtf.parent.semi_or_anti_join_tables if udtf.parent else ()
+    return _matches_named_sources(
+        udtf.lateral_sources,
+        udtf.lateral_sources,
+        semi_anti,
+        col,
+        case_insensitive=case_insensitive,
+    )
+
+
+def _matches_preceding_source(
+    dt: Scope, col: exp.Column | exp.TableColumn, *, case_insensitive: bool = False
+) -> bool:
+    parent = dt.parent
+    if not parent or not dt._preceding_sources:
+        return False
+    return _matches_named_sources(
+        dt._preceding_sources,
+        parent.sources,
+        parent.semi_or_anti_join_tables,
+        col,
+        case_insensitive=case_insensitive,
+    )
+
+
+def _has_enclosing_preceding_source(scope: Scope, root: Scope) -> bool:
+    cur: Scope | None = scope
+    while cur is not None and cur is not root:
+        if (
+            cur.is_derived_table
+            and cur._preceding_sources
+            and cur.parent is not None
+            and (
+                not (sa := cur.parent.semi_or_anti_join_tables)
+                or not cur._preceding_sources.issubset(sa)
+            )
+        ):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _matches_enclosing_source(scope: Scope, root: Scope, col: exp.Column | exp.TableColumn) -> bool:
+    cur: Scope | None = scope
+    while cur is not None and cur is not root:
+        if cur.is_derived_table and _matches_preceding_source(cur, col, case_insensitive=True):
+            return True
+        parent = cur.parent
+        if parent is None:
+            break
+        if cur.is_udtf and _matches_lateral_source(cur, col, case_insensitive=True):
+            return True
+        if (
+            cur.is_subquery
+            and not parent.is_udtf
+            and _matches_local_source(
+                parent, col, enclosing_semi_join(cur.expression, parent), case_insensitive=True
+            )
+        ):
+            return True
+        cur = parent
+    return False
+
+
+def _is_internal_source(
+    child: Scope,
+    scope: Scope,
+    col: exp.Column | exp.TableColumn,
+    *,
+    implicit_lateral: bool = False,
+) -> bool:
     if _matches_local_source(child, col, enclosing_semi_join(col, child)):
         return True
     if child is not scope and child.is_udtf and _matches_lateral_source(child, col):
@@ -292,7 +426,10 @@ def _is_internal_source(child: Scope, scope: Scope, col: exp.Column | exp.TableC
     cur = child
     while cur is not scope and cur.parent is not None:
         parent = cur.parent
-        if cur.is_subquery:
+        if implicit_lateral and cur.is_derived_table:
+            if _matches_preceding_source(cur, col):
+                return True
+        elif cur.is_subquery:
             if parent.is_udtf:
                 if _matches_lateral_source(parent, col):
                     return True
@@ -358,7 +495,8 @@ def _unqualified_having_or_qualify_cols(scope: Scope) -> list[exp.Column]:
 
 
 def _has_external_correlation(scope: Scope, root: Scope) -> bool:
-    if not scope.can_be_correlated:
+    implicit_lateral = not scope.can_be_correlated
+    if implicit_lateral and not _has_enclosing_preceding_source(scope, root):
         return False
 
     has_lost_outer: bool | None = None
@@ -380,35 +518,74 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
     stack = [scope]
     while stack:
         cur = stack.pop()
-        if cur is not scope and cur.is_cte:
-            cte = _find_cte(cur.expression)
-            if cte and cte.parent is None:
-                continue
+        if cur is not scope:
+            if cur.is_cte:
+                cte = _find_cte(cur.expression)
+                if cte and cte.parent is None:
+                    continue
+            elif cur.is_derived_table:
+                parent_node = cur.expression.parent
+                while isinstance(parent_node, exp.Subquery):
+                    parent_node = parent_node.parent
+                if parent_node is None or (
+                    isinstance(parent_node, exp.CTE) and parent_node.parent is None
+                ):
+                    continue
+
+        stop = cur.parent.expression if cur.parent else None
+        wrapper: exp.Expr = cur.expression
+        while (
+            wrapper.arg_key == "this"
+            and isinstance(wrapper.parent, exp.Subquery)
+            and wrapper.parent is not stop
+        ):
+            wrapper = wrapper.parent
+            sub_with = wrapper.args.get("with_")
+            if isinstance(sub_with, exp.With):
+                for sub_col in sub_with.find_all(exp.Column, exp.TableColumn):
+                    if sub_col.meta_get(SHADOWED_OUTER_META):
+                        return True
+                    if isinstance(sub_col, exp.Column) and not sub_col.table:
+                        if not is_lambda_param(sub_col, sub_with):
+                            return True
+                    elif isinstance(
+                        sub_col, (exp.Column, exp.TableColumn)
+                    ) and _matches_enclosing_source(scope, root, sub_col):
+                        return True
 
         unqualified_names: set[str] = set()
         col_index = cur.column_index
         for col in cur.columns:
             if id(col) not in col_index:
                 continue
+            if col.meta_get(SHADOWED_OUTER_META):
+                return True
             if col.table:
-                if not _is_internal_source(cur, scope, col):
+                if not _is_internal_source(cur, scope, col, implicit_lateral=implicit_lateral) and (
+                    not implicit_lateral or _matches_enclosing_source(scope, root, col)
+                ):
                     return True
             else:
                 unqualified_names.add(col.name.lower())
 
         for table_col in cur.table_columns:
-            if not _is_internal_source(cur, scope, table_col):
+            if table_col.meta_get(SHADOWED_OUTER_META):
+                return True
+            if not _is_internal_source(
+                cur, scope, table_col, implicit_lateral=implicit_lateral
+            ) and (not implicit_lateral or _matches_enclosing_source(scope, root, table_col)):
                 return True
 
         for extra_col in itertools.chain(
             _unqualified_having_or_qualify_cols(cur), unqualified_tvf_columns(cur)
         ):
+            if extra_col.meta_get(SHADOWED_OUTER_META):
+                return True
             unqualified_names.add(extra_col.name.lower())
 
         if unqualified_names and (
-            _loses_outer()
-            or not _has_internal_from_source(cur, scope)
-            or _loses_select_alias(unqualified_names)
+            not _has_internal_from_source(cur, scope)
+            or (not implicit_lateral and (_loses_outer() or _loses_select_alias(unqualified_names)))
         ):
             return True
 
@@ -419,13 +596,18 @@ def _has_external_correlation(scope: Scope, root: Scope) -> bool:
             cur.udtf_scopes,
             cur.set_operation_scopes,
         ):
-            if child.can_be_correlated:
+            if implicit_lateral or child.can_be_correlated:
                 stack.append(child)
 
     return False
 
 
-def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]) -> bool:
+def _cannot_hoist(
+    scope: Scope,
+    root: Scope,
+    unhoisted_ctes: dict[int, set[str]],
+    extra_unhoisted: dict[int, set[str]] | None = None,
+) -> bool:
     if _has_external_correlation(scope, root):
         return True
 
@@ -441,8 +623,11 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
                 and cte.parent.args.get("recursive")
             ):
                 blocked_names.add(cte.alias.lower())
-        if local_blocked := unhoisted_ctes.get(id(parent)):
+        pid = id(parent)
+        if local_blocked := unhoisted_ctes.get(pid):
             blocked_names.update(local_blocked)
+        if extra_unhoisted and (extra_blocked := extra_unhoisted.get(pid)):
+            blocked_names.update(extra_blocked)
         parent = parent.parent
 
     if not blocked_names:
@@ -452,6 +637,110 @@ def _cannot_hoist(scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
         not table.db and table.name.lower() in blocked_names
         for table in scope.expression.find_all(exp.Table)
     )
+
+
+def _is_non_hoistable_cte(cte: exp.CTE) -> bool:
+    return (
+        bool(cte.args.get("scalar"))
+        or bool(cte.args.get("key_expressions"))
+        or (isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")))
+    )
+
+
+def _shadowed_cte_names(
+    scope: Scope, root: Scope, unhoisted_ctes: dict[int, set[str]]
+) -> set[str] | None:
+    if scope.parent is None or scope.parent is root:
+        return None
+    shadowed: set[str] = set()
+    extra_unhoisted: dict[int, set[str]] = {}
+    processed: set[int] = set()
+    self_cte = _find_cte(scope.expression) if scope.is_cte else None
+
+    def _add_local_with(target: Scope) -> None:
+        if target is root:
+            return
+        tid = id(target)
+        if tid in processed:
+            return
+        processed.add(tid)
+        existing_blocked = unhoisted_ctes.get(tid)
+        if existing_blocked:
+            shadowed.update(existing_blocked)
+        stop = target.parent.expression if target.parent else None
+        node: exp.Expr | None = target.expression
+        while node is not None and node is not stop:
+            with_ = node.args.get("with_")
+            if isinstance(with_, exp.With):
+                if node is not target.expression:
+                    for cte in with_.expressions:
+                        if cte is not self_cte and cte.alias:
+                            alias_lower = cte.alias.lower()
+                            shadowed.add(alias_lower)
+                            extra_unhoisted.setdefault(tid, set()).add(alias_lower)
+                else:
+                    cte_scopes_by_id = {
+                        id(c): cs
+                        for cs in target.cte_scopes
+                        if (c := _find_cte(cs.expression)) is not None
+                    }
+                    for cte in with_.expressions:
+                        if cte is self_cte or not cte.alias:
+                            continue
+                        alias_lower = cte.alias.lower()
+                        if existing_blocked and alias_lower in existing_blocked:
+                            continue
+                        cte_scope = cte_scopes_by_id.get(id(cte))
+                        if (
+                            cte_scope is None
+                            or _is_non_hoistable_cte(cte)
+                            or _cannot_hoist(cte_scope, root, unhoisted_ctes, extra_unhoisted)
+                        ):
+                            shadowed.add(alias_lower)
+                            extra_unhoisted.setdefault(tid, set()).add(alias_lower)
+            parent = node.parent
+            node = parent if isinstance(parent, exp.Subquery) and node.arg_key == "this" else None
+
+    ancestors: list[Scope] = []
+    cur: Scope | None = scope.parent
+    while cur is not None and cur is not root:
+        ancestors.append(cur)
+        cur = cur.parent
+
+    for anc in reversed(ancestors):
+        if anc.is_cte:
+            parent_cte = _find_cte(anc.expression)
+            if (
+                parent_cte
+                and isinstance(parent_cte.parent, exp.With)
+                and parent_cte.parent.args.get("recursive")
+            ):
+                for sibling_cte in parent_cte.parent.expressions:
+                    if sibling_cte.alias:
+                        shadowed.add(sibling_cte.alias.lower())
+        _add_local_with(anc)
+
+    if scope.is_cte:
+        for child_scope in scope.parent.traverse():
+            if child_scope is scope or child_scope is scope.parent:
+                continue
+            refs_scope = any(
+                source is scope for _, source in child_scope.table_argument_sources()
+            ) or any(
+                isinstance(table, exp.Table) and child_scope.sources.get(ref_name) is scope
+                for ref_name, table in child_scope.references
+            )
+            if not refs_scope:
+                continue
+            desc_path: list[Scope] = []
+            desc: Scope | None = child_scope
+            while desc is not None and desc is not scope.parent:
+                desc_path.append(desc)
+                desc = desc.parent
+            for node_scope in reversed(desc_path):
+                _add_local_with(node_scope)
+
+    return shadowed or None
 
 
 def _eliminate(
@@ -464,26 +753,27 @@ def _eliminate(
     if scope.is_derived_table:
         if _cannot_hoist(scope, root, unhoisted_ctes):
             return None
-        return _eliminate_derived_table(scope, existing_ctes, taken)
+        shadowed = _shadowed_cte_names(scope, root, unhoisted_ctes)
+        return _eliminate_derived_table(scope, existing_ctes, taken, shadowed)
 
     if scope.is_cte:
         cte = _find_cte(scope.expression)
-        is_non_hoistable_cte = cte is not None and (
-            bool(cte.args.get("scalar"))
-            or bool(cte.args.get("key_expressions"))
-            or (isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")))
-        )
+        is_non_hoistable_cte = cte is not None and _is_non_hoistable_cte(cte)
         if is_non_hoistable_cte or _cannot_hoist(scope, root, unhoisted_ctes):
             if scope.parent and cte and cte.alias:
                 unhoisted_ctes[id(scope.parent)].add(cte.alias.lower())
             return None
-        return _eliminate_cte(scope, existing_ctes, taken)
+        shadowed = _shadowed_cte_names(scope, root, unhoisted_ctes)
+        return _eliminate_cte(scope, existing_ctes, taken, shadowed)
 
     return None
 
 
 def _eliminate_derived_table(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None,
 ) -> exp.Expr | None:
     # This makes sure that we don't:
     # - drop the "pivot" arg from a pivoted subquery
@@ -503,7 +793,7 @@ def _eliminate_derived_table(
     if _has_unpreserved_subquery_args(to_replace) or _parent_subquery_blocks_replace(to_replace):
         return None
 
-    name, cte = _new_cte(scope, existing_ctes, taken)
+    name, cte = _new_cte(scope, existing_ctes, taken, shadowed)
     alias_expr = to_replace.args.get("alias")
     if isinstance(alias_expr, exp.TableAlias) and alias_expr.columns:
         table_alias = alias_expr.copy()
@@ -521,12 +811,15 @@ def _eliminate_derived_table(
 
 
 def _eliminate_cte(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None,
 ) -> exp.Expr | None:
     parent = _find_cte(scope.expression)
     if not parent:
         return None
-    name, cte = _new_cte(scope, existing_ctes, taken)
+    name, cte = _new_cte(scope, existing_ctes, taken, shadowed)
 
     with_ = parent.parent
     parent.pop()
@@ -558,7 +851,10 @@ def _is_deduplicable_cte(cte_expr: exp.Expr) -> bool:
 
 
 def _new_cte(
-    scope: Scope, existing_ctes: ExistingCTEsMapping, taken: TakenNameMapping
+    scope: Scope,
+    existing_ctes: ExistingCTEsMapping,
+    taken: TakenNameMapping,
+    shadowed: set[str] | None = None,
 ) -> tuple[str, exp.Expr | None]:
     """
     Returns:
@@ -576,21 +872,31 @@ def _new_cte(
         not has_alias_columns and not has_materialized_hint and _is_deduplicable_cte(cte_expr)
     )
     duplicate_cte_alias = existing_ctes.get(cte_expr) if deduplicable else None
+    if duplicate_cte_alias and shadowed and duplicate_cte_alias.lower() in shadowed:
+        duplicate_cte_alias = None
     name = parent.alias if parent else ""
+    base = name or "cte"
 
     if not name:
-        name = find_new_name(taken=taken, base="cte")
+        name = find_new_name(taken=taken, base=base)
 
     if duplicate_cte_alias:
         name = duplicate_cte_alias
-    elif taken.get(name):
-        name = find_new_name(taken=taken, base=name)
+    elif name in taken or (shadowed and name.lower() in shadowed):
+        if shadowed:
+            taken_lower = {k.lower() for k in taken}
+            suffix = 2
+            while name.lower() in taken_lower or name.lower() in shadowed:
+                name = f"{base}_{suffix}"
+                suffix += 1
+        else:
+            name = find_new_name(taken=taken, base=name)
 
     taken[name] = scope
 
     if not duplicate_cte_alias:
         if deduplicable:
-            existing_ctes[cte_expr] = name
+            existing_ctes.setdefault(cte_expr, name)
         if has_alias_columns and isinstance(cte_alias, exp.TableAlias):
             new_alias = cte_alias.copy()
             new_alias.set("this", exp.to_identifier(name))
