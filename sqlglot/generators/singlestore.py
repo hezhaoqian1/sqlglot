@@ -181,8 +181,6 @@ class SingleStoreGenerator(MySQLGenerator):
         exp.Hll: rename_func("APPROX_COUNT_DISTINCT"),
         exp.ApproxDistinct: rename_func("APPROX_COUNT_DISTINCT"),
         exp.CountIf: count_if_to_count,
-        exp.LogicalOr: lambda self, e: f"MAX(ABS({self.sql(e, 'this')}))",
-        exp.LogicalAnd: lambda self, e: f"MIN(ABS({self.sql(e, 'this')}))",
         exp.ApproxQuantile: unsupported_args("accuracy", "weight")(
             lambda self, e: self.func(
                 "APPROX_PERCENTILE",

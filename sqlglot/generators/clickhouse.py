@@ -7,6 +7,7 @@ from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     arg_max_or_min_no_count,
     array_sort_order,
+    build_logical_agg_max_min,
     guard_safe_zero_based_bracket,
     inline_array_unless_query,
     jarowinkler_similarity,
@@ -363,8 +364,6 @@ class ClickHouseGenerator(generator.Generator):
         exp.JSONPathKey: json_path_key_only_name,
         exp.JSONPathRoot: lambda *_: "",
         exp.Length: length_or_char_length_sql,
-        exp.LogicalAnd: lambda self, e: self.func("minOrNull", e.this.neq(0)),
-        exp.LogicalOr: lambda self, e: self.func("maxOrNull", e.this.neq(0)),
         exp.Map: _map_sql,
         exp.Median: rename_func("median"),
         exp.Nullif: rename_func("nullIf"),
@@ -1022,6 +1021,20 @@ class ClickHouseGenerator(generator.Generator):
     @unsupported_args("padside")
     def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
         return self.func("bitXor", expression.this, expression.expression)
+
+    def _logical_agg_sql(self, expression: exp.LogicalOr | exp.LogicalAnd) -> str:
+        built = build_logical_agg_max_min(expression)
+        base = "max" if isinstance(expression, exp.LogicalOr) else "min"
+        arg = built.this
+        if isinstance(arg, exp.Distinct):
+            return self.func(f"{base}DistinctOrNull", seq_get(arg.expressions, 0))
+        return self.func(f"{base}OrNull", arg)
+
+    def logicalor_sql(self, expression: exp.LogicalOr) -> str:
+        return self._logical_agg_sql(expression)
+
+    def logicaland_sql(self, expression: exp.LogicalAnd) -> str:
+        return self._logical_agg_sql(expression)
 
     def getbit_sql(self, expression: exp.Getbit) -> str:
         if expression.args.get("zero_is_msb"):

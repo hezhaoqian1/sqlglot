@@ -6,6 +6,7 @@ from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     DATE_ADD_OR_SUB,
     Dialect,
+    count_if_to_count,
     date_trunc_to_trunc_sql,
     groupconcat_sql,
     mod_func_sql,
@@ -113,7 +114,9 @@ def _add_local_prefix_for_aliases(expression: exp.Expr, dialect: Dialect) -> exp
                 if isinstance(sel, exp.Alias) and (alias := sel.args.get("alias"))
             }
 
-            def _rewrite_in_scope(node: exp.Expr, visible_aliases: dict[str, exp.Identifier]) -> None:
+            def _rewrite_in_scope(
+                node: exp.Expr, visible_aliases: dict[str, exp.Identifier]
+            ) -> None:
                 if not visible_aliases:
                     return
                 for col in _in_scope_columns(node):
@@ -431,6 +434,7 @@ class ExasolGenerator(generator.Generator):
         exp.BitwiseRightShift: rename_func("BIT_RSHIFT"),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/bit_xor.htm
         exp.BitwiseXor: rename_func("BIT_XOR"),
+        exp.CountIf: count_if_to_count,
         exp.CurrentSchema: lambda *_: "CURRENT_SCHEMA",
         exp.DateDiff: _date_diff_sql,
         exp.DateAdd: _add_date_sql,
