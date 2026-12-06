@@ -363,50 +363,56 @@ def remove_ascending_order(expression: exp.Expr) -> exp.Expr:
 
 
 def _coerce_between(node: exp.Between, promote_to_inferred_datetime_type: bool) -> None:
-    orig_this = node.this
-    low: exp.Expr | None = node.args.get("low")
-    high: exp.Expr | None = node.args.get("high")
+    operands = [
+        o for o in (node.this, node.args.get("low"), node.args.get("high")) if o is not None
+    ]
+    temporal_operands = [
+        o for o in operands if o.type and o.type.this in exp.DataType.TEMPORAL_TYPES
+    ]
+    text_operands = [o for o in operands if o.type and o.type.this in exp.DataType.TEXT_TYPES]
+    if not temporal_operands or not text_operands:
+        return
 
-    if low is not None:
-        _coerce_date(node.this, low, promote_to_inferred_datetime_type)
-
-    if high is not None:
-        _coerce_date(node.this, high, promote_to_inferred_datetime_type)
-
-    new_low = node.args.get("low")
-    if node.this is not orig_this and node.this.type and isinstance(low, exp.Expr):
+    target_type = temporal_operands[0].type
+    assert target_type is not None
+    for operand in temporal_operands[1:]:
+        op_type = operand.type
         if (
-            new_low is not low
-            and isinstance(new_low, exp.Cast)
-            and new_low.to != node.this.type
+            op_type
+            and op_type.this != target_type.this
+            and op_type.this in TypeAnnotator.COERCES_TO.get(target_type.this, ())
         ):
-            new_low.set("to", node.this.type.copy())
-            new_low.type = new_low.to
-        elif (
-            isinstance(new_low, exp.Expr)
-            and new_low is low
-            and new_low.type
-            and new_low.type.this in exp.DataType.TEXT_TYPES
-        ):
-            before_this = node.this
-            before_this_type = before_this.type
-            _coerce_date(before_this, new_low, promote_to_inferred_datetime_type)
-            if (
-                node.this is not before_this
-                and isinstance(node.this, exp.Cast)
-                and isinstance(node.this.this, exp.Cast)
-                and node.this.this.to == before_this_type
-                and node.this.type
+            target_type = op_type
+
+    if promote_to_inferred_datetime_type:
+        for operand in text_operands:
+            if operand.is_string:
+                date_text = operand.name
+                if is_iso_date(date_text):
+                    inferred = exp.DType.DATE
+                elif is_iso_datetime(date_text):
+                    inferred = exp.DType.DATETIME
+                else:
+                    inferred = target_type.this
+            else:
+                inferred = exp.DType.DATETIME
+
+            if inferred != target_type.this and inferred in TypeAnnotator.COERCES_TO.get(
+                target_type.this, ()
             ):
-                promoted_type = node.this.type
-                node.this.set("this", node.this.this.this)
-                cur_high = node.args.get("high")
-                if (
-                    isinstance(cur_high, exp.Expr)
-                    and cur_high is high
-                    and cur_high.type == before_this_type
-                ):
-                    _replace_cast(cur_high, promoted_type)
+                target_type = exp.DataType.build(inferred)
+
+    for operand in temporal_operands:
+        op_type = operand.type
+        if (
+            op_type
+            and op_type.this != target_type.this
+            and target_type.this in TypeAnnotator.COERCES_TO.get(op_type.this, ())
+        ):
+            _replace_cast(operand, target_type.copy())
+
+    for operand in text_operands:
+        _replace_cast(operand, target_type.copy())
 
 
 def _coerce_date(
