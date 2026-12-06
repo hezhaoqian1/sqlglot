@@ -1,7 +1,29 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, local HEAD `44f17dc` — **321 local commits**, local-only — NEVER `git push`; full `unittest` **`2,725/2,725` OK**)
-**Last Updated**: 2026-12-06 04:52 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, HEAD `f557e31` — **355 commits above `main`**, pushed to personal fork `github/ai-lab/sqlglot-hardening` after every verified commit; **NEVER push to `origin` (`tobymao/sqlglot`) or touch `main`**; full pure-Python `unittest` **`2,799/2,799` OK**)
+**Last Updated**: 2026-12-06 19:40 +08:00
+
+---
+
+## 会话交接（2026-12-06 晚间 — 第五轮只读深审全收尾）
+
+### 1. 最新仓库现状与已完成工作（`23057e5`–`f557e31`，详见 `HOURLY_BRIEF.md` §0.0a）
+- **分支与门禁**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`，HEAD = **`f557e31`**（已推至 `github/ai-lab/sqlglot-hardening`），累计 **355 提交**，全量纯 Python `unittest` **`2,799 / 2,799 OK`**，33 方言 AST 门禁 **`1,982 / 2,015`**（33 项全为有意修复，含 `9b87fbf` 13 处点号注释保真，0 非预期差异）。
+- **推送规则更新（用户明确授权）**：每次通过审阅与全量测试后立刻推送个人 fork `github`（`git push github ai-lab/sqlglot-hardening`）；**严禁推送上游 `origin` 或触碰 `main`**。
+- **本阶段完成（17 个主线提交，全部 `766f0a09` 预提交 `APPROVE`）**：
+  - `STR-3f`（`23057e5`）：SQLite 双 CTE 递归下沉 `SPLIT_PART`/`SUBSTRING_INDEX`。
+  - `STR-5a/5b` + `AUDIT-FIX-1..3`（`6e75c59`, `a5a650b`, `ca9ef05`, `0702ec9`, `514ea86`）：Redshift/SingleStore/Postgres/SQLite/DuckDB/ClickHouse 字符串谓词与长度修复、优化器关联边界、独立 `setUp`/`tearDown` DuckDB 连接隔离。
+  - `AUDIT-FIX-4..10`（`9b87fbf`, `df14a8c`, `e802ac7`, `9f002ea`, `237a201`, `9cc7143`, `f557e31`）：全面收尾 5 轮只读回溯审计（CTE 大小写/标量/去重、派生表 `_preceding_sources`、`UESCAPE` & SingleStore Unicode、DuckDB `LEFT JOIN LATERAL ON TRUE` & `IGNORE NULLS` + `WITHIN GROUP`/`FILTER` & `PERCENTILES`、Presto `DELETE` 跨库/自关联/UDTF/跨库重命名遮蔽、`canonicalize` `Between.high` & 混合日期提升、Exasol `LOCAL.` 作用域、Parser `_parse_column_ops` 换行点号注释、以及基类 + 11 方言系统性 `copy=False` AST 不可变修复）。
+  - **搭档 `oss-sqlglot-2` 合入**：新增 4 批零冲突 `--no-ff` 合入（`e5232fd` `PERF-8`+`OPT-PUSH-1`、`d971a66` `OPT-AUDIT-2`、`665ffbe` `PERF-9`、`a7ede88` `OPT-AUDIT-3`），零回归叠加 `1.02x–1.43x` parse、`2.79x–3.23x` MySQL tokenize、`1.10x–1.13x` optimize、`1.33x–1.34x` simplify、`1.24x–1.91x` expr 遍历提速。
+- **常驻子代理（遵循 `SUBAGENT_POLICY.md` 长期复用，全部 100% 纯静态零 Python）**：
+  - `Persistent Pre-Commit Reviewer` (`766f0a09-bfe6-4783-8cd6-a334e0ee03bd`)
+  - `Transforms Audit Researcher` (`57d1231f-a1a7-429e-a69d-18de9d8f32f7` — 已产出 `AGG-1a..1d` 完整蓝图)
+  - `Deep Retrospective Quality Auditor` (`af53f5e2-5ca6-40a7-a57c-2fa0ced24108` — 已产出 `STR-5c`/`STR-6` 完整蓝图及 Round-5 审计)
+- **协作文件边界（与 `oss-sqlglot-2` 零重叠）**：避开 `sqlglot/optimizer/simplify.py`（`OPT-SIMP-1`）、`sqlglot/optimizer/eliminate_joins.py` & `sqlglot/executor/*`（`EXEC-7`/`EXEC-8`）、`sqlglot/planner.py` 与 `sqlglot/generators/python.py`。
+- **下一步队列（实库静默错结果 → 崩溃 → 美观）**：
+  1. **`AGG-1a`–`1d`**（`COUNT_IF` 空表 `NULL -> 0` + 崩库方言 + `BOOL_OR`/`BOOL_AND` 数值真值 & 崩库方言）
+  2. **`STR-5c`**（MySQL/Doris/StarRocks、Presto/Trino/Athena、T-SQL/Fabric `STARTS_WITH`/`ENDS_WITH`/`CONTAINS`）
+  3. **`STR-6a/6b`**（`OVERLAY`、`ELT`、`FIND_IN_SET`）→ **`MATH-11c`**（Doris `BIT_TEST` + `GETBIT`）。
 
 ---
 
