@@ -49,6 +49,8 @@ class OracleGenerator(generator.Generator):
     UNPIVOT_ALIASES_ARE_IDENTIFIERS = False
     PIVOT_ALIAS_WITH_AS = False
     VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE = True
+    STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE = True
+    ANY_VALUE_IGNORES_NULLS = True
     SUPPORTS_CBRT = False
     SUPPORTS_COT = False
     SUPPORTS_PI = False
@@ -148,6 +150,18 @@ class OracleGenerator(generator.Generator):
         if isinstance(expression.this, exp.Distinct):
             self.unsupported("Oracle's VAR_SAMP does not support DISTINCT")
         return self.func("VAR_SAMP", expression.this)
+
+    def stddev_sql(self, expression: exp.Stddev, window: exp.Window | None = None) -> str:
+        if expression.args.get("single_value_returns_zero"):
+            return self.func("STDDEV", expression.this)
+        if isinstance(expression.this, exp.Distinct):
+            self.unsupported("Oracle's STDDEV_SAMP does not support DISTINCT")
+        return self.func("STDDEV_SAMP", expression.this)
+
+    def stddevsamp_sql(self, expression: exp.StddevSamp) -> str:
+        if isinstance(expression.this, exp.Distinct):
+            self.unsupported("Oracle's STDDEV_SAMP does not support DISTINCT")
+        return self.func("STDDEV_SAMP", expression.this)
 
     def physicalproperty_sql(self, expression: exp.PhysicalProperty) -> str:
         value = self.sql(expression, "value")

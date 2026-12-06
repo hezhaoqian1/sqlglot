@@ -718,11 +718,13 @@ class Generator:
     EXTRACT_DOW_IS_ZERO_BASED = True
     EXTRACT_ISODOW_SUPPORTED = True
 
-    # Override for sample variance; otherwise use the expression's function name.
+    # Override for sample variance / stddev; otherwise use the expression's function name.
     VARIANCE_NAME: str = ""
+    STDDEV_NAME: str = ""
 
-    # Whether VARIANCE natively returns zero for a single non-NULL value.
+    # Whether VARIANCE / STDDEV natively returns zero for a single non-NULL value.
     VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE = False
+    STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE = False
 
     # The syntax to use when altering the type of a column
     ALTER_SET_TYPE = "SET DATA TYPE"
@@ -4218,12 +4220,16 @@ class Generator:
 
     def window_sql(self, expression: exp.Window) -> str:
         if (
-            isinstance(expression.this, exp.Variance)
+            isinstance(expression.this, (exp.Variance, exp.Stddev))
             and expression.this.args.get("single_value_returns_zero")
             and expression.text("over") != "KEEP"
-            and not self.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE
+            and not (
+                self.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE
+                if isinstance(expression.this, exp.Variance)
+                else self.STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE
+            )
         ):
-            return self.variance_sql(expression.this, window=expression)
+            return self._single_value_stat_sql(expression.this, window=expression)
 
         this = self.sql(expression, "this")
         partition = self.partition_by_sql(expression)
@@ -8001,9 +8007,13 @@ class Generator:
             self.unsupported("ARRAY_SORT only sorts ascending with NULLs last")
         return self.func("ARRAY_SORT", expression.this, expression.expression)
 
-    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
+    def _single_value_stat_sql(
+        self, expression: exp.Variance | exp.Stddev, window: exp.Window | None = None
+    ) -> str:
         this = expression.this
-        name = self.VARIANCE_NAME or self.function_name(expression)
+        name = (
+            self.VARIANCE_NAME if isinstance(expression, exp.Variance) else self.STDDEV_NAME
+        ) or self.function_name(expression)
         if not expression.args.get("single_value_returns_zero"):
             return self.func(name, this)
 
@@ -8011,18 +8021,21 @@ class Generator:
         while node.parent and not isinstance(node.parent, (exp.Window, exp.AggFunc, exp.Select)):
             node = node.parent
         if window is None and isinstance(node.parent, exp.Window) and node.arg_key == "this":
-            self.unsupported("VARIANCE returning 0 for a single value is not supported in a window")
+            stat_label = "VARIANCE" if isinstance(expression, exp.Variance) else "STDDEV"
+            self.unsupported(
+                f"{stat_label} returning 0 for a single value is not supported in a window"
+            )
             return self.func(name, this)
 
         copied = expression.copy()
         copied.set("single_value_returns_zero", None)
         count: exp.Expr
-        variance: exp.Expr = copied
+        stat: exp.Expr = copied
         if window:
             count = window.copy()
             count.set("this", exp.Count(this=this.copy() if this is not None else None))
-            variance = window.copy()
-            variance.set("this", copied)
+            stat = window.copy()
+            stat.set("this", copied)
         else:
             count = exp.Count(this=this.copy() if this is not None else None)
 
@@ -8030,8 +8043,14 @@ class Generator:
             exp.case(count, copy=False)
             .when(0, exp.null(), copy=False)
             .when(1, 0, copy=False)
-            .else_(variance, copy=False)
+            .else_(stat, copy=False)
         )
+
+    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
+        return self._single_value_stat_sql(expression, window=window)
+
+    def stddev_sql(self, expression: exp.Stddev, window: exp.Window | None = None) -> str:
+        return self._single_value_stat_sql(expression, window=window)
 
     def arraysize_sql(self, expression: exp.ArraySize) -> str:
         dim = expression.expression
