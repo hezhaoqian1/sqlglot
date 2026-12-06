@@ -4933,7 +4933,16 @@ class Generator:
         return self.connector_sql(expression, "OR", stack)
 
     def xor_sql(self, expression: exp.Xor, stack: list[str | exp.Expr] | None = None) -> str:
-        return self.connector_sql(expression, "XOR", stack)
+        if stack is not None:
+            return self.connector_sql(expression, "XOR", stack)
+        sql = self.connector_sql(expression, "XOR")
+        parent = expression.parent
+        if isinstance(parent, (exp.And, exp.Unary, exp.Binary, exp.Predicate)) and not (
+            isinstance(parent, (exp.Paren, exp.Or, exp.Xor))
+            or (isinstance(parent, exp.In) and expression.arg_key == "expressions")
+        ):
+            return f"({sql})"
+        return sql
 
     def connector_sql(
         self,
@@ -4955,10 +4964,26 @@ class Generator:
 
         while stack:
             node = stack.pop()
-            if isinstance(node, exp.Connector):
+            if (
+                isinstance(node, exp.Connector)
+                and node.__class__ not in self.TRANSFORMS
+                and (
+                    node is expression
+                    or not (
+                        (isinstance(node, exp.Xor) and isinstance(node.parent, exp.And))
+                        or (isinstance(node, exp.Or) and isinstance(node.parent, exp.Xor))
+                    )
+                )
+            ):
                 ops.add(getattr(self, f"{node.key}_sql")(node, stack))
             else:
                 sql = self.sql(node)
+                if (
+                    node is not expression
+                    and isinstance(node, exp.Or)
+                    and isinstance(node.parent, exp.Xor)
+                ):
+                    sql = f"({sql})"
                 if sqls and sqls[-1] in ops:
                     sqls[-1] += f" {sql}"
                 else:
@@ -7898,7 +7923,10 @@ class Generator:
     def median_sql(self, expression: exp.Median) -> str:
         if not self.SUPPORTS_MEDIAN:
             return self.sql(
-                exp.PercentileCont(this=expression.this, expression=exp.Literal.number(0.5))
+                exp.PercentileCont(
+                    this=expression.this.copy() if expression.this is not None else None,
+                    expression=exp.Literal.number(0.5),
+                )
             )
 
         return self.function_fallback_sql(expression)
@@ -7939,15 +7967,17 @@ class Generator:
             self.unsupported("VARIANCE returning 0 for a single value is not supported in a window")
             return self.func(name, this)
 
-        expression.set("single_value_returns_zero", None)
+        copied = expression.copy()
+        copied.set("single_value_returns_zero", None)
         count: exp.Expr
-        variance: exp.Expr = expression
+        variance: exp.Expr = copied
         if window:
             count = window.copy()
-            count.set("this", exp.Count(this=count.this.this))
-            variance = window
+            count.set("this", exp.Count(this=this.copy() if this is not None else None))
+            variance = window.copy()
+            variance.set("this", copied)
         else:
-            count = exp.Count(this=this.copy())
+            count = exp.Count(this=this.copy() if this is not None else None)
 
         return self.sql(
             exp.case(count, copy=False)
