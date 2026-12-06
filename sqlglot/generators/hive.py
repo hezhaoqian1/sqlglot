@@ -483,7 +483,10 @@ class HiveGenerator(generator.Generator):
         this = expression.this
         if isinstance(this, self.IGNORE_NULLS_FUNCS):
             return self.func(this.sql_name(), this.this, exp.true())
-        if isinstance(this, (exp.LogicalOr, exp.LogicalAnd)):
+        inner: exp.Expr | None = this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
             return self.sql(this)
 
         return super().ignorenulls_sql(expression)

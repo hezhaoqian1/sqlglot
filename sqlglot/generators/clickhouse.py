@@ -1036,6 +1036,14 @@ class ClickHouseGenerator(generator.Generator):
     def logicaland_sql(self, expression: exp.LogicalAnd) -> str:
         return self._logical_agg_sql(expression)
 
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        inner: exp.Expr | None = expression.this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(expression.this)
+        return super().ignorenulls_sql(expression)
+
     def getbit_sql(self, expression: exp.Getbit) -> str:
         if expression.args.get("zero_is_msb"):
             self.unsupported("ClickHouse bitTest uses 0-based LSB indexing, not MSB.")

@@ -90,8 +90,12 @@ class OracleGenerator(generator.Generator):
         exp.DateTrunc: date_trunc_to_trunc_sql,
         exp.EuclideanDistance: rename_func("L2_DISTANCE"),
         exp.ILike: no_ilike_sql,
-        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
-        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
         exp.Mod: mod_func_sql,
         exp.NthValue: nth_value_from_sql,
         exp.Rand: rename_func("DBMS_RANDOM.VALUE"),
@@ -417,3 +421,11 @@ class OracleGenerator(generator.Generator):
             arg = exp.paren(arg, copy=False)
         result: exp.Expr = exp.Is(this=arg, expression=exp.var("INFINITE"))
         return self.sql(self._wrap_predicate(expression, result))
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        inner: exp.Expr | None = expression.this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(expression.this)
+        return super().ignorenulls_sql(expression)

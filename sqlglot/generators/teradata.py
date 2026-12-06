@@ -89,8 +89,12 @@ class TeradataGenerator(generator.Generator):
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
         exp.CountIf: count_if_to_count,
-        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
-        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
         exp.Max: max_or_greatest,
         exp.Min: min_or_least,
         exp.Pow: lambda self, e: self.binary(e, "**"),
@@ -114,7 +118,10 @@ class TeradataGenerator(generator.Generator):
     }
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
-        if isinstance(expression.this, (exp.LogicalOr, exp.LogicalAnd)):
+        inner: exp.Expr | None = expression.this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
             return self.sql(expression.this)
         return super().ignorenulls_sql(expression)
 

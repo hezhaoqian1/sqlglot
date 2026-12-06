@@ -66,8 +66,12 @@ class DremioGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.BitwiseAndAgg: rename_func("BIT_AND"),
         exp.BitwiseOrAgg: rename_func("BIT_OR"),
-        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
-        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(
+            self, e, case_when=True, predicate_eq_one=True
+        ),
         exp.ToChar: rename_func("TO_CHAR"),
         exp.TimeToStr: lambda self, e: self.func("TO_CHAR", e.this, self.format_time(e)),
         exp.TryCast: no_trycast_sql,
@@ -78,6 +82,14 @@ class DremioGenerator(generator.Generator):
             "REGEXP_SPLIT", e.this, e.expression, e.args.get("mode"), e.args.get("limit")
         ),
     }
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        inner: exp.Expr | None = expression.this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(expression.this)
+        return super().ignorenulls_sql(expression)
 
     def version_sql(self, expression: exp.Version) -> str:
         if expression.text("kind") == "AS OF":
