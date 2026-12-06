@@ -1721,9 +1721,7 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
         if isinstance(agg_arg, exp.Distinct):
             inner_cond = seq_get(agg_arg.expressions, 0)
             if inner_cond is not None:
-                rewritten = exp.CountIf(
-                    this=exp.Distinct(expressions=[exp.and_(cond, inner_cond)])
-                )
+                rewritten = exp.CountIf(this=exp.Distinct(expressions=[exp.and_(cond, inner_cond)]))
         elif agg_arg is not None:
             rewritten = exp.CountIf(this=exp.and_(cond, agg_arg))
         if rewritten is not None:
@@ -2457,14 +2455,112 @@ def count_if_to_count(self: Generator, expression: exp.CountIf) -> str:
     return self.func("COUNT", if_expr)
 
 
-def count_if_to_sum(self: Generator, expression: exp.CountIf) -> str:
-    cond = expression.this
+_LOGICAL_AGG_PREDICATE_TYPES = (
+    exp.Predicate,
+    exp.Connector,
+    exp.Not,
+    exp.IsNan,
+    exp.IsInf,
+)
 
-    if isinstance(expression.this, exp.Distinct):
-        cond = expression.this.expressions[0]
-        self.unsupported("DISTINCT is not supported when converting COUNT_IF to SUM")
 
-    return self.func("sum", exp.func("if", cond, 1, 0))
+def _logical_agg_case_expr(
+    arg: exp.Expr,
+    *,
+    filter_cond: exp.Expr | None = None,
+) -> exp.Expr:
+    inner = arg.unnest()
+    while True:
+        if isinstance(inner, exp.IgnoreNulls) and isinstance(inner.this, exp.Expr):
+            arg = inner.this
+            inner = arg.unnest()
+            continue
+        if (
+            isinstance(inner, exp.If)
+            and isinstance(inner.this, exp.Expr)
+            and isinstance(true_expr := inner.args.get("true"), exp.Expr)
+            and (
+                (false_expr := inner.args.get("false")) is None
+                or isinstance(false_expr.unnest(), exp.Null)
+            )
+        ):
+            filter_cond = inner.this if filter_cond is None else exp.and_(filter_cond, inner.this)
+            arg = true_expr
+            inner = arg.unnest()
+            continue
+        break
+
+    one = exp.Literal.number(1)
+    zero = exp.Literal.number(0)
+
+    if isinstance(inner, exp.Boolean):
+        lit = one if inner.this else zero
+        if filter_cond is None:
+            return lit
+        return exp.case().when(filter_cond.copy(), lit)
+
+    if isinstance(inner, _LOGICAL_AGG_PREDICATE_TYPES):
+        true_cond: exp.Expr = arg.copy()
+        not_arg = arg.copy() if isinstance(arg, exp.Paren) else exp.paren(arg.copy(), copy=False)
+        false_cond: exp.Expr = exp.not_(not_arg, copy=False)
+    else:
+        true_cond = exp.NEQ(this=arg.copy(), expression=zero.copy())
+        false_cond = exp.EQ(this=arg.copy(), expression=zero.copy())
+
+    if filter_cond is not None:
+        true_cond = exp.and_(filter_cond, true_cond)
+        false_cond = exp.and_(filter_cond, false_cond)
+
+    return exp.case().when(true_cond, one).when(false_cond, zero)
+
+
+def build_logical_agg_max_min(
+    expression: exp.LogicalOr | exp.LogicalAnd,
+    *,
+    case_when: bool = False,
+    filter_cond: exp.Expr | None = None,
+) -> exp.Expr:
+    agg_cls: type[exp.Max] | type[exp.Min] = (
+        exp.Max if isinstance(expression, exp.LogicalOr) else exp.Min
+    )
+    arg = expression.this
+    is_distinct = isinstance(arg, exp.Distinct)
+    if is_distinct:
+        arg = seq_get(arg.expressions, 0)
+
+    while isinstance(arg, exp.IgnoreNulls):
+        arg = arg.this
+
+    if arg is None:
+        return agg_cls()
+
+    if case_when:
+        val: exp.Expr = _logical_agg_case_expr(arg, filter_cond=filter_cond)
+    else:
+        inner = arg.unnest()
+        while isinstance(inner, exp.IgnoreNulls) and isinstance(inner.this, exp.Expr):
+            arg = inner.this
+            inner = arg.unnest()
+        if isinstance(inner, (exp.Boolean, *_LOGICAL_AGG_PREDICATE_TYPES)):
+            val = arg.copy()
+        else:
+            val = exp.NEQ(this=arg.copy(), expression=exp.Literal.number(0))
+        if filter_cond is not None:
+            val = exp.If(this=filter_cond.copy(), true=val, false=exp.null())
+
+    if is_distinct:
+        val = exp.Distinct(expressions=[val])
+
+    return agg_cls(this=val)
+
+
+def logical_agg_to_max_min(
+    self: Generator,
+    expression: exp.LogicalOr | exp.LogicalAnd,
+    *,
+    case_when: bool = False,
+) -> str:
+    return self.sql(build_logical_agg_max_min(expression, case_when=case_when))
 
 
 def trim_sql(self: Generator, expression: exp.Trim, default_trim_type: str = "") -> str:
