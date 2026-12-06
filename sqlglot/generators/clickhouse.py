@@ -6,6 +6,7 @@ import typing as t
 from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     arg_max_or_min_no_count,
+    array_slice_to_slice_sql,
     array_sort_order,
     build_logical_agg_max_min,
     guard_safe_zero_based_bracket,
@@ -317,7 +318,6 @@ class ClickHouseGenerator(generator.Generator):
         exp.Transform: lambda self, e: self.func("arrayMap", e.expression, e.this),
         exp.ArrayReverse: rename_func("arrayReverse"),
         exp.ArraySort: _array_sort_sql,
-        exp.ArraySlice: rename_func("arraySlice"),
         exp.ArraySum: rename_func("arraySum"),
         exp.ArrayMax: rename_func("arrayMax"),
         exp.ArrayMin: rename_func("arrayMin"),
@@ -1043,6 +1043,9 @@ class ClickHouseGenerator(generator.Generator):
         if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
             return self.sql(expression.this)
         return super().ignorenulls_sql(expression)
+
+    def arrayslice_sql(self, expression: exp.ArraySlice) -> str:
+        return array_slice_to_slice_sql(self, expression, name="arraySlice")
 
     def getbit_sql(self, expression: exp.Getbit) -> str:
         if expression.args.get("zero_is_msb"):

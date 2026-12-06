@@ -1563,7 +1563,9 @@ def array_position_sql(
     return _array_position_sql
 
 
-def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:
+def array_slice_to_slice_sql(
+    self: Generator, expression: exp.ArraySlice, name: str = "SLICE"
+) -> str:
     start = expression.args.get("start")
     end = expression.args.get("end")
 
@@ -1585,7 +1587,7 @@ def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str
                     0,
                 )
                 return self.func(
-                    "SLICE",
+                    name,
                     expression.this,
                     exp.Literal.number(start_py + 1),
                     exp.Literal.number(length),
@@ -1593,13 +1595,13 @@ def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str
         elif 0 <= start_py <= 2**31 - 1 and 0 <= end_py <= 2**31 - 1:
             start_value = max(start_py, 1)
             return self.func(
-                "SLICE",
+                name,
                 expression.this,
                 exp.Literal.number(start_value),
                 exp.Literal.number(max(end_py - start_value + 1, 0)),
             )
 
-    return rename_func("SLICE")(self, expression)
+    return rename_func(name)(self, expression)
 
 
 @unsupported_args("accuracy")

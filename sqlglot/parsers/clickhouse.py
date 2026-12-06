@@ -321,7 +321,12 @@ class ClickHouseParser(parser.Parser):
         "ARRAYMIN": exp.ArrayMin.from_arg_list,
         "ARRAYREVERSE": exp.ArrayReverse.from_arg_list,
         "ARRAYREVERSESORT": _build_array_sort("arrayReverseSort", asc=False),
-        "ARRAYSLICE": exp.ArraySlice.from_arg_list,
+        "ARRAYSLICE": lambda args: exp.ArraySlice(
+            this=seq_get(args, 0),
+            start=seq_get(args, 1),
+            end=seq_get(args, 2),
+            is_length=True,
+        ),
         "ARRAYSORT": _build_array_sort("arraySort", asc=True),
         "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
         "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
