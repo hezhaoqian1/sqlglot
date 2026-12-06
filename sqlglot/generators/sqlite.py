@@ -14,6 +14,7 @@ from sqlglot.dialects.dialect import (
     groupconcat_sql,
     is_date_only_expr,
     is_json_expr,
+    logical_agg_to_max_min,
     no_ilike_sql,
     no_pivot_sql,
     no_tablesample_sql,
@@ -307,8 +308,8 @@ class SQLiteGenerator(generator.Generator):
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("EDITDIST3")
         ),
-        exp.LogicalOr: rename_func("MAX"),
-        exp.LogicalAnd: rename_func("MIN"),
+        exp.LogicalOr: logical_agg_to_max_min,
+        exp.LogicalAnd: logical_agg_to_max_min,
         exp.Pivot: no_pivot_sql,
         exp.RegexpLike: lambda self, e: self.binary(e, "REGEXP"),
         exp.Select: transforms.preprocess(

@@ -1,5 +1,4 @@
 import os
-import typing as t
 
 FILE_DIR = os.path.dirname(__file__)
 FIXTURES_DIR = os.path.join(FILE_DIR, "fixtures")
@@ -67,12 +66,14 @@ def string_to_bool(string):
 SKIP_INTEGRATION = string_to_bool(os.environ.get("SKIP_INTEGRATION", "0").lower())
 
 
-def test_max_workers() -> t.Optional[int]:
-    raw = os.environ.get("SQLGLOT_TEST_MAX_WORKERS")
+def get_test_max_workers():
+    raw = os.environ.get("SQLGLOT_TEST_MAX_WORKERS", "").strip()
     if not raw:
         return None
     workers = int(raw)
-    return workers if workers > 0 else None
+    if workers < 1:
+        raise ValueError(f"SQLGLOT_TEST_MAX_WORKERS must be >= 1, got {raw!r}")
+    return workers
 
 
 TPCH_SCHEMA = {
