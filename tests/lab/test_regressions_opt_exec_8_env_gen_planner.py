@@ -393,9 +393,15 @@ class TestOptExec8EnvGenPlanner(unittest.TestCase):
             with self.subTest(sql=sql):
                 self._assert_matches_duckdb(sql)
 
-        # Hashable tuples containing NaN must also deduplicate in ARRAY_UNIQUE_AGG
+        # Hashable tuples (including nested) containing NaN must also deduplicate in ARRAY_UNIQUE_AGG
         unique_tuples = ENV["ARRAYUNIQUEAGG"]([(1, float("nan")), (1, float("nan")), (2, 1.0)])
         self.assertEqual(_normalize_value(unique_tuples), [(1, ("__NAN__",)), (2, 1.0)])
+        nested_tuples = ENV["ARRAYUNIQUEAGG"](
+            [(1, (2, float("nan"))), (1, (2, float("nan"))), (3, (4, 5.0))]
+        )
+        self.assertEqual(_normalize_value(nested_tuples), [(1, (2, ("__NAN__",))), (3, (4, 5.0))])
+        # Non-NaN hashable inputs preserve list(set(...)) order expected by TestExecutor.test_group_by
+        self.assertEqual(ENV["ARRAYUNIQUEAGG"]([10, 40, 10]), list({10, 40}))
 
     def test_8_empty_table_schema_inference(self) -> None:
         # Empty Table instance with column metadata and NO explicit schema must not raise IndexError

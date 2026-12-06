@@ -125,6 +125,24 @@ def sql_distinct(values: t.Iterable[t.Any]) -> list[t.Any]:
     return result
 
 
+def _contains_nan(value: t.Any) -> bool:
+    if _is_nan(value):
+        return True
+    if isinstance(value, (tuple, frozenset)):
+        return any(_contains_nan(item) for item in value)
+    return False
+
+
+def sql_array_unique_agg(values: t.Iterable[t.Any]) -> list[t.Any]:
+    items = list(values)
+    if any(_contains_nan(v) for v in items):
+        return sql_distinct(items)
+    try:
+        return list(set(items))
+    except TypeError:
+        return sql_distinct(items)
+
+
 def filter_agg(values: t.Iterable[t.Any] | None, mask: t.Iterable[t.Any]) -> t.Iterator[t.Any]:
     if values is None:
         return (1 for keep in mask if keep)
@@ -680,7 +698,7 @@ ENV = {
     "AND": sql_and,
     # aggs
     "ARRAYAGG": list,
-    "ARRAYUNIQUEAGG": filter_nulls(sql_distinct),
+    "ARRAYUNIQUEAGG": filter_nulls(sql_array_unique_agg),
     "AVG": filter_nulls(statistics.fmean if PYTHON_VERSION >= (3, 8) else statistics.mean),  # type: ignore
     "COUNT": filter_nulls(lambda acc: sum(1 for _ in acc), False),
     "DISTINCT": sql_distinct,
