@@ -137,6 +137,7 @@ class SparkGenerator(Spark2Generator):
                 self.trycast_sql(e) if e.args.get("safe") else self.cast_sql(e)
             ),
             exp.AnyValue: None,
+            exp.CountIf: None,
             exp.DateDiff: None,
             exp.With: None,
         }.items()

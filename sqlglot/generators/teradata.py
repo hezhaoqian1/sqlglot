@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    count_if_to_count,
     date_trunc_to_trunc_sql,
     max_or_greatest,
     min_or_least,
@@ -86,6 +87,7 @@ class TeradataGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
+        exp.CountIf: count_if_to_count,
         exp.Max: max_or_greatest,
         exp.Min: min_or_least,
         exp.Pow: lambda self, e: self.binary(e, "**"),

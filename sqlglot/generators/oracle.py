@@ -3,6 +3,7 @@ from __future__ import annotations
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     approx_count_distinct_sql,
+    count_if_to_count,
     date_trunc_to_trunc_sql,
     groupconcat_sql,
     mod_func_sql,
@@ -79,6 +80,7 @@ class OracleGenerator(generator.Generator):
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
         exp.ApproxDistinct: approx_count_distinct_sql,
+        exp.CountIf: count_if_to_count,
         exp.Pivot: transforms.preprocess([transforms.unqualify_pivot_fields]),
         exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, on_overflow=True),
         exp.DateStrToDate: lambda self, e: self.func(
