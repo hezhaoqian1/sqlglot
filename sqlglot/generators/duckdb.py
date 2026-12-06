@@ -438,7 +438,10 @@ def _date_delta_to_binary_interval_op(
             return base_impl(self, expression)
 
         if interval_value.is_type(*exp.DataType.REAL_TYPES):
-            expression.set("expression", exp.cast(exp.func("ROUND", interval_value), "INT"))
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("expression", exp.cast(exp.func("ROUND", interval_value.copy()), "INT"))
+            return base_impl(self, copied)
 
         return base_impl(self, expression)
 
@@ -1631,8 +1634,10 @@ def _round_arg(arg: exp.Expr, round_input: bool | None = None) -> exp.Expr:
 
 
 def _boolnot_sql(self: DuckDBGenerator, expression: exp.Boolnot) -> str:
-    arg = _round_arg(expression.this, expression.args.get("round_input"))
-    return self.sql(exp.not_(exp.paren(arg)))
+    if expression.this is None:
+        return self.function_fallback_sql(expression)
+    arg = _round_arg(expression.this.copy(), expression.args.get("round_input"))
+    return self.sql(self._wrap_predicate(expression, exp.not_(exp.paren(arg, copy=False))))
 
 
 def _booland_sql(self: DuckDBGenerator, expression: exp.Booland) -> str:
@@ -2505,10 +2510,16 @@ class DuckDBGenerator(generator.Generator):
             return f"{self.expressions(expression, flat=True)}[{self.expressions(expression, key='values', flat=True)}]"
 
         # Modifiers are not supported for TIME, [TIME | TIMESTAMP] WITH TIME ZONE
-        if expression.is_type(
-            exp.DType.TIME, exp.DType.TIMETZ, exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ
+        if (
+            expression.is_type(
+                exp.DType.TIME, exp.DType.TIMETZ, exp.DType.TIMESTAMPTZ, exp.DType.TIMESTAMPLTZ
+            )
+            and expression.expressions
         ):
-            expression.set("expressions", None)
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("expressions", None)
+            return super().datatype_sql(copied)
 
         return super().datatype_sql(expression)
 
@@ -4542,10 +4553,23 @@ class DuckDBGenerator(generator.Generator):
         )
 
     def endswith_sql(self, expression: exp.EndsWith) -> str:
+        this = expression.this
+        expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
+
+        if (
+            _is_binary(this)
+            or _is_binary(expr)
+            or _is_binary_literal_or_cast(this)
+            or _is_binary_literal_or_cast(expr)
+        ):
+            return self.func("ENDS_WITH", exp.Hex(this=this.copy()), exp.Hex(this=expr.copy()))
+
         return self.func(
             "ENDS_WITH",
-            _cast_binary_or_typed_to_varchar(expression.this),
-            _cast_binary_or_typed_to_varchar(expression.expression),
+            _cast_to_varchar(this),
+            _cast_to_varchar(expr),
         )
 
     @unsupported_args("json_scope")
@@ -4566,8 +4590,24 @@ class DuckDBGenerator(generator.Generator):
         ):
             return self.func("CONTAINS", this, expr)
 
-        this_arg = _cast_binary_or_typed_to_varchar(this)
-        expr_arg = _cast_binary_or_typed_to_varchar(expr)
+        if (
+            _is_binary(this)
+            or _is_binary(expr)
+            or _is_binary_literal_or_cast(this)
+            or _is_binary_literal_or_cast(expr)
+        ):
+            return self.sql(
+                exp.RegexpLike(
+                    this=exp.Hex(this=this.copy()),
+                    expression=exp.DPipe(
+                        this=exp.Literal.string("^(?:..)*"),
+                        expression=exp.Hex(this=expr.copy()),
+                    ),
+                )
+            )
+
+        this_arg = _cast_to_varchar(this)
+        expr_arg = _cast_to_varchar(expr)
         unwrapped_expr: exp.Expr | None = expr_arg
         while isinstance(unwrapped_expr, exp.Paren):
             unwrapped_expr = unwrapped_expr.this
@@ -4583,8 +4623,6 @@ class DuckDBGenerator(generator.Generator):
                 )
                 or isinstance(unwrapped_this, exp.Null)
                 or unwrapped_this.is_type(*exp.DataType.TEXT_TYPES)
-                or _is_binary(this)
-                or _is_binary_literal_or_cast(this)
             )
         ):
             expr_arg = exp.cast(expr_arg.copy(), exp.DType.VARCHAR)
