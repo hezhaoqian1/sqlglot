@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import typing as t
+import weakref
 
 from sqlglot import tokenizer_core
 from sqlglot.trie import new_trie
@@ -32,6 +33,9 @@ if t.TYPE_CHECKING:
 _K = t.TypeVar("_K")
 _V = t.TypeVar("_V")
 _TRACKED_ID_COUNTER = itertools.count(1)
+_CORE_TABLES_CACHE: weakref.WeakKeyDictionary[
+    type, dict[tuple[object, ...], tokenizer_core._CoreTables]
+] = weakref.WeakKeyDictionary()
 
 
 def _bump_version(method: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
@@ -167,7 +171,6 @@ class _TokenizerBase:
     _IDENTIFIER_ESCAPES: t.ClassVar[set[str]]
     _COMMENTS: t.ClassVar[dict[str, str | None]]
     _KEYWORD_TRIE: t.ClassVar[dict[str | int, object]]
-    _CORE_TABLES_CACHE: t.ClassVar[dict[t.Any, tokenizer_core._CoreTables]]
 
     @classmethod
     def __init_subclass__(cls, **kwargs: t.Any) -> None:
@@ -227,7 +230,6 @@ class _TokenizerBase:
                 if " " in key or any(single in key for single in cls.SINGLE_TOKENS)
             )
         )
-        cls._CORE_TABLES_CACHE = {}
 
 
 class Tokenizer(_TokenizerBase):
@@ -740,7 +742,10 @@ class Tokenizer(_TokenizerBase):
             has_ident_bs,
             has_non_bs_unesc,
         )
-        cache = type(self)._CORE_TABLES_CACHE
+        cls = type(self)
+        cache = _CORE_TABLES_CACHE.get(cls)
+        if cache is None:
+            cache = _CORE_TABLES_CACHE[cls] = {}
         tables = cache.get(key)
         if tables is not None:
             return tables
