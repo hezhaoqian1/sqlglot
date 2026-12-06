@@ -16,6 +16,7 @@ from sqlglot.dialects.dialect import (
     array_compact_sql,
     array_concat_sql,
     array_position_sql,
+    bool_xor_sql,
     count_if_to_count,
     date_delta_to_binary_interval_op,
     datestrtodate_sql,
@@ -1672,16 +1673,19 @@ def _boolor_sql(self: DuckDBGenerator, expression: exp.Boolor) -> str:
 
 
 def _xor_sql(self: DuckDBGenerator, expression: exp.Xor) -> str:
+    if expression.this is None or expression.expression is None:
+        return self.function_fallback_sql(expression)
     round_input = expression.args.get("round_input")
-    left = _round_arg(expression.this, round_input)
-    right = _round_arg(expression.expression, round_input)
-    return self.sql(
-        exp.or_(
-            exp.paren(exp.and_(left.copy(), exp.paren(right.not_()), wrap=False)),
-            exp.paren(exp.and_(exp.paren(left.not_()), right.copy(), wrap=False)),
-            wrap=False,
-        )
+    if not round_input:
+        return bool_xor_sql(self, expression)
+    rounded = exp.Xor(
+        this=_round_arg(expression.this.copy(), round_input),
+        expression=_round_arg(expression.expression.copy(), round_input),
     )
+    rounded.parent = expression.parent
+    rounded.arg_key = expression.arg_key
+    rounded.index = expression.index
+    return bool_xor_sql(self, rounded)
 
 
 def _explode_to_unnest_sql(self: DuckDBGenerator, expression: exp.Lateral) -> str:

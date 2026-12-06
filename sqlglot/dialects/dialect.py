@@ -1707,8 +1707,8 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
     # Rewrite `AGG(x) FILTER (WHERE cond)` into an equivalent conditional aggregation, i.e. wrap
     # the input values in an IF, which works because aggregate functions skip NULLs
     agg = expression.this
-    # IGNORE NULLS can wrap the aggregate, but the condition still belongs to its arguments
-    if isinstance(agg, exp.IgnoreNulls):
+    # IGNORE/RESPECT NULLS can wrap the aggregate, but the condition still belongs to its arguments
+    if isinstance(agg, (exp.IgnoreNulls, exp.RespectNulls)):
         agg = agg.this
 
     agg_arg = seq_get(agg.expressions, 0) if isinstance(agg, exp.Anonymous) else agg.this
@@ -1745,7 +1745,7 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
     copied.arg_key = expression.arg_key
     copied.index = expression.index
     agg = copied.this
-    if isinstance(agg, exp.IgnoreNulls):
+    if isinstance(agg, (exp.IgnoreNulls, exp.RespectNulls)):
         agg = agg.this
 
     agg_arg = seq_get(agg.expressions, 0) if isinstance(agg, exp.Anonymous) else agg.this
@@ -1763,17 +1763,29 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
 
         # Besides the ordered-set aggregates, these are the only functions that take WITHIN GROUP
         # and the input values as arguments, so anything else can't be rewritten correctly
-        wg_agg = agg_arg.this if isinstance(agg_arg, exp.IgnoreNulls) else agg_arg
+        wg_agg = (
+            agg_arg.this if isinstance(agg_arg, (exp.IgnoreNulls, exp.RespectNulls)) else agg_arg
+        )
         if isinstance(wg_agg, (exp.ArrayAgg, exp.GroupConcat)):
             agg_arg = wg_agg.this
         else:
             self.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
             return self.sql(copied.this)
 
-    # `DISTINCT` and `ORDER BY` are part of the aggregate's own argument list, so the
-    # condition has to wrap the values underneath them rather than the whole clause --
-    # `IF(cond, DISTINCT x, NULL)` is not a call any dialect accepts.
-    if isinstance(agg_arg, exp.Order):
+    # Aggregate-level modifiers (`DISTINCT`, `ORDER BY`, `LIMIT`, `HAVING MAX/MIN`, inner
+    # `IGNORE/RESPECT NULLS`) belong around the filtered input expression, not inside `IF(...)`.
+    inner_ignore_nulls = False
+    inner_respect_nulls = False
+    extra_targets: list[exp.Expr] = []
+    while isinstance(
+        agg_arg, (exp.Limit, exp.Order, exp.HavingMax, exp.IgnoreNulls, exp.RespectNulls)
+    ):
+        if isinstance(agg_arg, exp.IgnoreNulls):
+            inner_ignore_nulls = True
+        elif isinstance(agg_arg, exp.RespectNulls):
+            inner_respect_nulls = True
+        elif isinstance(agg_arg, exp.HavingMax) and isinstance(agg_arg.expression, exp.Expr):
+            extra_targets.append(agg_arg.expression)
         agg_arg = agg_arg.this
 
     if isinstance(agg_arg, exp.Distinct):
@@ -1781,6 +1793,7 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
     else:
         targets = [agg_arg]
 
+    targets.extend(extra_targets)
     if isinstance(agg, (exp.ArgMax, exp.ArgMin)) and isinstance(agg.expression, exp.Expr):
         targets.append(agg.expression)
 
@@ -1791,7 +1804,8 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
     # In dialects where ARRAY_AGG keeps NULLs (e.g. BigQuery, which even fails on them), the
     # rows that don't satisfy the condition have to be dropped explicitly
     array_agg: exp.ArrayAgg | None = None
-    has_ignore_nulls = isinstance(copied.this, exp.IgnoreNulls)
+    has_ignore_nulls = isinstance(copied.this, exp.IgnoreNulls) or inner_ignore_nulls
+    has_respect_nulls = isinstance(copied.this, exp.RespectNulls) or inner_respect_nulls
     if isinstance(agg, exp.ArrayAgg):
         array_agg = agg
     elif isinstance(agg, exp.WithinGroup):
@@ -1800,16 +1814,22 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
         elif isinstance(agg.this, exp.IgnoreNulls) and isinstance(agg.this.this, exp.ArrayAgg):
             array_agg = agg.this.this
             has_ignore_nulls = True
+        elif isinstance(agg.this, exp.RespectNulls) and isinstance(agg.this.this, exp.ArrayAgg):
+            array_agg = agg.this.this
+            has_respect_nulls = True
 
     if array_agg is not None and self.dialect.ARRAY_AGG_INCLUDES_NULLS:
-        # IGNORE NULLS already drops them, so no extra FILTER (WHERE x IS NOT NULL) is needed
-        array_agg.set("nulls_excluded", None)
-        if not has_ignore_nulls and copied.this is not None:
-            ignored = exp.IgnoreNulls(this=copied.this)
-            ignored.parent = expression.parent
-            ignored.arg_key = expression.arg_key
-            ignored.index = expression.index
-            return self.sql(ignored)
+        if has_respect_nulls:
+            self.unsupported("Unable to preserve RESPECT NULLS when rewriting FILTER on ARRAY_AGG")
+        else:
+            # IGNORE NULLS already drops them, so no extra FILTER (WHERE x IS NOT NULL) is needed
+            array_agg.set("nulls_excluded", None)
+            if not has_ignore_nulls and copied.this is not None:
+                ignored = exp.IgnoreNulls(this=copied.this)
+                ignored.parent = expression.parent
+                ignored.arg_key = expression.arg_key
+                ignored.index = expression.index
+                return self.sql(ignored)
 
     return self.sql(copied.this)
 
@@ -2869,10 +2889,49 @@ def any_value_to_max_sql(self: Generator, expression: exp.AnyValue) -> str:
     return self.func("MAX", expression.this)
 
 
+def _xor_operand(expr: exp.Expr) -> exp.Expr:
+    copied = expr.copy()
+    if isinstance(copied, (exp.Connector, exp.Not)):
+        return exp.paren(copied, copy=False)
+    return copied
+
+
 def bool_xor_sql(self: Generator, expression: exp.Xor) -> str:
-    a = self.sql(expression.left)
-    b = self.sql(expression.right)
-    return f"({a} AND (NOT {b})) OR ((NOT {a}) AND {b})"
+    left = expression.left
+    right = expression.right
+    if left is None or right is None:
+        return self.function_fallback_sql(expression)
+    a = _xor_operand(left)
+    b = _xor_operand(right)
+    result: exp.Expr = exp.or_(
+        exp.paren(
+            exp.and_(
+                a,
+                exp.paren(exp.not_(b.copy(), copy=False), copy=False),
+                wrap=False,
+                copy=False,
+            ),
+            copy=False,
+        ),
+        exp.paren(
+            exp.and_(
+                exp.paren(exp.not_(a.copy(), copy=False), copy=False),
+                b,
+                wrap=False,
+                copy=False,
+            ),
+            copy=False,
+        ),
+        wrap=False,
+        copy=False,
+    )
+    parent = expression.parent
+    if isinstance(parent, (exp.And, exp.Xor, exp.Unary, exp.Binary, exp.Predicate)) and not (
+        isinstance(parent, (exp.Paren, exp.Or))
+        or (isinstance(parent, exp.In) and expression.arg_key == "expressions")
+    ):
+        result = exp.paren(result, copy=False)
+    return self.sql(result)
 
 
 def is_parse_json(expression: exp.Expr) -> bool:
