@@ -16,7 +16,7 @@ from sqlglot.dialects.dialect import (
     array_compact_sql,
     array_concat_sql,
     array_position_sql,
-    count_if_to_sum,
+    count_if_to_count,
     date_delta_to_binary_interval_op,
     datestrtodate_sql,
     encode_decode_sql,
@@ -3660,7 +3660,7 @@ class DuckDBGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
 
         # https://github.com/tobymao/sqlglot/pull/4749
-        return count_if_to_sum(self, expression)
+        return count_if_to_count(self, expression)
 
     def bracket_sql(self, expression: exp.Bracket) -> str:
         if self.dialect.version >= (1, 2):

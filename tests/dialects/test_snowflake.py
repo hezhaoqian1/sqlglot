@@ -1912,7 +1912,7 @@ class TestSnowflake(Validator):
                 "snowflake": "SELECT COUNT_IF(x > 1) FROM t",
                 "duckdb": "SELECT COUNT_IF((x > 1) IS TRUE) FROM t",
                 "duckdb, version=1.2": "SELECT COUNT_IF((x > 1) IS TRUE) FROM t",
-                "duckdb, version=1.1": "SELECT SUM(CASE WHEN x > 1 THEN 1 ELSE 0 END) FROM t",
+                "duckdb, version=1.1": "SELECT COUNT(CASE WHEN x > 1 THEN 1 ELSE NULL END) FROM t",
             },
         )
         for suffix in (

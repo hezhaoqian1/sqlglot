@@ -217,6 +217,53 @@ class TestAgg1aCountIf(unittest.TestCase):
         )
         self.assertEqual(repr(ord_q), before_ord)
 
+    def test_duckdb_legacy_and_singlestore_count_if_live_execution(self) -> None:
+        # Both DuckDB < 1.2 (COUNT(CASE WHEN ... THEN 1 ELSE NULL END)) and SingleStore
+        # (COUNT(IF(..., 1, NULL))) execute directly in live DuckDB 2.0.1 and must match
+        # the ANSI COUNT(*) FILTER oracle (returning 0 on empty tables, all-NULL, and DISTINCT).
+        targets = [
+            ("duckdb, version=1.0", "COUNT(CASE WHEN x > 0 THEN 1 ELSE NULL END)"),
+            ("duckdb, version=1.1", "COUNT(CASE WHEN x > 0 THEN 1 ELSE NULL END)"),
+            ("singlestore", "COUNT(IF(x > 0, 1, NULL))"),
+        ]
+        for target, expected_agg in targets:
+            for tbl, oracle in (
+                ("empty_t", "SELECT COUNT(*) FILTER (WHERE x > 0) FROM empty_t"),
+                ("null_t", "SELECT COUNT(*) FILTER (WHERE x > 0) FROM null_t"),
+                ("false_t", "SELECT COUNT(*) FILTER (WHERE x > 0) FROM false_t"),
+                ("mix_t", "SELECT COUNT(*) FILTER (WHERE x > 0) FROM mix_t"),
+            ):
+                with self.subTest(target=target, table=tbl):
+                    sql_out = sqlglot.transpile(
+                        f"SELECT COUNT_IF(x > 0) FROM {tbl}",
+                        read="snowflake",
+                        write=target,
+                    )[0]
+                    self.assertEqual(sql_out, f"SELECT {expected_agg} FROM {tbl}")
+                    self.assertEqual(
+                        self.duck.execute(sql_out).fetchall(),
+                        self.duck.execute(oracle).fetchall(),
+                    )
+
+            # COUNT_IF(DISTINCT ...) live execution on empty_t and mix_t
+            for tbl, expected_val in (("empty_t", 0), ("null_t", 0), ("false_t", 0), ("mix_t", 1)):
+                with self.subTest(target=target, distinct_table=tbl):
+                    sql_d = sqlglot.transpile(
+                        f"SELECT COUNT_IF(DISTINCT x > 0) FROM {tbl}",
+                        read="snowflake",
+                        write=target,
+                    )[0]
+                    self.assertIn("COUNT(DISTINCT ", sql_d)
+                    self.assertEqual(self.duck.execute(sql_d).fetchall(), [(expected_val,)])
+
+            # Empty Distinct must not raise IndexError, and copy=False must not mutate AST
+            empty_d = exp.CountIf(this=exp.Distinct(expressions=[]))
+            self.assertEqual(empty_d.sql(target), "COUNT()")
+            parsed = sqlglot.parse_one("SELECT COUNT_IF(x > 0) FROM mix_t", read="snowflake")
+            before = repr(parsed)
+            self.assertEqual(parsed.sql(target, copy=False), f"SELECT {expected_agg} FROM mix_t")
+            self.assertEqual(repr(parsed), before)
+
 
 if __name__ == "__main__":
     unittest.main()

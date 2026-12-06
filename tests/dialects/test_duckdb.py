@@ -1525,7 +1525,7 @@ class TestDuckDB(Validator):
             "COUNT_IF(x)",
             write={
                 "duckdb": "COUNT_IF(x)",
-                "duckdb, version=1.0": "SUM(CASE WHEN x THEN 1 ELSE 0 END)",
+                "duckdb, version=1.0": "COUNT(CASE WHEN x THEN 1 ELSE NULL END)",
                 "duckdb, version=1.2": "COUNT_IF(x)",
             },
         )
