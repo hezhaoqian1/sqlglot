@@ -1,14 +1,14 @@
 # MEMORY.md — Working State, Workflow Rules & Handoff Knowledge
 
-**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, HEAD `b9dcd1e` — **398 commits above `main`**, pushed to personal fork `github/ai-lab/sqlglot-hardening` after every verified commit; **NEVER push to `origin` (`tobymao/sqlglot`) or touch `main`**; full pure-Python `unittest` **`2,862/2,862` OK** with `SQLGLOT_TEST_MAX_WORKERS=2`)
-**Last Updated**: 2026-12-07 01:59 +08:00
+**Branch**: `ai-lab/sqlglot-hardening` (base `main` `ba06510`, HEAD `0fafe36` — **412 commits above `main`**, pushed to personal fork `github/ai-lab/sqlglot-hardening` after every verified commit; **NEVER push to `origin` (`tobymao/sqlglot`) or touch `main`**; full pure-Python `unittest` **`2,886/2,886` OK** with `SQLGLOT_TEST_MAX_WORKERS=2`)
+**Last Updated**: 2026-12-07 04:19 +08:00
 
 ---
 
-## 会话交接 & 子代理轮换归档（2026-12-07 01:59 — `AGG-1a..1d` + `AUDIT-FIX-11..13` 完成，退役 3 个 100h+ 旧子代理）
+## 会话交接 & 子代理轮换归档（2026-12-07 04:19 — `AUDIT-FIX-14/15` 完成 + 合入 `OPT-ELIM-2a/2b R2` & `PERF-10a R2` -> `0fafe36`）
 
-### 1. 最新仓库现状与已完成工作（`cdebd3f`–`b9dcd1e`，详见 `HOURLY_BRIEF.md` §0.0b）
-- **分支与门禁**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`，HEAD = **`b9dcd1e`**（累计 **398** 提交，已推 `github/ai-lab/sqlglot-hardening`），全量纯 Python `unittest`（`$env:SQLGLOT_TEST_MAX_WORKERS="2"; $env:OPENBLAS_NUM_THREADS="1"`）**`2,862 / 2,862 OK`**（`1027.8s`），33 方言 AST 门禁 **`1,982 / 2,015`**（33 项全为有意修复，0 非预期差异）。
+### 1. 最新仓库现状与已完成工作（`cdebd3f`–`0fafe36`，详见 `HOURLY_BRIEF.md` §0.0b）
+- **分支与门禁**：`D:\oss-labs\sqlglot`，分支 `ai-lab/sqlglot-hardening`，HEAD = **`0fafe36`**（累计 **412** 提交，已推 `github/ai-lab/sqlglot-hardening`），全量纯 Python `unittest`（`$env:SQLGLOT_TEST_MAX_WORKERS="2"; $env:OPENBLAS_NUM_THREADS="1"`）**`2,886 / 2,886 OK`**（`447.4s`），33 方言 AST 门禁 **`1,982 / 2,015`**（33 项全为有意修复，0 非预期差异）。
 - **主机内存保护硬规则**：仓库内仅保留唯一辅助函数 `tests/helpers.py:get_test_max_workers()`（`9cba5cc`，已与搭档 `87d665b` 去重对齐，接入 `tests/test_executor.py:178` 与 `tests/test_optimizer.py:113`）。每次运行全量 `unittest` / `test_executor` / `test_optimizer` **必须**设置 `$env:SQLGLOT_TEST_MAX_WORKERS="2"` 与 `$env:OPENBLAS_NUM_THREADS="1"`，且**严格单 Python 进程**（子代理 100% 零 Python 纯静态）。
 - **已完成并推送的核心提交（`cdebd3f`–`b9dcd1e`）**：
   - **`AGG-1a/1b`（`COUNT_IF`，3 笔）**：`cdebd3f`（SQLite/PG/Redshift/Materialize/RisingWave/T-SQL/Fabric + `no_filter_sql` 非破坏）、`6ba73ba`（DuckDB < 1.2 / SingleStore）、`c1e72f5`（MySQL/Doris/StarRocks/Oracle/Teradata/Hive/Spark2）。
@@ -19,10 +19,9 @@
   - **`AUDIT-FIX-11`（`4039c45`）**：`canonicalize._coerce_between`、`no_filter_sql` `ArgMax/Min` & `WithinGroup`、BigQuery `ARRAY_AGG WITHIN GROUP` 折叠、DuckDB `countif_sql` & `bracket_sql`。
   - **`AUDIT-FIX-12`（`ead8ca6`）**：`parser.py` 运算符/Snowflake `:`/`.`/`::`/`[]` 注释、`json_extract_segments`/`function_fallback_sql` 注释、5 处 `copy=False` 篡改。
   - **`AUDIT-FIX-13`（`b9dcd1e`）**：`connector_sql` 绕过 `TRANSFORMS[exp.Xor]` + `bool_xor_sql`/`_xor_sql`/`xor_sql` 内外层优先级（DuckDB/SQLite 27 行 3VL 全过）、`no_filter_sql` 内层 `Limit`/`Order`/`HavingMax`/`IgnoreNulls`/`RespectNulls` 解包、`median_sql`/`variance_sql` `copy=False`。
-  - **搭档 `oss-sqlglot-2` 零冲突 `--no-ff` 合入（4 笔）**：`0ce03f9`（`OPT-SIMP-1`）、`914e8bf`（`EXEC-7`）、`1a56c84`（`e723ba0` `tokens.py` `WeakKeyDictionary` + `87d665b` 去重）、`c2f3494`（`OPT-AUDIT-4 R1+R2` + `EXEC-8`）。
-- **待审合搭档提交（已 fetch 到本地 git 对象库，`670c547..01aae31`，6 文件零重叠）**：
-  - `9fc2ffe` `OPT-ELIM-2a` + `32626eb` `OPT-ELIM-2b`（`eliminate_subqueries.py`, `scope.py`, 64 条 DuckDB 实库用例）
-  - `01aae31` `PERF-10a`（`pushdown_predicates.py`, `1.70x` wide views / `1.25x` TPC-H, `46/46 SHA-256 MATCH`）
+  - **`AUDIT-FIX-14a/14b`（`e715fd2`, `7687586`）**：提升 `_is_boolean_predicate_context`、`Order`/`IgnoreNulls` 双侧解包、8 个非 `Predicate` 布尔函数 & `is_type(BOOLEAN)`（T-SQL `bool_col_is_predicate=False`）、Oracle/Teradata/Dremio 谓词 `= 1`、5 方言剥离外层 `IGNORE NULLS`（`2,871 / 2,871 OK`）。
+  - **`AUDIT-FIX-15`（`3ed0d21`）**：`generators/python.py` `FILTER` + `IgnoreNulls`/`RespectNulls`（`_distinct_agg_arg_sql`）、DuckDB `_bitwise_agg_sql`、`dialect.py` 6 处 `copy=False`、`parser.py` `BITWISE`/`DPIPE` 注释保真（`c3250500` R2 `APPROVE`，`2,875 / 2,875 OK`）。
+  - **搭档 `oss-sqlglot-2` 零冲突 `--no-ff` 合入（5 笔）**：`0ce03f9`（`OPT-SIMP-1`）、`914e8bf`（`EXEC-7`）、`1a56c84`（`e723ba0` `tokens.py` `WeakKeyDictionary` + `87d665b` 去重）、`c2f3494`（`OPT-AUDIT-4 R1+R2` + `EXEC-8`）、**`0fafe36`**（`OPT-ELIM-2a/2b R2` `17b55e5` + `PERF-10a R2` `713c145`，`c3250500` 双项 `APPROVE`，全量 **`2,886 / 2,886 OK`**）。
 
 ### 2. 子代理轮换交接（退役原因：运行 100+ 小时上下文过长；遵循 `SUBAGENT_POLICY.md` 与用户指示）
 - **退役旧子代理（全部零 Python `research`）**：
@@ -37,13 +36,12 @@
   1. 严格 **100% 纯静态零 Python**（禁止执行 `python`/`pytest`/`unittest`/`ruff`/`mypy`）。
   2. 审查硬标准：零 `# type: ignore` / `typing.Protocol` / SQL f-string；`copy=False` 不改 `.parent`/`.arg_key`/`.index`；独立 `setUp`/`tearDown` DB 连接；`_wrap_predicate` 跳过 `exp.And`（展开为 `exp.Or` 时必须显式包 `exp.And`）；`SQLGLOT_TEST_MAX_WORKERS` 仅 `tests/helpers.py:get_test_max_workers()` 一处；严禁替搭档直接改 pending 分支。
   3. 当前未消化优先级队列（实库静默错结果 → 崩溃 → 美观，**逐批先写 RED 复现再修**）：
-     - **`AUDIT-FIX-14`**：`AGG-1` 边界（`exp.Order`、非 `Predicate` 布尔函数 & `is_type(BOOLEAN)`、Oracle/Teradata/Dremio 谓词上下文 `= 1`、Oracle/ClickHouse/Dremio 外层 `IGNORE NULLS`）。
-     - **`AUDIT-FIX-15`**（搭档已放行 `python.py`）：`python.py:_filter_sql` 解包 `IgnoreNulls`/`RespectNulls`、`duckdb.py:_bitwise_agg_sql`、`dialect.py` 6 处 `copy=False`、`parser.py:7376-7389` `||`/`&`/`|`/`^` 换行注释。
-     - **数组/日期时间 0 引脚 P0**（`57d1231f`）：DuckDB `ArrayOverlaps` 括号、`week_unit_to_dow` 引号 `'week'`、SQLite `DateDiff(date_part_boundary=False)`、`ArraySlice`、`ArrayDistinct`、`Week`/`WeekOfYear`、BigQuery `LastDay`、DuckDB `ArrayContains` `Boolean(False)`。
-     - **`STR-5c` & `AGG-2`**（`57d1231f`，单方言逐笔提交）：T-SQL、Hive（总体 `STDDEV`/`VARIANCE` 分母 P0）、MySQL、DuckDB `ANY_VALUE IGNORE NULLS` 泄露、BigQuery 大小写 `CONTAINS`、Oracle、Presto/Trino。
-     - **优化器 Round-8 P0**（`af53f5e2`，先在 `SYNC.md` 与搭档确认文件锁；避开搭档 `PERF-10b` 锁 `simplify.py`）：`unnest_subqueries.py`（#1/#2/#3 + bonus）、`merge_subqueries.py` + `pushdown_projections.py`（#4）、`arrayany_sql`（#5）、`eliminate_joins.py`（#6）、`canonicalize.py`（#7）、`simplify.py:1891`（#8）。
-- **协作文件锁**：避开 `sqlglot/optimizer/simplify.py`（搭档 `PERF-10b`）；搭档已放行 `python.py` / `generator.py` / `dialect.py` / `parser.py` / `generators/*.py`。
-- **后台守护心跳**：`task-9587`（`*/15 * * * *`, `IsDaemon: true`）。
+     - **`ARR-DT-1`**（数组/日期时间 0 引脚 P0，可 DuckDB/SQLite 实库复现）：DuckDB `ArrayOverlaps` 括号 & `ArrayContains` `Boolean(False)`、`week_unit_to_dow` 引号 `'week'`/`'isoweek'`（6 调用方）、SQLite `DateDiff(date_part_boundary=False)`。
+     - **`ARR-DT-2`**：`ArraySlice`（ClickHouse/BQ/Snowflake）、`ArrayDistinct`（Spark/Presto `NULL` 保留）、`Week`/`WeekOfYear`（DuckDB/PG/TSQL/SQLite/Oracle）、BigQuery `LastDay`、Postgres `LIST_CONTAINS` direct `exp.Is` 优先级 + `Condition._binop` `Between`/`In`。
+     - **`STR-5c` & `AGG-2`**（单方言逐笔提交）：T-SQL、Hive（总体 `STDDEV`/`VARIANCE` 分母 P0）、MySQL、DuckDB `ANY_VALUE IGNORE NULLS` 泄露、BigQuery 大小写 `CONTAINS`、Oracle、Presto/Trino、剩余 SQL 引擎 `AGG-1`（Dremio/Drill/Druid `COUNT_IF`、Druid `BOOL_OR`/`BOOL_AND`）。
+     - **Round-8 #5**：`generator.py` `arrayany_sql` 空数组 `[]` 误返 `TRUE`（需与搭档 `unnest_subqueries.py` 协同）。
+- **协作文件锁（零重叠分工）**：搭档 `oss-sqlglot-2` 独占 `annotate_types.py`（`OPT-TYPE-2`）、`simplify.py`（`OPT-SIMP-2`）、`planner.py`/`executor/env.py`（`EXEC-9a/9b`）及 Round-8 纯优化器文件（`unnest_subqueries.py`、`eliminate_joins.py`、`canonicalize.py`、`merge_subqueries.py`、`pushdown_projections.py`、`helpers.py`）；我方专注方言/生成器/解析器侧。
+- **后台守护心跳**：`task-10151`（`*/15 * * * *`, `IsDaemon: true`）。
 
 ---
 
