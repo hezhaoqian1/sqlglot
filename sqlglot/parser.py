@@ -7999,7 +7999,11 @@ class Parser:
         that nothing complex follows. If it does, retreats and returns None so
         the slow path can handle it. For >4 parts, wraps in exp.Dot nodes.
         """
-        if self._HAS_CUSTOM_EXPRESSION or self._HAS_CUSTOM_VALIDATE_EXPRESSION:
+        if (
+            self._HAS_CUSTOM_EXPRESSION
+            or self._HAS_CUSTOM_VALIDATE_EXPRESSION
+            or self.max_nodes > -1
+        ):
             return None
 
         token = self._curr
@@ -8073,7 +8077,7 @@ class Parser:
             c2 = t2.comments
             if c0:
                 column.add_comments(c0)
-            elif t1.comments:
+            if t1.comments:
                 ident0.add_comments(t1.comments)
             if c2:
                 column.add_comments(c2)
@@ -8090,8 +8094,10 @@ class Parser:
 
             curr_tt = self._curr.token_type
             has_dot = curr_tt == TokenType.DOT
+            dot_comments: list[str] | None = None
             if has_dot:
                 self._advance()
+                dot_comments = self._prev_comments
                 curr_tt = self._curr.token_type
                 if curr_tt not in identifier_tokens:
                     self._retreat(index)
@@ -8113,8 +8119,8 @@ class Parser:
                 "start": token.start,
                 "end": token.end,
             }
-            if self._prev_comments:
-                ident.add_comments(self._prev_comments)
+            if dot_comments:
+                ident.add_comments(dot_comments)
                 self._prev_comments = []
             parts.append(ident)
 
@@ -8242,6 +8248,12 @@ class Parser:
                 break
             op = column_operators[op_token]
             self._advance()
+            if op_token == TokenType.DOT:
+                dot_comments = self._prev_comments
+                if dot_comments:
+                    self._prev_comments = []
+            else:
+                dot_comments = None
 
             if op_token in cast_column_operators:
                 field = self._parse_dcolon()
@@ -8266,9 +8278,23 @@ class Parser:
             # This converts the final AST to a series of Dots leading to the function call
             # https://cloud.google.com/bigquery/docs/reference/standard-sql/functions-reference#function_call_rules
             if isinstance(field, (exp.Func, exp.Window)) and this:
+                this_comments = this.comments if isinstance(this, exp.Column) else None
                 this = this.transform(
                     lambda n: n.to_dot(include_dots=False) if isinstance(n, exp.Column) else n
                 )
+                if this_comments:
+                    if isinstance(this, exp.Dot) and isinstance(this.expression, exp.Identifier):
+                        this.expression.add_comments(this_comments)
+                    else:
+                        this.add_comments(this_comments)
+
+            if not op and dot_comments:
+                if isinstance(this, exp.Identifier):
+                    this.add_comments(dot_comments)
+                elif isinstance(this, exp.Column) and isinstance(this.this, exp.Identifier):
+                    this.this.add_comments(dot_comments)
+                elif isinstance(this, exp.Dot) and isinstance(this.expression, exp.Identifier):
+                    this.expression.add_comments(dot_comments)
 
             if op:
                 this = op(self, this, field)

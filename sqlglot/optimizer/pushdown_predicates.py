@@ -430,7 +430,7 @@ def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], b
                     table not in semi_anti or table != enclosing_semi_join(col, cur)
                 ):
                     ext_columns.append(col)
-            elif not cur.sources and not isinstance(cur.expression, exp.SetOperation):
+            elif not isinstance(cur.expression, exp.SetOperation):
                 has_unqualified_external = True
         for tc in cur.table_columns:
             if tc.name not in local and (
@@ -459,9 +459,13 @@ def _subquery_external_refs(scope: Scope) -> tuple[list[exp.Column], set[str], b
             if semi_anti and (sj := enclosing_semi_join(child.expression, cur)):
                 child_bound = local | {sj}
             stack.append((child, child_bound))
+        for child in cur.derived_table_scopes:
+            child_bound = bound | {
+                name for name in child._preceding_sources if name not in semi_anti
+            }
+            stack.append((child, child_bound))
         for child in itertools.chain(
             cur.cte_scopes,
-            cur.derived_table_scopes,
             cur.udtf_scopes,
             cur.set_operation_scopes,
         ):
