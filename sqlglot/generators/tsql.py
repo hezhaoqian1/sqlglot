@@ -1173,41 +1173,6 @@ class TSQLGenerator(generator.Generator):
             return self.ceil_floor(expression)
         return self.func("CEILING", expression.this)
 
-    def _is_boolean_predicate_context(self, expression: exp.Expr) -> bool:
-        node: exp.Expr = expression
-        parent = node.parent
-        while isinstance(parent, exp.Paren):
-            node = parent
-            parent = node.parent
-
-        return (
-            isinstance(
-                parent,
-                (
-                    exp.Where,
-                    exp.Having,
-                    exp.Qualify,
-                    exp.Connector,
-                    exp.Not,
-                    exp.Check,
-                    exp.CheckColumnConstraint,
-                ),
-            )
-            or (
-                isinstance(parent, exp.If)
-                and (node is parent.this or node.arg_key == "this")
-                and not (isinstance(parent.parent, exp.Case) and parent.parent.this is not None)
-            )
-            or (
-                isinstance(parent, (exp.Join, exp.Merge))
-                and (node is parent.args.get("on") or node.arg_key == "on")
-            )
-            or (
-                isinstance(parent, exp.When)
-                and (node is parent.args.get("condition") or node.arg_key == "condition")
-            )
-        )
-
     def _non_special_float_predicate_sql(self, expression: exp.IsNan | exp.IsInf) -> str:
         this = expression.this
         if this is None:
@@ -1292,7 +1257,9 @@ class TSQLGenerator(generator.Generator):
             and context_node.arg_key == "this"
         ):
             context_node = context_node.parent
-        agg_expr = transforms.ensure_bools(build_logical_agg_max_min(expression, case_when=True))
+        agg_expr = transforms.ensure_bools(
+            build_logical_agg_max_min(expression, case_when=True, bool_col_is_predicate=False)
+        )
         return self._wrap_tsql_bool_expr(context_node, agg_expr)
 
     def logicalor_sql(self, expression: exp.LogicalOr) -> str:
@@ -1322,7 +1289,9 @@ class TSQLGenerator(generator.Generator):
 
         if isinstance(this, (exp.LogicalOr, exp.LogicalAnd)) and expression.text("over") != "KEEP":
             agg_expr = transforms.ensure_bools(
-                build_logical_agg_max_min(this, case_when=True, filter_cond=filter_cond)
+                build_logical_agg_max_min(
+                    this, case_when=True, filter_cond=filter_cond, bool_col_is_predicate=False
+                )
             )
             win_copy = expression.copy()
             win_copy.set("this", agg_expr)

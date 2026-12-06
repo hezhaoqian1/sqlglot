@@ -2496,6 +2496,14 @@ _LOGICAL_AGG_PREDICATE_TYPES = (
     exp.Not,
     exp.IsNan,
     exp.IsInf,
+    exp.JSONExists,
+    exp.JSONBExists,
+    exp.StartsWith,
+    exp.EndsWith,
+    exp.Contains,
+    exp.Booland,
+    exp.Boolor,
+    exp.Boolnot,
 )
 
 
@@ -2503,10 +2511,11 @@ def _logical_agg_case_expr(
     arg: exp.Expr,
     *,
     filter_cond: exp.Expr | None = None,
+    bool_col_is_predicate: bool = True,
 ) -> exp.Expr:
     inner = arg.unnest()
     while True:
-        if isinstance(inner, exp.IgnoreNulls) and isinstance(inner.this, exp.Expr):
+        if isinstance(inner, (exp.IgnoreNulls, exp.Order)) and isinstance(inner.this, exp.Expr):
             arg = inner.this
             inner = arg.unnest()
             continue
@@ -2534,7 +2543,9 @@ def _logical_agg_case_expr(
             return lit
         return exp.case().when(filter_cond.copy(), lit)
 
-    if isinstance(inner, _LOGICAL_AGG_PREDICATE_TYPES):
+    if isinstance(inner, _LOGICAL_AGG_PREDICATE_TYPES) or (
+        bool_col_is_predicate and inner.is_type(exp.DType.BOOLEAN)
+    ):
         true_cond: exp.Expr = arg.copy()
         not_arg = arg.copy() if isinstance(arg, exp.Paren) else exp.paren(arg.copy(), copy=False)
         false_cond: exp.Expr = exp.not_(not_arg, copy=False)
@@ -2555,26 +2566,32 @@ def build_logical_agg_max_min(
     case_when: bool = False,
     cast_bool: bool = False,
     filter_cond: exp.Expr | None = None,
+    bool_col_is_predicate: bool = True,
 ) -> exp.Expr:
     agg_cls: type[exp.Max] | type[exp.Min] = (
         exp.Max if isinstance(expression, exp.LogicalOr) else exp.Min
     )
     arg = expression.this
+    while isinstance(arg, (exp.IgnoreNulls, exp.Order)):
+        arg = arg.this
+
     is_distinct = isinstance(arg, exp.Distinct)
     if is_distinct:
         arg = seq_get(arg.expressions, 0)
 
-    while isinstance(arg, exp.IgnoreNulls):
+    while isinstance(arg, (exp.IgnoreNulls, exp.Order)):
         arg = arg.this
 
     if arg is None:
         return agg_cls()
 
     if case_when:
-        val: exp.Expr = _logical_agg_case_expr(arg, filter_cond=filter_cond)
+        val: exp.Expr = _logical_agg_case_expr(
+            arg, filter_cond=filter_cond, bool_col_is_predicate=bool_col_is_predicate
+        )
     else:
         inner = arg.unnest()
-        while isinstance(inner, exp.IgnoreNulls) and isinstance(inner.this, exp.Expr):
+        while isinstance(inner, (exp.IgnoreNulls, exp.Order)) and isinstance(inner.this, exp.Expr):
             arg = inner.this
             inner = arg.unnest()
         if isinstance(inner, (exp.Boolean, *_LOGICAL_AGG_PREDICATE_TYPES)) or (
@@ -2600,8 +2617,24 @@ def logical_agg_to_max_min(
     *,
     case_when: bool = False,
     cast_bool: bool = False,
+    bool_col_is_predicate: bool = True,
+    predicate_eq_one: bool = False,
 ) -> str:
-    return self.sql(build_logical_agg_max_min(expression, case_when=case_when, cast_bool=cast_bool))
+    built = build_logical_agg_max_min(
+        expression,
+        case_when=case_when,
+        cast_bool=cast_bool,
+        bool_col_is_predicate=bool_col_is_predicate,
+    )
+    if predicate_eq_one:
+        context_node: exp.Expr = expression
+        while isinstance(context_node.parent, exp.IgnoreNulls) and context_node.arg_key == "this":
+            context_node = context_node.parent
+        if self._is_boolean_predicate_context(context_node):
+            built = self._wrap_predicate(
+                context_node, exp.EQ(this=built, expression=exp.Literal.number(1))
+            )
+    return self.sql(built)
 
 
 def trim_sql(self: Generator, expression: exp.Trim, default_trim_type: str = "") -> str:
