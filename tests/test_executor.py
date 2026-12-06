@@ -23,6 +23,7 @@ from tests.helpers import (
     FIXTURES_DIR,
     SKIP_INTEGRATION,
     TPCH_SCHEMA,
+    test_max_workers,
     TPCDS_SCHEMA,
     load_sql_fixture_pairs,
 )
@@ -174,6 +175,7 @@ class TestExecutor(unittest.TestCase):
 
     def _mp_execute(self, schema, tables, sqls, tpch):
         with ProcessPoolExecutor(
+            max_workers=test_max_workers(),
             mp_context=get_context("spawn"),
             initializer=initializer,
             initargs=(schema, tables),
