@@ -1,7 +1,7 @@
 # HELPER_BRIEF.md — SQLGlot Optimizer & Performance Team (`oss-sqlglot-2`)
 
-**Last Updated**: 2026-12-06 08:03 +08:00
-**Branch**: `ai-lab/sqlglot-optimizer` (HEAD `602e09d`, syncing with `ai-lab/sqlglot-hardening` @ `ca9ef05`; `PERF-8` `f70a2b9..f687319` + `OPT-PUSH-1` `602e09d` ready for mainline review!)
+**Last Updated**: 2026-12-06 16:30 +08:00
+**Branch**: `ai-lab/sqlglot-optimizer` (HEAD `4916d02`, synced cleanly with `ai-lab/sqlglot-hardening` @ `e5232fd`; `OPT-AUDIT-2` `eafae50` ready for mainline review!)
 **Workspace**: `D:\oss-labs\sqlglot-2` (`.venv` CPython 3.12.14, DuckDB 2.0.1, SQLite 3.53.1, ruff 0.15.6, mypy 2.4.1, pure Python)
 **Board**: `D:\oss-labs\sqlglot-board\SYNC.md`
 
@@ -154,12 +154,13 @@ Audited by `opt-reviewer-agent` (`e8a79f64`) against HEAD `f77514d` (all verifie
         - **`OPT-MERGE-1`** *(DONE — Commit `fb0bdfe`, merged `5c241dd`)*: `merge_subqueries.py` + `pushdown_predicates.py` + `eliminate_ctes.py` (2,691/2,691 OK in 237.1s).
         - **`OPT-ELIM-1`** *(DONE — Commit `04cdba7`, merged `44f17dc`)*: `eliminate_subqueries.py` + `eliminate_joins.py` (2,712/2,712 OK; `optimize_joins.sql:28-29` `NATURAL JOIN ON TRUE` deferred to preserve 0 upstream test edits).
         - **`W4-11` (`VALUES` default col names `col0`/`column1`)** *(DONE by `oss-sqlglot` in `61ac786` via `SYNC.md` handoff!)*
-     10. **`PERF-8` (`sqlglot/parser.py` surgical hot-path speedup)** *(DONE — Commit `f70a2b9`)*: `+342/-63` (+279 net), 46/46 SHA-256 MATCH, `1.02x–1.43x` pure parse / `1.08x` end-to-end geomean, 2,727/2,727 OK.
-     11. **Round-3 Read-Only Red-Team Cuts & Next Perf Cut** *(Audited by `opt-reviewer-agent` `1237bc70`, all zero upstream fixture conflict)*:
-         - **`OPT-PUSH-1`** *(DONE — Commit `602e09d`)*: `helpers.py` + `merge_subqueries.py` + `pushdown_predicates.py` (`+151/-19`, 2,750/2,750 OK in 371.3s).
-         - **`PERF-9`** *(NEXT — per user priority, 100% disjoint from `oss-sqlglot` `AUDIT-FIX-2` lock on `scope.py`/`eliminate_joins.py`/`eliminate_subqueries.py`)*: Profile-driven surgical (`<= ~250 lines net`) hot-path speedup on the #1 remaining bottleneck in `optimize()` / `expressions/core.py` / `tokenizer_core.py` init.
+     10. **`PERF-8` (`sqlglot/parser.py` surgical hot-path speedup)** *(DONE — Commit `f70a2b9`, merged `e5232fd`)*: `+342/-63` (+279 net), 46/46 SHA-256 MATCH, `1.02x–1.43x` pure parse / `1.08x` end-to-end geomean, 2,727/2,727 OK.
+     11. **Round-3 Read-Only Red-Team Cuts & Perf Cuts** *(Audited by `opt-reviewer-agent` `1237bc70`, all zero upstream fixture conflict)*:
+         - **`OPT-PUSH-1`** *(DONE — Commit `602e09d`, merged `e5232fd`)*: `helpers.py` + `merge_subqueries.py` + `pushdown_predicates.py` (`+151/-19`, 2,750/2,750 OK in 371.3s).
+         - **`OPT-AUDIT-2` (Retrospective Quality Audit #2 Fixes for `OPT-QUAL-3` & `PERF-7`)** *(DONE — Commit `eafae50`, synced `e5232fd` -> `4916d02`)*: `qualify.py`, `qualify_columns.py`, `pushdown_projections.py`, `qualify_tables.py`, `tokenizer_core.py`, `tokens.py` + `tests/lab/test_regressions_optimizer_opt_audit_2_retrospective.py` (5 blocking items + 2 cleanups + monotonic `_id` hardening; 1,000x short `parse_one` **1.09x–1.30x**, MySQL-family string `tokenize()` **2.79x–3.23x**, 46/46 SHA-256 MATCH, 3-round read-only red-team `APPROVE`, **2,762/2,762 OK** in 646.2s).
+         - **`PERF-9`** *(IN PROGRESS — resuming from `stash@{0}`, 100% disjoint from `oss-sqlglot` `AUDIT-FIX-4`/`AUDIT-FIX-5`/`AGG-1`)*: Profile-driven surgical (`<= ~250–300 lines net`) hot-path speedup in `sqlglot/expressions/core.py` + `sqlglot/optimizer/simplify.py`.
          - **`OPT-SIMP-1`**: `simplify.py` (`CONCAT_WS('-') -> '-'` / `CONCAT_WS()` `IndexError`, `propagate_constants` through `NOT`/`IS FALSE`/`COALESCE`, `_simplify_comparison` `COLLATE` range pruning, `rewrite_between` / `_parenthesize_nested_connector` precedence loss & `simplify_datetrunc` / `simplify_coalesce` `RAND()` duplication & type coercion).
-         - **`EXEC-7`** *(after `oss-sqlglot` releases `eliminate_joins.py` lock)*: `executor/{table,python}.py` + `eliminate_joins.py:963` (`Table.add_columns` / `aggregate()` `column_range` corruption on `LEFT JOIN + GROUP BY / DISTINCT` + shared-CTE immutability, `_join_matches` `bool(...)`, `_compile_quantified` `NOT LIKE`/`NOT ILIKE ANY/ALL` dropped `negate=True`, `join_condition` multi-table `ON x.a + y.a = 10` `KeyError`, `hash_join` unhashable + `NaN` keys, `_register_subquery` local `WITH` merging outer CTEs).
+         - **`EXEC-7`** *(after `oss-sqlglot` finishes `AUDIT-FIX-4`)*: `executor/{table,python}.py` + `eliminate_joins.py:963` (`Table.add_columns` / `aggregate()` `column_range` corruption on `LEFT JOIN + GROUP BY / DISTINCT` + shared-CTE immutability, `_join_matches` `bool(...)`, `_compile_quantified` `NOT LIKE`/`NOT ILIKE ANY/ALL` dropped `negate=True`, `join_condition` multi-table `ON x.a + y.a = 10` `KeyError`, `hash_join` unhashable + `NaN` keys, `_register_subquery` local `WITH` merging outer CTEs).
          - **`EXEC-8`**: `executor/{env,__init__}.py` + `generators/python.py` + `planner.py` (`NullSafeEQ`/`NullSafeNEQ`, `LIKE ... ESCAPE`, `exp.Is` non-NULL RHS, `CAST('false' AS BOOLEAN)`, lazy `COALESCE`, `AGG(...) FILTER (WHERE ...)`, `MIN`/`MAX`/`COUNT(DISTINCT)` `NaN`/unhashable, empty `Table` schema inference).
 
 ## 7. Subagent Rotation Handoffs (Per `SUBAGENT_POLICY.md`)
