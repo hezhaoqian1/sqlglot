@@ -191,12 +191,28 @@ class Step:
             used_agg_names.add(agg_name)
             return agg_name
 
+        def _filter_condition(agg: exp.AggFunc) -> exp.Expr | None:
+            cur: exp.Expr = agg
+            while (
+                isinstance(
+                    cur.parent, (exp.Paren, exp.WithinGroup, exp.IgnoreNulls, exp.RespectNulls)
+                )
+                and cur.arg_key == "this"
+            ):
+                cur = cur.parent
+            if isinstance(cur.parent, exp.Filter) and cur.arg_key == "this":
+                where = cur.parent.expression
+                if isinstance(where, exp.Where):
+                    return where.this
+            return None
+
         def extract_agg_operands(expression: exp.Expr) -> bool:
             agg_funcs = tuple(find_all_in_scope(expression, exp.AggFunc))
             if agg_funcs:
                 aggregations[expression] = None
 
             for agg in agg_funcs:
+                filter_cond = _filter_condition(agg)
                 for operand in agg.unnest_operands():
                     targets = (
                         operand.expressions if isinstance(operand, exp.Distinct) else [operand]
@@ -205,10 +221,28 @@ class Step:
                     for target in targets:
                         if isinstance(target, exp.Column):
                             continue
-                        if target not in operands:
-                            operands[target] = next_operand_name()
+                        operand_expr = (
+                            exp.If(this=filter_cond.copy(), true=target.copy())
+                            if filter_cond is not None
+                            and not isinstance(
+                                target, (exp.Star, exp.Literal, exp.Null, exp.Boolean)
+                            )
+                            else target
+                        )
+                        if operand_expr not in operands:
+                            operands[operand_expr] = next_operand_name()
 
-                        target.replace(exp.column(operands[target], quoted=True))
+                        target.replace(exp.column(operands[operand_expr], quoted=True))
+
+            for filt in find_all_in_scope(expression, exp.Filter):
+                where = filt.expression
+                if isinstance(where, exp.Where) and where.this is not None:
+                    cond = where.this
+                    if not isinstance(cond, exp.Column):
+                        if cond not in operands:
+                            operands[cond] = next_operand_name()
+
+                        cond.replace(exp.column(operands[cond], quoted=True))
 
             return bool(agg_funcs)
 

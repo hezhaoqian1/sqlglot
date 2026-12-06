@@ -12,6 +12,143 @@ from sqlglot.generator import Generator
 from sqlglot.helper import PYTHON_VERSION, is_int, seq_get
 
 
+_UNSET = object()
+_NAN_KEY = object()
+
+
+def _is_nan(value: t.Any) -> bool:
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    if isinstance(value, (int, str, bytes, list, tuple, dict, set, frozenset, bytearray)):
+        return False
+    return value is not None and bool(value != value)
+
+
+def null_safe_eq(this: t.Any, other: t.Any) -> bool:
+    if this is None or other is None:
+        return this is None and other is None
+    if _is_nan(this) or _is_nan(other):
+        return _is_nan(this) and _is_nan(other)
+    if isinstance(this, list) and isinstance(other, list):
+        return len(this) == len(other) and all(null_safe_eq(a, b) for a, b in zip(this, other))
+    if isinstance(this, tuple) and isinstance(other, tuple):
+        return len(this) == len(other) and all(null_safe_eq(a, b) for a, b in zip(this, other))
+    if isinstance(this, dict) and isinstance(other, dict):
+        if len(this) != len(other):
+            return False
+        fast_miss = False
+        for k, v in this.items():
+            if k not in other:
+                fast_miss = True
+                break
+            if not null_safe_eq(v, other[k]):
+                if distinct_key(k) is k:
+                    return False
+                fast_miss = True
+                break
+        if not fast_miss:
+            return True
+        this_buckets: dict[t.Any, list[t.Any]] = {}
+        for k, v in this.items():
+            this_buckets.setdefault(distinct_key(k), []).append(v)
+        other_buckets: dict[t.Any, list[t.Any]] = {}
+        for k, v in other.items():
+            other_buckets.setdefault(distinct_key(k), []).append(v)
+        if this_buckets.keys() != other_buckets.keys():
+            return False
+        for dk, vals in this_buckets.items():
+            other_vals = other_buckets[dk]
+            if len(vals) != len(other_vals):
+                return False
+            for v in vals:
+                match_idx = next(
+                    (i for i, ov in enumerate(other_vals) if null_safe_eq(v, ov)), None
+                )
+                if match_idx is None:
+                    return False
+                other_vals.pop(match_idx)
+        return True
+    return bool(this == other)
+
+
+def sql_is_bool(this: t.Any, other: t.Any) -> bool:
+    if other is None:
+        return this is None
+    return this is not None and bool(this) is bool(other)
+
+
+def sql_coalesce(*args: t.Any) -> t.Any:
+    for arg in args:
+        value = arg() if callable(arg) else arg
+        if value is not None:
+            return value
+    return None
+
+
+def sql_if(predicate: t.Any, true: t.Any, false: t.Any = None) -> t.Any:
+    branch = true if predicate else false
+    return branch() if callable(branch) else branch
+
+
+def distinct_key(value: t.Any) -> t.Any:
+    if value is None:
+        return None
+    if isinstance(value, (int, str, bytes)):
+        return value
+    if _is_nan(value):
+        return _NAN_KEY
+    if isinstance(value, (float, Decimal)):
+        return value
+    if isinstance(value, list):
+        return (list, tuple(distinct_key(item) for item in value))
+    if isinstance(value, tuple):
+        return (tuple, tuple(distinct_key(item) for item in value))
+    if isinstance(value, dict):
+        return (dict, frozenset((distinct_key(k), distinct_key(v)) for k, v in value.items()))
+    if isinstance(value, (set, frozenset)):
+        return (set, frozenset(distinct_key(item) for item in value))
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def sql_distinct(values: t.Iterable[t.Any]) -> list[t.Any]:
+    seen: set[t.Any] = set()
+    result: list[t.Any] = []
+    for value in values:
+        key = distinct_key(value)
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
+
+
+def _contains_nan(value: t.Any) -> bool:
+    if _is_nan(value):
+        return True
+    if isinstance(value, (tuple, frozenset)):
+        return any(_contains_nan(item) for item in value)
+    return False
+
+
+def sql_array_unique_agg(values: t.Iterable[t.Any]) -> list[t.Any]:
+    items = list(values)
+    if any(_contains_nan(v) for v in items):
+        return sql_distinct(items)
+    try:
+        return list(set(items))
+    except TypeError:
+        return sql_distinct(items)
+
+
+def filter_agg(values: t.Iterable[t.Any] | None, mask: t.Iterable[t.Any]) -> t.Iterator[t.Any]:
+    if values is None:
+        return (1 for keep in mask if keep)
+    return (v for v, keep in zip(values, mask) if keep)
+
+
 def sql_not(value):
     return None if value is None else not bool(value)
 
@@ -208,6 +345,15 @@ def cast(this, to):
         if isinstance(this, str):
             return datetime.datetime.fromisoformat(this)
     if to == exp.DType.BOOLEAN:
+        if isinstance(this, bool):
+            return this
+        if isinstance(this, str):
+            normalized = this.strip().lower()
+            if normalized in ("true", "t", "1", "yes", "y", "on"):
+                return True
+            if normalized in ("false", "f", "0", "no", "n", "off"):
+                return False
+            raise ValueError(f"Cannot cast '{this}' to BOOLEAN")
         return bool(this)
     if to in exp.DataType.TEXT_TYPES:
         return str(this)
@@ -246,14 +392,8 @@ def sortable(value: t.Any) -> t.Any:
         return (1,)
     if isinstance(value, _OrderedKey):
         return value
-    if isinstance(value, float):
-        if math.isnan(value):
-            return (0, 1)
-        return (0, 0, value)
-    if isinstance(value, Decimal):
-        if value.is_nan():
-            return (0, 1)
-        return (0, 0, value)
+    if _is_nan(value):
+        return (0, 1)
     if isinstance(value, (list, tuple)):
         return (0, 0, tuple(sortable(item) for item in value))
     if isinstance(value, dict):
@@ -268,10 +408,37 @@ def ordered(this, desc, nulls_first):
     return _OrderedKey(LAST if nulls_first else FIRST, reverse_key(key) if desc else key)
 
 
-def _like(this, e, flags=0):
-    return bool(
-        re.fullmatch(re.escape(e).replace("_", ".").replace("%", ".*"), this, re.DOTALL | flags)
-    )
+def _like(this, e, flags=0, escape=_UNSET):
+    if this is None or e is None or escape is None:
+        return None
+    if escape is _UNSET or escape == "":
+        return bool(
+            re.fullmatch(re.escape(e).replace("_", ".").replace("%", ".*"), this, re.DOTALL | flags)
+        )
+    if not isinstance(escape, str) or len(escape) > 1:
+        raise ValueError("Invalid escape string: must be empty or a single character")
+
+    parts = []
+    i = 0
+    n = len(e)
+    while i < n:
+        ch = e[i]
+        if ch == escape:
+            if i + 1 >= n:
+                raise ValueError("LIKE pattern must not end with escape character")
+            parts.append(re.escape(e[i + 1]))
+            i += 2
+        elif ch == "%":
+            parts.append(".*")
+            i += 1
+        elif ch == "_":
+            parts.append(".")
+            i += 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+
+    return bool(re.fullmatch("".join(parts), this, re.DOTALL | flags))
 
 
 @null_if_any
@@ -531,12 +698,14 @@ ENV = {
     "AND": sql_and,
     # aggs
     "ARRAYAGG": list,
-    "ARRAYUNIQUEAGG": filter_nulls(lambda acc: list(set(acc))),
+    "ARRAYUNIQUEAGG": filter_nulls(sql_array_unique_agg),
     "AVG": filter_nulls(statistics.fmean if PYTHON_VERSION >= (3, 8) else statistics.mean),  # type: ignore
     "COUNT": filter_nulls(lambda acc: sum(1 for _ in acc), False),
+    "DISTINCT": sql_distinct,
+    "FILTERAGG": filter_agg,
     "FIRST": lambda acc: next(iter(acc), None),
-    "MAX": filter_nulls(max),
-    "MIN": filter_nulls(min),
+    "MAX": filter_nulls(lambda acc: max(acc, key=sortable)),
+    "MIN": filter_nulls(lambda acc: min(acc, key=sortable)),
     "SUM": filter_nulls(sum),
     # scalar functions
     "ABS": null_if_any(lambda this: abs(this)),
@@ -554,7 +723,7 @@ ENV = {
     "BITWISEXOR": null_if_any(lambda this, e: this ^ e),
     "CASE": sql_case,
     "CAST": cast,
-    "COALESCE": lambda *args: next((a for a in args if a is not None), None),
+    "COALESCE": sql_coalesce,
     "CONCAT": null_if_any(lambda *args: "".join(args)),
     "SAFECONCAT": null_if_any(lambda *args: "".join(str(arg) for arg in args)),
     "CONCATWS": concat_ws,
@@ -566,16 +735,17 @@ ENV = {
     "EXTRACT": null_if_any(lambda this, e: getattr(e, this)),
     "GT": null_if_any(lambda this, e: bool(this > e)),
     "GTE": null_if_any(lambda this, e: bool(this >= e)),
-    "IF": lambda predicate, true, false: true if predicate else false,
+    "IF": sql_if,
     "IN": sql_in,
     "INT": null_if_any(int),
     "INTDIV": intdiv,
     "INTERVAL": interval,
+    "ISBOOL": sql_is_bool,
     "JSONEXTRACT": jsonextract,
     "LEFT": null_if_any(lambda this, e: this[:e]),
     "LENGTH": null_if_any(len),
-    "LIKE": null_if_any(lambda this, e: _like(this, e)),
-    "ILIKE": null_if_any(lambda this, e: _like(this, e, re.IGNORECASE)),
+    "LIKE": lambda this, e, escape=_UNSET: _like(this, e, escape=escape),
+    "ILIKE": lambda this, e, escape=_UNSET: _like(this, e, re.IGNORECASE, escape=escape),
     "LOWER": null_if_any(lambda arg: arg.lower()),
     "LT": null_if_any(lambda this, e: bool(this < e)),
     "LTE": null_if_any(lambda this, e: bool(this <= e)),
@@ -584,6 +754,8 @@ ENV = {
     "MUL": null_if_any(lambda e, this: e * this),
     "NEG": null_if_any(lambda this: -this),
     "NEQ": null_if_any(lambda this, e: bool(this != e)),
+    "NULLSAFEEQ": null_safe_eq,
+    "NULLSAFENEQ": lambda this, e: not null_safe_eq(this, e),
     "ORD": null_if_any(ord),
     "NOT": sql_not,
     "OR": sql_or,

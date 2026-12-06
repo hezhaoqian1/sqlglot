@@ -549,6 +549,59 @@ def _is_valid_order_by_alias(
     return False
 
 
+def _is_bound_in_parent(prev: Scope, cur: Scope, table: str) -> bool:
+    if prev.is_cte or prev.is_derived_table:
+        return False
+    if prev.is_udtf:
+        return table in prev.lateral_sources and table not in cur.semi_or_anti_join_tables
+    if table in cur.semi_or_anti_join_tables:
+        return enclosing_semi_join(prev.expression, cur) == table
+    return table in cur.selected_sources
+
+
+def _is_implicit_lateral_column(column: exp.Column, scope: Scope, dialect: Dialect | None) -> bool:
+    if not (column.table and is_implicit_lateral_dialect(dialect)):
+        return False
+    cur: Scope | None = scope
+    prev: Scope | None = None
+    while cur is not None:
+        if prev is not None and _is_bound_in_parent(prev, cur, column.table):
+            return False
+        if cur.is_derived_table:
+            parent = cur.parent
+            if (
+                parent is not None
+                and column.table in cur._preceding_sources
+                and column.table not in parent.semi_or_anti_join_tables
+            ):
+                return True
+        if not (
+            cur.can_be_correlated or cur.is_set_operation or cur.is_cte or cur.is_derived_table
+        ):
+            break
+        prev = cur
+        cur = cur.parent
+    return False
+
+
+def _is_bound_within_derived_table(inner: Scope, dts: Scope, col_table: str) -> bool:
+    cur: Scope | None = inner
+    prev: Scope | None = None
+    while cur is not None and cur is not dts:
+        if prev is not None and _is_bound_in_parent(prev, cur, col_table):
+            return True
+        if (
+            cur.is_derived_table
+            and cur.parent is not None
+            and col_table in cur._preceding_sources
+            and col_table not in cur.parent.semi_or_anti_join_tables
+        ):
+            return True
+        prev = cur
+        cur = cur.parent
+    return prev is not None and _is_bound_in_parent(prev, dts, col_table)
+
+
 def validate_qualify_columns(
     expression: E, sql: str | None = None, dialect: DialectType = None
 ) -> E:
@@ -568,6 +621,7 @@ def validate_qualify_columns(
                 for c in scope.external_columns
                 if not _is_valid_shadowed_outer(c, scope)
                 and not _is_valid_order_by_alias(c, scope, resolved_dialect)
+                and not _is_implicit_lateral_column(c, scope, resolved_dialect)
             ]
 
             if external_columns and not scope.is_correlated_subquery and not scope.pivots:
@@ -2606,7 +2660,7 @@ def _has_visible_source_column(
     column: exp.Column,
     scope: Scope,
     resolver: Resolver,
-    lateral_sources: dict[str, exp.Table | Scope] | None,
+    lateral_sources: t.Collection[str] | None,
 ) -> bool:
     column_name = column.name
     if lateral_sources is not None:
@@ -2650,12 +2704,34 @@ def _qualify_columns(
             column_scope_map = _build_column_scope_map(scope)
         return table_name in _get_shadowing_sources(scope, col, column_scope_map)
 
-    for column in scope.columns:
+    columns = scope.columns
+    if implicit_lateral and scope.derived_table_scopes:
+        extra_columns: list[exp.Column] = []
+        seen_col_ids = {id(c) for c in columns}
+        for dts in scope.derived_table_scopes:
+            if not dts.can_be_correlated and dts._preceding_sources:
+                for inner in dts.traverse():
+                    inner_col_index = inner.column_index
+                    for col in inner.external_columns:
+                        if id(col) not in inner_col_index or id(col) in seen_col_ids:
+                            continue
+                        col_table = col.text("catalog") or col.text("db") or col.text("table")
+                        if not col_table or (
+                            col_table in dts._preceding_sources
+                            and col_table not in scope.semi_or_anti_join_tables
+                            and not _is_bound_within_derived_table(inner, dts, col_table)
+                        ):
+                            extra_columns.append(col)
+                            seen_col_ids.add(id(col))
+        if extra_columns:
+            columns = [*columns, *extra_columns]
+
+    for column in columns:
         column_table = column.table
         column_name = column.name
 
-        is_non_lateral_derived_col = False
-        if column_table and id(column) not in scope.column_index and scope.derived_table_scopes:
+        allowed_sources: frozenset[str] | None = None
+        if id(column) not in scope.column_index and scope.derived_table_scopes:
             if derived_table_allowed is None:
                 derived_table_allowed = {}
                 for dts in scope.derived_table_scopes:
@@ -2664,9 +2740,12 @@ def _qualify_columns(
                         for col_id in inner.column_index:
                             derived_table_allowed[col_id] = allowed
             allowed_sources = derived_table_allowed.get(id(column))
-            is_non_lateral_derived_col = (
-                allowed_sources is not None and column_table not in allowed_sources
-            )
+
+        is_non_lateral_derived_col = (
+            bool(column_table)
+            and allowed_sources is not None
+            and column_table not in allowed_sources
+        )
 
         if (
             column_table
@@ -2718,7 +2797,9 @@ def _qualify_columns(
 
             if scope.pivots and not column.find_ancestor(exp.Pivot):
                 if resolver.dialect.TABLE_ALIASES_SHADOW_COLUMN_NAMES and any(
-                    pivot.alias == column_name for pivot in scope.pivots
+                    pivot.alias == column_name
+                    and (allowed_sources is None or pivot.alias in allowed_sources)
+                    for pivot in scope.pivots
                 ):
                     scope.replace(column, exp.TableColumn(this=column.this))
                     continue
@@ -2726,18 +2807,37 @@ def _qualify_columns(
                 # If the column is under the Pivot expression, we need to qualify it
                 # using the name of the pivoted source instead of the pivot's alias
                 pivot_alias = scope.pivots[-1].alias
-                if pivot_alias and _is_shadowed_in_descendant(column, pivot_alias):
-                    _mark_shadowed_outer(column, resolver.dialect)
-                else:
-                    column.set("table", exp.to_identifier(pivot_alias))
-                continue
-
-            # column_table can be a '' because bigquery unnest has no table alias
-            table = resolver.get_table(column)
+                if allowed_sources is None or pivot_alias in allowed_sources:
+                    if pivot_alias and _is_shadowed_in_descendant(column, pivot_alias):
+                        _mark_shadowed_outer(column, resolver.dialect)
+                    else:
+                        column.set("table", exp.to_identifier(pivot_alias))
+                    continue
 
             lateral_sources = udtf_column_sources.get(id(column))
-            if table and lateral_sources is not None and table.name not in lateral_sources:
-                table = None
+            restricted_sources: t.Collection[str] | None = (
+                lateral_sources if lateral_sources is not None else allowed_sources
+            )
+
+            # column_table can be a '' because bigquery unnest has no table alias
+            if allowed_sources is not None:
+                if allowed_sources:
+                    allowed_source_columns = {
+                        name: resolver.get_source_columns(name)
+                        for name in allowed_sources
+                        if name in scope.selected_sources
+                    }
+                    table = (
+                        resolver.get_table(column, source_columns=allowed_source_columns)
+                        if allowed_source_columns
+                        else None
+                    )
+                else:
+                    table = None
+            else:
+                table = resolver.get_table(column)
+                if table and lateral_sources is not None and table.name not in lateral_sources:
+                    table = None
 
             if (
                 table
@@ -2749,10 +2849,10 @@ def _qualify_columns(
             has_unknown = (
                 any(
                     not (cols := resolver.get_source_columns(name)) or "*" in cols
-                    for name in lateral_sources
+                    for name in restricted_sources
                     if name in scope.selected_sources
                 )
-                if lateral_sources is not None
+                if restricted_sources is not None
                 else resolver.has_unknown_sources
             )
 
@@ -2765,15 +2865,15 @@ def _qualify_columns(
                 raise OptimizeError(f"Cannot resolve '{column_name}' due to missing source schemas")
             elif _is_valid_order_by_alias(
                 column, scope, resolver.dialect
-            ) and _has_visible_source_column(column, scope, resolver, lateral_sources):
+            ) and _has_visible_source_column(column, scope, resolver, restricted_sources):
                 raise OptimizeError(f"Ambiguous column: {column_name}")
             elif (
                 resolver.dialect.TABLES_REFERENCEABLE_AS_COLUMNS
                 and len(column.parts) == 1
                 and not has_unknown
             ):
-                if lateral_sources is not None:
-                    table_col_sources: t.Collection[str] = lateral_sources
+                if restricted_sources is not None:
+                    table_col_sources: t.Collection[str] = restricted_sources
                 elif (join := _enclosing_join_on(column, scope)) is not None:
                     table_col_sources = resolver._get_available_source_columns(
                         join, join_group=True

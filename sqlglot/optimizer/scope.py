@@ -1308,6 +1308,7 @@ def _extend_join_targets(expressions: list[exp.Expr], joins: t.Sequence[exp.Join
 
 def _traverse_tables(scope: Scope) -> Iterator[Scope]:
     sources: dict[str, exp.Table | Scope] = {}
+    source_nodes: dict[str, exp.Expr] = {}
     semi_anti_sources: set[str] | None = None
 
     # Traverse FROMs, JOINs, and LATERALs in the order they are defined
@@ -1345,10 +1346,12 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
                 # it is pivoted, we also register the pivot's alias as a new table source.
                 source_key = source_name
                 sources[source_key] = scope.sources[table_name]
+                source_nodes[source_key] = expression
                 pivots = expression.args.get("pivots")
                 if pivots:
                     pivot_key = pivots[-1].alias
                     sources[pivot_key] = expression
+                    source_nodes[pivot_key] = expression
                     if is_semi_anti:
                         if semi_anti_sources is None:
                             semi_anti_sources = set()
@@ -1356,9 +1359,11 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             elif source_name in sources:
                 source_key = find_new_name(sources, table_name)
                 sources[source_key] = expression
+                source_nodes[source_key] = expression
             else:
                 source_key = source_name
                 sources[source_key] = expression
+                source_nodes[source_key] = expression
 
             if is_semi_anti:
                 if semi_anti_sources is None:
@@ -1390,8 +1395,15 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             scopes = scope.udtf_scopes
         elif _is_derived_table(expression):
             lateral_sources = None
-            if _is_in_right_or_full_join_rhs(expression, scope.expression):
-                preceding_sources = frozenset()
+            rhs_root = _innermost_right_or_full_join_rhs(expression, scope.expression)
+            if rhs_root is not None:
+                preceding_sources = frozenset(
+                    k
+                    for k in sources
+                    if (semi_anti_sources is None or k not in semi_anti_sources)
+                    and (src_node := source_nodes.get(k)) is not None
+                    and _is_descendant_of(src_node, rhs_root, scope.expression)
+                )
             else:
                 preceding_sources = (
                     frozenset(k for k in sources if k not in semi_anti_sources)
@@ -1435,6 +1447,7 @@ def _traverse_tables(scope: Scope) -> Iterator[Scope]:
             alias = _get_source_alias(node)
             source_key = find_new_name(sources, alias) if alias and alias in sources else alias
             sources[source_key] = child_scope
+            source_nodes[source_key] = node
             if is_semi_anti:
                 if semi_anti_sources is None:
                     semi_anti_sources = set()
@@ -1754,7 +1767,7 @@ def _enclosing_semi_join(node: exp.Expr, scope_expr: exp.Expr) -> str | None:
     return None
 
 
-def _is_in_right_or_full_join_rhs(node: exp.Expr, scope_expr: exp.Expr) -> bool:
+def _innermost_right_or_full_join_rhs(node: exp.Expr, scope_expr: exp.Expr) -> exp.Expr | None:
     cur: exp.Expr | None = node
     while cur is not None and cur is not scope_expr:
         parent = cur.parent
@@ -1763,8 +1776,17 @@ def _is_in_right_or_full_join_rhs(node: exp.Expr, scope_expr: exp.Expr) -> bool:
             and cur.arg_key == "this"
             and parent.side in ("RIGHT", "FULL")
         ):
-            return True
+            return cur
         cur = parent
+    return None
+
+
+def _is_descendant_of(node: exp.Expr, ancestor: exp.Expr, scope_expr: exp.Expr) -> bool:
+    cur: exp.Expr | None = node
+    while cur is not None and cur is not scope_expr:
+        if cur is ancestor:
+            return True
+        cur = cur.parent
     return False
 
 

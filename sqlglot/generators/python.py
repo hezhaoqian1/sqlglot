@@ -110,6 +110,65 @@ def _like_sql(self: generator.Generator, e: exp.Like | exp.ILike) -> str:
     return sql
 
 
+def _escape_sql(self: generator.Generator, e: exp.Escape) -> str:
+    this = e.this.unnest()
+    if isinstance(this, (exp.Like, exp.ILike)):
+        sql = self.func(this.key, this.this, this.expression, e.expression)
+        if this.args.get("negate"):
+            sql = f"NOT({sql})"
+        return sql
+    return _rename(self, e)
+
+
+def _is_sql(self: generator.Generator, e: exp.Is) -> str:
+    if isinstance(e.expression, exp.Null):
+        if isinstance(e.this, exp.Literal):
+            return self.binary(e, "!=" if e.args.get("negate") else "==")
+        return self.binary(e, "is not" if e.args.get("negate") else "is")
+
+    sql = self.func("ISBOOL", e.this, e.expression)
+    if e.args.get("negate"):
+        sql = f"NOT({sql})"
+    return sql
+
+
+def _coalesce_sql(self: generator.Generator, e: exp.Coalesce) -> str:
+    args = [arg for arg in (e.this, *e.expressions) if arg is not None]
+    lambdas = ", ".join(f"lambda: {self.sql(arg)}" for arg in args)
+    return f"COALESCE({lambdas})"
+
+
+def _if_sql(self: generator.Generator, e: exp.If) -> str:
+    false_sql = self.sql(e, "false") or "None"
+    return f"IF({self.sql(e, 'this')}, lambda: {self.sql(e, 'true')}, lambda: {false_sql})"
+
+
+def _filter_sql(self: generator.Generator, e: exp.Filter) -> str:
+    agg = e.this.unnest()
+    where = e.expression
+    if not isinstance(agg, exp.AggFunc) or not isinstance(where, exp.Where):
+        return _rename(self, e)
+
+    cond_sql = self.sql(where, "this")
+    target = agg.this
+    if isinstance(target, exp.Distinct):
+        if len(target.expressions) == 1:
+            arg_sql = f"DISTINCT(FILTERAGG({self.sql(target.expressions[0])}, {cond_sql}))"
+        else:
+            filtered = ", ".join(
+                f"FILTERAGG({self.sql(expr)}, {cond_sql})" for expr in target.expressions
+            )
+            arg_sql = f"DISTINCT(ZIPNOTNULL({filtered}))"
+    elif target is not None:
+        arg_sql = f"FILTERAGG({self.sql(target)}, {cond_sql})"
+    else:
+        arg_sql = f"FILTERAGG(None, {cond_sql})"
+
+    extra = [self.sql(arg) for arg in agg.expressions]
+    args = ", ".join([arg_sql, *extra])
+    return f"{agg.key.upper()}({args})"
+
+
 def _div_sql(self: generator.Generator, e: exp.Div) -> str:
     denominator = self.sql(e, "expression")
 
@@ -137,9 +196,9 @@ def _distinct_sql(self, e: exp.Distinct) -> str:
     this = self.expressions(e, flat=True)
 
     if len(e.expressions) == 1:
-        return f"set({this})"
+        return f"DISTINCT({this})"
 
-    return f"set(ZIPNOTNULL({this}))"
+    return f"DISTINCT(ZIPNOTNULL({this}))"
 
 
 class PythonGenerator(generator.Generator):
@@ -157,6 +216,7 @@ class PythonGenerator(generator.Generator):
             f"CAST({self.sql(e.this)}, exp.DType."
             f"{e.to.this.name if isinstance(e.to.this, exp.DType) else exp.DType.USERDEFINED.name})"
         ),
+        exp.Coalesce: _coalesce_sql,
         exp.Column: lambda self, e: f"scope[{self.sql(e, 'table') or None}][{self.sql(e.this)}]",
         exp.Concat: lambda self, e: self.func(
             "SAFECONCAT" if e.args.get("safe") else "CONCAT", *e.expressions
@@ -165,15 +225,14 @@ class PythonGenerator(generator.Generator):
         exp.Distinct: _distinct_sql,
         exp.Div: _div_sql,
         exp.DPipe: _dpipe_sql,
+        exp.Escape: _escape_sql,
         exp.Extract: lambda self, e: f"EXTRACT('{e.name.lower()}', {self.sql(e, 'expression')})",
+        exp.Filter: _filter_sql,
+        exp.If: _if_sql,
         exp.ILike: _like_sql,
         exp.In: lambda self, e: self.func("IN", e.this, *e.expressions),
         exp.Interval: lambda self, e: f"INTERVAL({self.sql(e.this)}, '{self.sql(e.unit)}')",
-        exp.Is: lambda self, e: (
-            self.binary(e, "!=" if e.args.get("negate") else "==")
-            if isinstance(e.this, exp.Literal)
-            else self.binary(e, "is not" if e.args.get("negate") else "is")
-        ),
+        exp.Is: _is_sql,
         exp.JSONExtract: lambda self, e: self.func(e.key, e.this, e.expression, *e.expressions),
         exp.JSONPath: lambda self, e: f"[{','.join(self.sql(p) for p in e.expressions[1:])}]",
         exp.JSONPathKey: lambda self, e: f"'{self.sql(e.this)}'",

@@ -61,10 +61,14 @@ def execute(
             assert table is not None
 
             for column in table.columns:
-                value = table[0][column]
-                column_type = (
-                    annotate_types(exp.convert(value), dialect=dialect).type or type(value).__name__
-                )
+                if table.rows:
+                    value = table[0][column]
+                    column_type: t.Any = (
+                        annotate_types(exp.convert(value), dialect=dialect).type
+                        or type(value).__name__
+                    )
+                else:
+                    column_type = exp.DataType.build("UNKNOWN")
                 nested_set(schema, [*keys, column], column_type)
 
     schema = ensure_schema(schema, dialect=dialect)

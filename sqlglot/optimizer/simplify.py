@@ -284,10 +284,20 @@ def propagate_constants(expression, root=True, dialect: DialectType = None):
                     and not (isinstance(parent, exp.Is) and isinstance(parent.expression, exp.Null))
                     and not (isinstance(parent, exp.Lambda) and column.arg_key == "expressions")
                     and not is_lambda_param(column, expression)
+                    and not _is_in_agg_or_window(column, expression)
                 ):
                     column.replace(entry[1].copy())
 
     return expression
+
+
+def _is_in_agg_or_window(node: exp.Expr, root: exp.Expr) -> bool:
+    cur = node.parent
+    while cur is not None and cur is not root:
+        if isinstance(cur, (exp.Window, exp.AggFunc, exp.Filter, exp.WithinGroup)):
+            return True
+        cur = cur.parent
+    return False
 
 
 def _is_number(expression: exp.Expr) -> bool:
@@ -381,6 +391,20 @@ _CONNECTOR_NEEDS_PARENS_PARENTS = (
     exp.Bracket,
     exp.AtTimeZone,
     exp.FromTimeZone,
+)
+
+_DPIPE_NON_STRING_LITERALS = (
+    exp.Array,
+    exp.BitString,
+    exp.ByteString,
+    exp.HexString,
+)
+
+_DPIPE_STRING_CONCAT_TYPES: tuple[exp.DType, ...] = tuple(
+    exp.DataType.TEXT_TYPES
+    | (exp.DataType.NUMERIC_TYPES - {exp.DType.BIT})
+    | exp.DataType.TEMPORAL_TYPES
+    | {exp.DType.BOOLEAN, exp.DType.UNKNOWN, exp.DType.NULL}
 )
 
 _SET_RETURNING_FUNCS = (
@@ -1810,6 +1834,8 @@ class Simplifier:
             and (is_null(a) or is_null(b))
             and not _starts_with_subquery_predicate(a)
             and not _starts_with_subquery_predicate(b)
+            and not _has_row_cardinality_func(a)
+            and not _has_row_cardinality_func(b)
             and isinstance(expression.parent, exp.If)
             and expression.arg_key == "this"
         ):
@@ -2033,8 +2059,11 @@ class Simplifier:
         elif isinstance(expression, exp.DPipe):
             expressions = list(expression.flatten(unnest=False))
             if any(
-                isinstance(unwrapped := e.unnest(), exp.Array)
-                or ((dtype := unwrapped.type) is not None and dtype.is_type(exp.DType.ARRAY))
+                isinstance(unwrapped := e.unnest(), _DPIPE_NON_STRING_LITERALS)
+                or (
+                    (dtype := unwrapped.type) is not None
+                    and not dtype.is_type(*_DPIPE_STRING_CONCAT_TYPES)
+                )
                 for e in expressions
             ):
                 return expression
