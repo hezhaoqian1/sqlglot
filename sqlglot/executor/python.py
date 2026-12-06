@@ -289,6 +289,9 @@ class PythonExecutor:
                 target.replace(replacement)
 
     def _compile_subquery(self, subquery):
+        planner.check_subquery_modifiers(
+            subquery if isinstance(subquery, exp.Subquery) else subquery.this
+        )
         query = subquery.this.unnest()
         wrapper_scope = build_scope(exp.select(query.copy().subquery()))
         sub_scope = (

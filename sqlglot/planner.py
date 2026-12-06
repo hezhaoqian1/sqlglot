@@ -5,6 +5,7 @@ import math
 import typing as t
 
 from sqlglot import alias, exp
+from sqlglot.errors import ExecuteError
 from sqlglot.helper import name_sequence
 from sqlglot.optimizer.eliminate_joins import join_condition
 from sqlglot.optimizer.scope import build_scope, find_all_in_scope, walk_in_scope
@@ -56,6 +57,27 @@ def _find_aggregate_roots(expression: exp.Expr) -> list[exp.Expr]:
                 roots.append(root)
 
     return roots
+
+
+def check_subquery_modifiers(expression: exp.Expr | None) -> None:
+    cur = expression
+    while isinstance(cur, exp.Subquery):
+        if cur.args.get("sample"):
+            raise ExecuteError("TABLESAMPLE is not supported")
+        if any(
+            cur.args.get(k)
+            for k in ("limit", "offset", "order", "with_", "qualify", "where", "group", "having")
+        ):
+            raise ExecuteError(f"Unsupported subquery modifier: {cur.sql()}")
+        cur = cur.this
+
+
+def _parse_non_negative_int(expression: exp.Expr | None, message: str) -> int:
+    if isinstance(expression, exp.Literal) and expression.is_int:
+        value = int(expression.to_py())
+        if value >= 0:
+            return value
+    raise ExecuteError(message)
 
 
 class Plan:
@@ -143,7 +165,12 @@ class Step:
             A Step DAG corresponding to `expression`.
         """
         ctes = ctes or {}
+        check_subquery_modifiers(expression)
         expression = expression.unnest()
+        if expression.args.get("qualify"):
+            raise ExecuteError("QUALIFY is not supported")
+        if expression.args.get("sample"):
+            raise ExecuteError("TABLESAMPLE is not supported")
         with_: exp.With | None = expression.args.get("with_")
 
         # CTEs break the mold of scope and introduce themselves to all in the context.
@@ -376,7 +403,12 @@ class Step:
 
         # Plan DISTINCT before ORDER BY, since Aggregate sorts by its own group key
         distinct_output_exprs: dict[str, exp.Expr] = {}
-        if isinstance(expression, exp.Select) and expression.args.get("distinct"):
+        distinct_arg = (
+            expression.args.get("distinct") if isinstance(expression, exp.Select) else None
+        )
+        if isinstance(distinct_arg, exp.Distinct) and distinct_arg.args.get("on"):
+            raise ExecuteError("DISTINCT ON is not supported")
+        if distinct_arg:
             distinct = Aggregate()
             distinct.source = step.name
             distinct.name = step.name
@@ -480,15 +512,43 @@ class Step:
 
         step.projections = projections
 
-        limit: exp.Limit | None = expression.args.get("limit")
+        limit: exp.Limit | exp.Fetch | None = expression.args.get("limit")
 
-        if limit is not None and not limit.is_limit_all:
-            step.limit = int(limit.text("expression"))
+        if isinstance(limit, exp.Fetch):
+            limit_options = limit.args.get("limit_options")
+            if isinstance(limit_options, exp.LimitOptions) and (
+                limit_options.args.get("percent") or limit_options.args.get("with_ties")
+            ):
+                raise ExecuteError("FETCH PERCENT / WITH TIES is not supported")
+            step.limit = _parse_non_negative_int(
+                limit.args.get("count"), f"Unsupported FETCH count: {limit.sql()}"
+            )
+        elif isinstance(limit, exp.Limit):
+            limit_options = limit.args.get("limit_options")
+            if (
+                limit.args.get("expressions")
+                or limit.args.get("offset")
+                or (
+                    isinstance(limit_options, exp.LimitOptions)
+                    and (limit_options.args.get("percent") or limit_options.args.get("with_ties"))
+                )
+            ):
+                raise ExecuteError(f"Unsupported LIMIT modifier: {limit.sql()}")
+            if not limit.is_limit_all:
+                step.limit = _parse_non_negative_int(
+                    limit.expression, f"Unsupported LIMIT expression: {limit.sql()}"
+                )
+        elif limit is not None:
+            raise ExecuteError(f"Unsupported LIMIT clause: {limit.sql()}")
 
         offset: exp.Offset | None = expression.args.get("offset")
 
         if offset is not None:
-            step.offset = int(offset.text("expression"))
+            if offset.args.get("expressions"):
+                raise ExecuteError(f"Unsupported OFFSET modifier: {offset.sql()}")
+            step.offset = _parse_non_negative_int(
+                offset.expression, f"Unsupported OFFSET expression: {offset.sql()}"
+            )
 
         return step
 
@@ -559,10 +619,13 @@ class Step:
 class Scan(Step):
     @classmethod
     def from_expression(cls, expression: exp.Expr, ctes: dict[str, Step] | None = None) -> Step:
+        if expression.args.get("sample"):
+            raise ExecuteError("TABLESAMPLE is not supported")
         table: exp.Expr = expression
         alias_ = expression.alias_or_name
 
         if isinstance(expression, exp.Subquery):
+            check_subquery_modifiers(expression)
             table = expression.this
             step = Step.from_expression(table, ctes)
             step.name = alias_
@@ -590,6 +653,8 @@ class Join(Step):
         step = Join()
 
         for join in joins:
+            if join.method == "POSITIONAL":
+                raise ExecuteError("POSITIONAL JOIN is not supported")
             source_key, join_key, condition = join_condition(join)
             step.joins[join.alias_or_name] = {
                 "side": join.side,
@@ -692,6 +757,13 @@ class SetOperation(Step):
         cls, expression: exp.Expr, ctes: dict[str, Step] | None = None
     ) -> SetOperation:
         assert isinstance(expression, exp.SetOperation)
+        if (
+            expression.args.get("by_name")
+            or expression.args.get("on")
+            or expression.args.get("side")
+            or expression.args.get("kind")
+        ):
+            raise ExecuteError("Set operation BY NAME / modifiers are not supported")
 
         left = Step.from_expression(expression.left, ctes)
         # SELECT 1 UNION SELECT 2  <-- these subqueries don't have names
