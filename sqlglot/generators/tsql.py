@@ -6,6 +6,7 @@ from functools import reduce
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     any_value_to_max_sql,
+    build_logical_agg_max_min,
     date_arith_binary_sql,
     date_delta_sql,
     datestrtodate_sql,
@@ -1194,11 +1195,17 @@ class TSQLGenerator(generator.Generator):
             )
             or (
                 isinstance(parent, exp.If)
-                and node is parent.this
+                and (node is parent.this or node.arg_key == "this")
                 and not (isinstance(parent.parent, exp.Case) and parent.parent.this is not None)
             )
-            or (isinstance(parent, (exp.Join, exp.Merge)) and node is parent.args.get("on"))
-            or (isinstance(parent, exp.When) and node is parent.args.get("condition"))
+            or (
+                isinstance(parent, (exp.Join, exp.Merge))
+                and (node is parent.args.get("on") or node.arg_key == "on")
+            )
+            or (
+                isinstance(parent, exp.When)
+                and (node is parent.args.get("condition") or node.arg_key == "condition")
+            )
         )
 
     def _non_special_float_predicate_sql(self, expression: exp.IsNan | exp.IsInf) -> str:
@@ -1267,6 +1274,61 @@ class TSQLGenerator(generator.Generator):
 
     def boolor_sql(self, expression: exp.Boolor) -> str:
         return self._bool_func_sql(expression)
+
+    def _wrap_tsql_bool_expr(self, context_node: exp.Expr, expr: exp.Expr) -> str:
+        if self._is_boolean_predicate_context(context_node):
+            return self.sql(
+                self._wrap_predicate(
+                    context_node,
+                    exp.EQ(this=expr, expression=exp.Literal.number(1)),
+                )
+            )
+        return self.sql(exp.cast(expr, exp.DType.BOOLEAN))
+
+    def _logical_agg_sql(self, expression: exp.LogicalOr | exp.LogicalAnd) -> str:
+        context_node: exp.Expr = expression
+        while (
+            isinstance(context_node.parent, (exp.Filter, exp.IgnoreNulls))
+            and context_node.arg_key == "this"
+        ):
+            context_node = context_node.parent
+        agg_expr = transforms.ensure_bools(build_logical_agg_max_min(expression, case_when=True))
+        return self._wrap_tsql_bool_expr(context_node, agg_expr)
+
+    def logicalor_sql(self, expression: exp.LogicalOr) -> str:
+        return self._logical_agg_sql(expression)
+
+    def logicaland_sql(self, expression: exp.LogicalAnd) -> str:
+        return self._logical_agg_sql(expression)
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        inner: exp.Expr | None = expression.this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if isinstance(inner, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(expression.this)
+        return super().ignorenulls_sql(expression)
+
+    def window_sql(self, expression: exp.Window) -> str:
+        this = expression.this
+        filter_cond: exp.Expr | None = None
+        while isinstance(this, (exp.Filter, exp.IgnoreNulls)):
+            if isinstance(this, exp.Filter) and isinstance(this.expression, exp.Where):
+                if filter_cond is None:
+                    filter_cond = this.expression.this
+                else:
+                    filter_cond = exp.and_(filter_cond, this.expression.this)
+            this = this.this
+
+        if isinstance(this, (exp.LogicalOr, exp.LogicalAnd)) and expression.text("over") != "KEEP":
+            agg_expr = transforms.ensure_bools(
+                build_logical_agg_max_min(this, case_when=True, filter_cond=filter_cond)
+            )
+            win_copy = expression.copy()
+            win_copy.set("this", agg_expr)
+            return self._wrap_tsql_bool_expr(expression, win_copy)
+
+        return super().window_sql(expression)
 
     def getbit_sql(self, expression: exp.Getbit) -> str:
         if expression.args.get("zero_is_msb"):
