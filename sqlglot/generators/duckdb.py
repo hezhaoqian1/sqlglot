@@ -1148,9 +1148,26 @@ def _cast_to_varchar(arg: exp.Expr | None) -> exp.Expr | None:
 
 
 def _cast_to_boolean(arg: exp.Expr | None) -> exp.Expr | None:
-    if arg and not arg.is_type(exp.DType.BOOLEAN):
-        return exp.cast(arg, exp.DType.BOOLEAN)
-    return arg
+    if arg is None:
+        return None
+    if isinstance(arg, exp.IgnoreNulls):
+        return _cast_to_boolean(arg.this)
+    if isinstance(arg, exp.Order):
+        inner = _cast_to_boolean(arg.this)
+        if inner is None:
+            return None
+        return exp.Order(this=inner, expressions=[e.copy() for e in arg.expressions])
+    if isinstance(arg, exp.Distinct):
+        exprs = [casted for e in arg.expressions if (casted := _cast_to_boolean(e)) is not None]
+        if not exprs:
+            return None
+        return exp.Distinct(expressions=exprs)
+    unwrapped = arg.unnest()
+    if isinstance(unwrapped, exp.IgnoreNulls):
+        return _cast_to_boolean(unwrapped.this)
+    if not arg.is_type(exp.DType.BOOLEAN):
+        return exp.cast(arg.copy(), exp.DType.BOOLEAN)
+    return arg.copy()
 
 
 def _is_binary(arg: exp.Expr) -> bool:

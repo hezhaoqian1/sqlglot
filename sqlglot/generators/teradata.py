@@ -7,6 +7,7 @@ from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     count_if_to_count,
     date_trunc_to_trunc_sql,
+    logical_agg_to_max_min,
     max_or_greatest,
     min_or_least,
     rename_func,
@@ -88,6 +89,8 @@ class TeradataGenerator(generator.Generator):
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
         exp.CountIf: count_if_to_count,
+        exp.LogicalOr: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
+        exp.LogicalAnd: lambda self, e: logical_agg_to_max_min(self, e, case_when=True),
         exp.Max: max_or_greatest,
         exp.Min: min_or_least,
         exp.Pow: lambda self, e: self.binary(e, "**"),
@@ -109,6 +112,11 @@ class TeradataGenerator(generator.Generator):
         exp.DateSub: _date_add_sql("-"),
         exp.Quarter: lambda self, e: self.sql(exp.Extract(this="QUARTER", expression=e.this)),
     }
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        if isinstance(expression.this, (exp.LogicalOr, exp.LogicalAnd)):
+            return self.sql(expression.this)
+        return super().ignorenulls_sql(expression)
 
     def hexstring_sql(
         self, expression: exp.HexString, binary_function_repr: str | None = None
