@@ -362,19 +362,15 @@ class TestSingleStore(Validator):
             "SELECT COUNT(IF(age > 18, 1, NULL)) FROM `users`",
             read={"": "SELECT COUNT_IF(age > 18) FROM users"},
         )
+        self.validate_identity("SELECT MAX(ABS(age > 18)) FROM `users`")
         self.validate_all(
-            "SELECT MAX(ABS(age > 18)) FROM `users`",
-            read={
-                "singlestore": "SELECT MAX(ABS(age > 18)) FROM `users`",
-                "": "SELECT LOGICAL_OR(age > 18) FROM users",
-            },
+            "SELECT MAX(age > 18) FROM `users`",
+            read={"": "SELECT LOGICAL_OR(age > 18) FROM users"},
         )
+        self.validate_identity("SELECT MIN(ABS(age > 18)) FROM `users`")
         self.validate_all(
-            "SELECT MIN(ABS(age > 18)) FROM `users`",
-            read={
-                "singlestore": "SELECT MIN(ABS(age > 18)) FROM `users`",
-                "": "SELECT LOGICAL_AND(age > 18) FROM users",
-            },
+            "SELECT MIN(age > 18) FROM `users`",
+            read={"": "SELECT LOGICAL_AND(age > 18) FROM users"},
         )
         self.validate_identity(
             "SELECT `class`, student_id, test1, APPROX_PERCENTILE(test1, 0.3) OVER (PARTITION BY `class`) AS percentile FROM test_scores"
