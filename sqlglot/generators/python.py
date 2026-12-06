@@ -143,6 +143,32 @@ def _if_sql(self: generator.Generator, e: exp.If) -> str:
     return f"IF({self.sql(e, 'this')}, lambda: {self.sql(e, 'true')}, lambda: {false_sql})"
 
 
+def _filter_sql(self: generator.Generator, e: exp.Filter) -> str:
+    agg = e.this.unnest()
+    where = e.expression
+    if not isinstance(agg, exp.AggFunc) or not isinstance(where, exp.Where):
+        return _rename(self, e)
+
+    cond_sql = self.sql(where, "this")
+    target = agg.this
+    if isinstance(target, exp.Distinct):
+        if len(target.expressions) == 1:
+            arg_sql = f"DISTINCT(FILTERAGG({self.sql(target.expressions[0])}, {cond_sql}))"
+        else:
+            filtered = ", ".join(
+                f"FILTERAGG({self.sql(expr)}, {cond_sql})" for expr in target.expressions
+            )
+            arg_sql = f"DISTINCT(ZIPNOTNULL({filtered}))"
+    elif target is not None:
+        arg_sql = f"FILTERAGG({self.sql(target)}, {cond_sql})"
+    else:
+        arg_sql = f"FILTERAGG(None, {cond_sql})"
+
+    extra = [self.sql(arg) for arg in agg.expressions]
+    args = ", ".join([arg_sql, *extra])
+    return f"{agg.key.upper()}({args})"
+
+
 def _div_sql(self: generator.Generator, e: exp.Div) -> str:
     denominator = self.sql(e, "expression")
 
@@ -170,9 +196,9 @@ def _distinct_sql(self, e: exp.Distinct) -> str:
     this = self.expressions(e, flat=True)
 
     if len(e.expressions) == 1:
-        return f"set({this})"
+        return f"DISTINCT({this})"
 
-    return f"set(ZIPNOTNULL({this}))"
+    return f"DISTINCT(ZIPNOTNULL({this}))"
 
 
 class PythonGenerator(generator.Generator):
@@ -201,6 +227,7 @@ class PythonGenerator(generator.Generator):
         exp.DPipe: _dpipe_sql,
         exp.Escape: _escape_sql,
         exp.Extract: lambda self, e: f"EXTRACT('{e.name.lower()}', {self.sql(e, 'expression')})",
+        exp.Filter: _filter_sql,
         exp.If: _if_sql,
         exp.ILike: _like_sql,
         exp.In: lambda self, e: self.func("IN", e.this, *e.expressions),

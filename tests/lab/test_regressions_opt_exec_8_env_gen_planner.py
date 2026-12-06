@@ -11,7 +11,7 @@ import sqlglot
 from sqlglot import planner
 from sqlglot.errors import ExecuteError
 from sqlglot.executor import execute
-from sqlglot.executor.env import null_safe_eq
+from sqlglot.executor.env import ENV, null_safe_eq
 from sqlglot.executor.python import PythonExecutor
 from sqlglot.executor.table import Table
 
@@ -327,6 +327,75 @@ class TestOptExec8EnvGenPlanner(unittest.TestCase):
         res = PythonExecutor(env={"TICK": tick}).execute(plan).rows
         self.assertEqual(res, [(42,)])
         self.assertEqual(calls, ["a", "b"])
+
+    def test_6_aggregate_filter_where(self) -> None:
+        for sql in (
+            "SELECT COUNT(*) FILTER (WHERE a = 1) AS c, SUM(b) FILTER (WHERE id <= 3) AS s FROM t",
+            "SELECT a, COUNT(*) FILTER (WHERE b IS NOT NULL) AS c FROM t GROUP BY a ORDER BY a NULLS LAST",
+            "SELECT COUNT(DISTINCT a) FILTER (WHERE id <= 4) AS c FROM t",
+            "SELECT COUNT(*) FILTER (WHERE id > 99) AS c, "
+            "COUNT(n) FILTER (WHERE id > 99) AS cn, "
+            "SUM(n) FILTER (WHERE id > 99) AS s, "
+            "MIN(n) FILTER (WHERE id > 99) AS mn, "
+            "AVG(n) FILTER (WHERE id > 99) AS av FROM b",
+            "SELECT COUNT(*) FILTER (WHERE flag) AS c, SUM(id) FILTER (WHERE flag) AS s FROM b",
+            "SELECT COUNT(*) FILTER (WHERE a = 1) + 1 AS c1, "
+            "SUM(b) FILTER (WHERE a = 1) + SUM(b) FILTER (WHERE a = 0) AS s_sum FROM t",
+            "SELECT a, COUNT(*) FILTER (WHERE b IS NOT NULL) AS c FROM t "
+            "GROUP BY a HAVING COUNT(*) FILTER (WHERE b IS NOT NULL) > 0 "
+            "ORDER BY COUNT(*) FILTER (WHERE b IS NOT NULL) DESC, a NULLS LAST",
+            "SELECT COUNT(*) FILTER (WHERE FALSE) AS cf, SUM(b) FILTER (WHERE FALSE) AS sf, "
+            "COUNT(*) FILTER (WHERE NULL) AS cn, SUM(b) FILTER (WHERE NULL) AS sn FROM t",
+            "SELECT a, COUNT() FILTER (WHERE b IS NOT NULL) AS c FROM t GROUP BY a ORDER BY a NULLS LAST",
+            "SELECT t.a, SUM(b.n) FILTER (WHERE b.flag) AS s, COUNT(*) FILTER (WHERE b.flag) AS c "
+            "FROM t JOIN b ON t.id = b.id GROUP BY t.a ORDER BY t.a NULLS LAST",
+            "SELECT SUM(10 / n) FILTER (WHERE n != 0) AS s1, "
+            "SUM(10 / n) FILTER (WHERE flag) AS s2, "
+            "COUNT(DISTINCT 10 / n) FILTER (WHERE n != 0) AS cd, "
+            "ARRAY_AGG(10 / n) FILTER (WHERE n != 0) AS arr FROM b",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_matches_duckdb(sql)
+
+        # SQL:2003 / PostgreSQL semantics: FILTER skips evaluating operand on filtered-out rows
+        self.assertEqual(
+            execute(
+                "SELECT COUNT(CAST(s AS INT)) FILTER (WHERE FALSE) AS c FROM t",
+                schema=self.schema,
+                tables=self.tables,
+            ).rows,
+            [(0,)],
+        )
+
+        # Empty table with FILTER (WHERE ...) returns COUNT -> 0, SUM/MIN/MAX/AVG -> None
+        empty_filter = execute(
+            "SELECT COUNT(*) FILTER (WHERE a = 1) AS c, SUM(a) FILTER (WHERE a = 1) AS s FROM empty_t",
+            tables={"empty_t": Table(["id", "a"], [])},
+        ).rows
+        self.assertEqual(empty_filter, [(0, None)])
+
+    def test_7_min_max_count_distinct_nan_and_unhashable(self) -> None:
+        for sql in (
+            "SELECT COUNT(DISTINCT arr) AS c FROM ta",
+            "SELECT COUNT(DISTINCT st) AS c FROM ta",
+            "SELECT COUNT(DISTINCT arr) AS cd FROM b",
+            "SELECT MIN(d) AS mn, MAX(d) AS mx, COUNT(DISTINCT d) AS cd FROM t",
+            "SELECT MIN(d) AS mn, MAX(d) AS mx, COUNT(DISTINCT d) AS cd FROM b",
+            "SELECT MIN(arr) AS mn, MAX(arr) AS mx FROM ta",
+            "SELECT MIN(st) AS mn, MAX(st) AS mx FROM b",
+            "SELECT MIN(arr) AS mn, MAX(arr) AS mx FROM b",
+            "SELECT SUM(DISTINCT a) AS sd, AVG(DISTINCT a) AS ad FROM t",
+            "SELECT MIN(x) AS mn, MAX(x) AS mx, COUNT(DISTINCT x) AS cd "
+            "FROM (SELECT CAST('NaN' AS DOUBLE) AS x UNION ALL SELECT CAST('NaN' AS DOUBLE) AS x) AS q",
+            "SELECT MIN(x) AS mn, MAX(x) AS mx "
+            "FROM (SELECT CAST('inf' AS DOUBLE) AS x UNION ALL SELECT CAST('NaN' AS DOUBLE) AS x) AS q",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_matches_duckdb(sql)
+
+        # Hashable tuples containing NaN must also deduplicate in ARRAY_UNIQUE_AGG
+        unique_tuples = ENV["ARRAYUNIQUEAGG"]([(1, float("nan")), (1, float("nan")), (2, 1.0)])
+        self.assertEqual(_normalize_value(unique_tuples), [(1, ("__NAN__",)), (2, 1.0)])
 
     def test_8_empty_table_schema_inference(self) -> None:
         # Empty Table instance with column metadata and NO explicit schema must not raise IndexError

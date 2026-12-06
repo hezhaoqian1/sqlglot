@@ -114,6 +114,23 @@ def distinct_key(value: t.Any) -> t.Any:
     return value
 
 
+def sql_distinct(values: t.Iterable[t.Any]) -> list[t.Any]:
+    seen: set[t.Any] = set()
+    result: list[t.Any] = []
+    for value in values:
+        key = distinct_key(value)
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+    return result
+
+
+def filter_agg(values: t.Iterable[t.Any] | None, mask: t.Iterable[t.Any]) -> t.Iterator[t.Any]:
+    if values is None:
+        return (1 for keep in mask if keep)
+    return (v for v, keep in zip(values, mask) if keep)
+
+
 def sql_not(value):
     return None if value is None else not bool(value)
 
@@ -357,14 +374,8 @@ def sortable(value: t.Any) -> t.Any:
         return (1,)
     if isinstance(value, _OrderedKey):
         return value
-    if isinstance(value, float):
-        if math.isnan(value):
-            return (0, 1)
-        return (0, 0, value)
-    if isinstance(value, Decimal):
-        if value.is_nan():
-            return (0, 1)
-        return (0, 0, value)
+    if _is_nan(value):
+        return (0, 1)
     if isinstance(value, (list, tuple)):
         return (0, 0, tuple(sortable(item) for item in value))
     if isinstance(value, dict):
@@ -669,12 +680,14 @@ ENV = {
     "AND": sql_and,
     # aggs
     "ARRAYAGG": list,
-    "ARRAYUNIQUEAGG": filter_nulls(lambda acc: list(set(acc))),
+    "ARRAYUNIQUEAGG": filter_nulls(sql_distinct),
     "AVG": filter_nulls(statistics.fmean if PYTHON_VERSION >= (3, 8) else statistics.mean),  # type: ignore
     "COUNT": filter_nulls(lambda acc: sum(1 for _ in acc), False),
+    "DISTINCT": sql_distinct,
+    "FILTERAGG": filter_agg,
     "FIRST": lambda acc: next(iter(acc), None),
-    "MAX": filter_nulls(max),
-    "MIN": filter_nulls(min),
+    "MAX": filter_nulls(lambda acc: max(acc, key=sortable)),
+    "MIN": filter_nulls(lambda acc: min(acc, key=sortable)),
     "SUM": filter_nulls(sum),
     # scalar functions
     "ABS": null_if_any(lambda this: abs(this)),
