@@ -233,6 +233,7 @@ class MySQLParser(parser.Parser):
         "WEEK": lambda args: exp.Week(
             this=exp.TsOrDsToDate(this=arg) if (arg := seq_get(args, 0)) else None,
             mode=seq_get(args, 1),
+            default_mode_zero=True if len(args) == 1 else None,
         ),
         "WEEKDAY": _build_ts_or_ds_to_date(exp.DayOfWeekIso, zero_based=True),
         "WEEKOFYEAR": _build_ts_or_ds_to_date(exp.WeekOfYear),

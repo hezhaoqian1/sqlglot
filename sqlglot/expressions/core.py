@@ -1833,8 +1833,8 @@ class Expression(Expr):
 
         # A repeated operator can chain on the left, but SQL may reject chained predicates.
         if not isinstance(left, klass) or isinstance(left, Predicate):
-            left = _wrap(left, Binary)
-        return klass(this=left, expression=_wrap(right, Binary))
+            left = _wrap(left, (Binary, Between, In))
+        return klass(this=left, expression=_wrap(right, (Binary, Between, In)))
 
     def __getitem__(self, other: ExpOrStr | tuple[ExpOrStr, ...]) -> Bracket:
         return Bracket(
@@ -3283,14 +3283,14 @@ def _combine(
 
 
 @t.overload
-def _wrap(expression: None, kind: Type[Expr]) -> None: ...
+def _wrap(expression: None, kind: Type[Expr] | tuple[Type[Expr], ...]) -> None: ...
 
 
 @t.overload
-def _wrap(expression: E, kind: Type[Expr]) -> E | Paren: ...
+def _wrap(expression: E, kind: Type[Expr] | tuple[Type[Expr], ...]) -> E | Paren: ...
 
 
-def _wrap(expression: E | None, kind: Type[Expr]) -> E | None | Paren:
+def _wrap(expression: E | None, kind: Type[Expr] | tuple[Type[Expr], ...]) -> E | None | Paren:
     return Paren(this=expression) if isinstance(expression, kind) else expression
 
 

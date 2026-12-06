@@ -3440,11 +3440,50 @@ class DuckDBGenerator(generator.Generator):
         return self.func("WEEKOFYEAR", _implicit_datetime_cast(expression.this))
 
     def week_sql(self, expression: exp.Week) -> str:
-        return self.func(
-            "WEEK",
-            _implicit_datetime_cast(expression.this),
-            expression.args.get("mode"),
-        )
+        arg = _implicit_datetime_cast(expression.this)
+        mode = expression.args.get("mode")
+        if arg is None:
+            return self.func("WEEK", arg, mode)
+
+        mode_val: int | None
+        if mode is not None:
+            if not mode.is_int:
+                self.unsupported(f"DuckDB WEEK does not support mode {self.sql(mode)}.")
+                return self.func("WEEK", arg, mode)
+            mode_val = int(mode.to_py())
+        elif expression.args.get("default_mode_zero"):
+            mode_val = 0
+        else:
+            return self.func("WEEK", arg)
+
+        if mode_val == 0:
+            return self.sql(
+                exp.cast(exp.func("STRFTIME", arg.copy(), exp.Literal.string("%U")), exp.DType.INT)
+            )
+        if mode_val == 1:
+            woy = exp.func("WEEKOFYEAR", arg.copy())
+            month = exp.Extract(this=exp.var("MONTH"), expression=arg.copy())
+            case: exp.Expr = (
+                exp.case()
+                .when(exp.and_(month.eq(1), woy.copy() >= 52), exp.Literal.number(0))
+                .when(exp.and_(month.copy().eq(12), woy.copy().eq(1)), exp.Literal.number(53))
+                .else_(woy)
+            )
+            if (
+                isinstance(expression.parent, (exp.Dot, exp.Bracket))
+                and expression.parent.this is expression
+            ):
+                case = exp.paren(case, copy=False)
+            return self.sql(case)
+        if mode_val == 3:
+            return self.func("WEEKOFYEAR", arg)
+        if mode_val == 5:
+            return self.sql(
+                exp.cast(exp.func("STRFTIME", arg.copy(), exp.Literal.string("%W")), exp.DType.INT)
+            )
+
+        self.unsupported(f"DuckDB WEEK does not support mode {mode_val}.")
+        return self.func("WEEK", arg, mode)
 
     def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
         return self.func(
@@ -4939,45 +4978,47 @@ class DuckDBGenerator(generator.Generator):
 
     def arraytostring_sql(self, expression: exp.ArrayToString) -> str:
         null = expression.args.get("null")
+        this = expression.this
+        sep = expression.expression
 
-        if expression.args.get("null_is_empty"):
+        if expression.args.get("null_is_empty") and this is not None:
             x = exp.to_identifier("x")
             list_transform = exp.Transform(
-                this=expression.this.copy(),
+                this=this.copy(),
                 expression=exp.Lambda(
                     this=exp.Coalesce(
                         this=exp.cast(x, "TEXT"), expressions=[exp.Literal.string("")]
                     ),
-                    expressions=[x],
+                    expressions=[x.copy()],
                 ),
             )
             array_to_string = exp.ArrayToString(
-                this=list_transform, expression=expression.expression
+                this=list_transform, expression=sep.copy() if sep is not None else None
             )
-            if expression.args.get("null_delim_is_null"):
+            if expression.args.get("null_delim_is_null") and sep is not None:
                 return self.sql(
-                    exp.case()
-                    .when(expression.expression.copy().is_(exp.null()), exp.null())
-                    .else_(array_to_string)
+                    exp.case().when(sep.copy().is_(exp.null()), exp.null()).else_(array_to_string)
                 )
             return self.sql(array_to_string)
 
-        if null:
-            x = exp.to_identifier("x")
+        if null is not None and this is not None:
+            taken_lower = {ident.name.lower() for ident in null.find_all(exp.Identifier)}
+            param_name = "x" if "x" not in taken_lower else find_new_name(taken_lower, "_x")
+            x = exp.to_identifier(param_name)
             return self.sql(
                 exp.ArrayToString(
                     this=exp.Transform(
-                        this=expression.this,
+                        this=this.copy(),
                         expression=exp.Lambda(
-                            this=exp.Coalesce(this=exp.cast(x, "TEXT"), expressions=[null]),
-                            expressions=[x],
+                            this=exp.Coalesce(this=exp.cast(x, "TEXT"), expressions=[null.copy()]),
+                            expressions=[x.copy()],
                         ),
                     ),
-                    expression=expression.expression,
+                    expression=sep.copy() if sep is not None else None,
                 )
             )
 
-        return self.func("ARRAY_TO_STRING", expression.this, expression.expression)
+        return self.func("ARRAY_TO_STRING", this, sep)
 
     def concatws_sql(self, expression: exp.ConcatWs) -> str:
         # DuckDB-specific: handle binary types using DPipe (||) operator
