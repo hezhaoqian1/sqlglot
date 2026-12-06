@@ -1763,8 +1763,9 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
 
         # Besides the ordered-set aggregates, these are the only functions that take WITHIN GROUP
         # and the input values as arguments, so anything else can't be rewritten correctly
-        if isinstance(agg_arg, (exp.ArrayAgg, exp.GroupConcat)):
-            agg_arg = agg_arg.this
+        wg_agg = agg_arg.this if isinstance(agg_arg, exp.IgnoreNulls) else agg_arg
+        if isinstance(wg_agg, (exp.ArrayAgg, exp.GroupConcat)):
+            agg_arg = wg_agg.this
         else:
             self.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
             return self.sql(copied.this)
@@ -1776,9 +1777,12 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
         agg_arg = agg_arg.this
 
     if isinstance(agg_arg, exp.Distinct):
-        targets = agg_arg.expressions
+        targets = list(agg_arg.expressions)
     else:
         targets = [agg_arg]
+
+    if isinstance(agg, (exp.ArgMax, exp.ArgMin)) and isinstance(agg.expression, exp.Expr):
+        targets.append(agg.expression)
 
     for target in targets:
         if isinstance(target, exp.Expr):
@@ -1786,11 +1790,22 @@ def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
 
     # In dialects where ARRAY_AGG keeps NULLs (e.g. BigQuery, which even fails on them), the
     # rows that don't satisfy the condition have to be dropped explicitly
-    if isinstance(agg, exp.ArrayAgg) and self.dialect.ARRAY_AGG_INCLUDES_NULLS:
+    array_agg: exp.ArrayAgg | None = None
+    has_ignore_nulls = isinstance(copied.this, exp.IgnoreNulls)
+    if isinstance(agg, exp.ArrayAgg):
+        array_agg = agg
+    elif isinstance(agg, exp.WithinGroup):
+        if isinstance(agg.this, exp.ArrayAgg):
+            array_agg = agg.this
+        elif isinstance(agg.this, exp.IgnoreNulls) and isinstance(agg.this.this, exp.ArrayAgg):
+            array_agg = agg.this.this
+            has_ignore_nulls = True
+
+    if array_agg is not None and self.dialect.ARRAY_AGG_INCLUDES_NULLS:
         # IGNORE NULLS already drops them, so no extra FILTER (WHERE x IS NOT NULL) is needed
-        agg.set("nulls_excluded", None)
-        if agg is copied.this:
-            ignored = exp.IgnoreNulls(this=agg)
+        array_agg.set("nulls_excluded", None)
+        if not has_ignore_nulls and copied.this is not None:
+            ignored = exp.IgnoreNulls(this=copied.this)
             ignored.parent = expression.parent
             ignored.arg_key = expression.arg_key
             ignored.index = expression.index
@@ -3545,8 +3560,14 @@ def json_extract_segments(
                 segments.append(path)
 
         if op:
+            if segments and expression.comments:
+                op_sql = self.maybe_comment(op, comments=expression.comments)
+                head = f"{self.sql(expression.this)} {op_sql} {segments[0]}"
+                return f" {op} ".join([head, *segments[1:]])
             return f" {op} ".join([self.sql(expression.this), *segments])
-        return self.func(name, expression.this, *segments)
+        return self.maybe_comment(
+            self.func(name, expression.this, *segments), comments=expression.comments
+        )
 
     return _json_extract_segments
 

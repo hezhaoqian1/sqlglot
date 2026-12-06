@@ -1668,3 +1668,85 @@ class BigQueryGenerator(generator.Generator):
                 negative_decimals_are_zero=expression.args.get("negative_decimals_are_zero"),
             )
         )
+
+    def _fold_arrayagg_withingroup(
+        self,
+        expression: exp.WithinGroup,
+        *,
+        outer_null_wrapper: type[exp.IgnoreNulls] | type[exp.RespectNulls] | None = None,
+    ) -> exp.Expr | None:
+        func = expression.this
+        null_wrapper: type[exp.IgnoreNulls] | type[exp.RespectNulls] | None = outer_null_wrapper
+        array_agg: exp.ArrayAgg | None = None
+        if isinstance(func, exp.ArrayAgg):
+            array_agg = func
+        elif isinstance(func, (exp.IgnoreNulls, exp.RespectNulls)) and isinstance(
+            func.this, exp.ArrayAgg
+        ):
+            array_agg = func.this
+            if null_wrapper is None:
+                null_wrapper = type(func)
+
+        order = expression.expression
+        if (
+            array_agg is None
+            or not isinstance(order, exp.Order)
+            or array_agg.this is None
+            or isinstance(array_agg.this, (exp.Order, exp.Limit))
+        ):
+            return None
+
+        copied = array_agg.copy()
+        if isinstance(copied.this, (exp.IgnoreNulls, exp.RespectNulls)):
+            if null_wrapper is None:
+                null_wrapper = type(copied.this)
+            copied.set("this", copied.this.this)
+
+        if copied.this is None or isinstance(copied.this, (exp.Order, exp.Limit)):
+            return None
+
+        if copied.args.get("nulls_excluded") and null_wrapper is None:
+            null_wrapper = exp.IgnoreNulls
+        copied.set("nulls_excluded", None)
+
+        copied.set(
+            "this",
+            exp.Order(
+                this=copied.this.copy(),
+                expressions=[e.copy() for e in order.expressions],
+            ),
+        )
+        return null_wrapper(this=copied) if null_wrapper is not None else copied
+
+    def withingroup_sql(self, expression: exp.WithinGroup) -> str:
+        folded = self._fold_arrayagg_withingroup(expression)
+        if folded is not None:
+            folded.parent = expression.parent
+            folded.arg_key = expression.arg_key
+            folded.index = expression.index
+            return self.sql(folded)
+        return super().withingroup_sql(expression)
+
+    def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
+        if isinstance(expression.this, exp.WithinGroup):
+            folded = self._fold_arrayagg_withingroup(
+                expression.this, outer_null_wrapper=exp.IgnoreNulls
+            )
+            if folded is not None:
+                folded.parent = expression.parent
+                folded.arg_key = expression.arg_key
+                folded.index = expression.index
+                return self.sql(folded)
+        return super().ignorenulls_sql(expression)
+
+    def respectnulls_sql(self, expression: exp.RespectNulls) -> str:
+        if isinstance(expression.this, exp.WithinGroup):
+            folded = self._fold_arrayagg_withingroup(
+                expression.this, outer_null_wrapper=exp.RespectNulls
+            )
+            if folded is not None:
+                folded.parent = expression.parent
+                folded.arg_key = expression.arg_key
+                folded.index = expression.index
+                return self.sql(folded)
+        return super().respectnulls_sql(expression)

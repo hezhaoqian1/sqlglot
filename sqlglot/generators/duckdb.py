@@ -3653,10 +3653,21 @@ class DuckDBGenerator(generator.Generator):
     def countif_sql(self, expression: exp.CountIf) -> str:
         if self.dialect.version >= (1, 2):
             this = expression.this
-            if expression.args.get("zero_on_all_null") and not isinstance(this, exp.Distinct):
+            if expression.args.get("zero_on_all_null"):
                 # DuckDB >= 1.2's COUNT_IF returns NULL when the condition is NULL on all rows,
                 # so we wrap the condition in IS TRUE to preserve count-like semantics
-                expression = exp.CountIf(this=exp.paren(this).is_(exp.true()))
+                if isinstance(this, exp.Distinct):
+                    inner = seq_get(this.expressions, 0)
+                    if inner is not None:
+                        expression = exp.CountIf(
+                            this=exp.Distinct(
+                                expressions=[exp.paren(inner.copy(), copy=False).is_(exp.true())]
+                            )
+                        )
+                elif this is not None:
+                    expression = exp.CountIf(
+                        this=exp.paren(this.copy(), copy=False).is_(exp.true())
+                    )
             return self.function_fallback_sql(expression)
 
         # https://github.com/tobymao/sqlglot/pull/4749
@@ -3669,15 +3680,18 @@ class DuckDBGenerator(generator.Generator):
             # https://duckdb.org/2025/02/05/announcing-duckdb-120.html#breaking-changes
             this = expression.this
             if isinstance(this, exp.Array):
-                this.replace(exp.paren(this))
-
-            bracket = super().bracket_sql(expression)
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("this", exp.paren(copied.this, copy=False))
+                bracket = super().bracket_sql(copied)
+            else:
+                bracket = super().bracket_sql(expression)
 
             if not expression.args.get("returns_list_for_maps"):
                 if not this.type:
                     from sqlglot.optimizer.annotate_types import annotate_types
 
-                    this = annotate_types(this, dialect=self.dialect)
+                    this = annotate_types(this.copy(), dialect=self.dialect)
 
                 if this.is_type(exp.DType.MAP):
                     bracket = f"({bracket})[1]"
@@ -4763,7 +4777,9 @@ class DuckDBGenerator(generator.Generator):
         ):
             copied_f = this.copy()
             copied_f.parent = expression.parent
-            agg = copied_f.this.this if isinstance(copied_f.this, exp.WithinGroup) else copied_f.this
+            agg = (
+                copied_f.this.this if isinstance(copied_f.this, exp.WithinGroup) else copied_f.this
+            )
             agg.set("nulls_excluded", True)
             return self.sql(copied_f)
 

@@ -1336,8 +1336,11 @@ class PostgresGenerator(generator.Generator):
             if quarters is None:
                 self.unsupported("Postgres intervals need a whole number of quarters")
             else:
-                this.replace(exp.Literal.string(quarters * 3))
-                expression.args["unit"].replace(exp.var("MONTH"))
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("this", exp.Literal.string(quarters * 3))
+                copied.set("unit", exp.var("MONTH"))
+                return super().interval_sql(copied)
 
         return super().interval_sql(expression)
 

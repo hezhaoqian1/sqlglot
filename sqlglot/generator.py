@@ -1341,11 +1341,7 @@ class Generator:
 
         if self._skipped_comment_exprs and id(expression) in self._skipped_comment_exprs:
             self._skipped_comment_exprs.discard(id(expression))
-        elif (
-            self.comments
-            and comment
-            and (expression.comments or not self._default_maybe_comment)
-        ):
+        elif self.comments and comment and (expression.comments or not self._default_maybe_comment):
             sql = self.maybe_comment(sql, expression)
 
         return sql
@@ -3940,7 +3936,11 @@ class Generator:
 
     def query_modifiers(self, expression: exp.Expr, *sqls: str) -> str:
         limit = expression.args.get("limit")
-        if isinstance(expression, exp.Select) and isinstance(limit, exp.Limit) and self.LIMIT_IS_TOP:
+        if (
+            isinstance(expression, exp.Select)
+            and isinstance(limit, exp.Limit)
+            and self.LIMIT_IS_TOP
+        ):
             limit = None
 
         if self.LIMIT_FETCH == "LIMIT" and isinstance(limit, exp.Fetch):
@@ -4884,9 +4884,15 @@ class Generator:
             literal_alias = isinstance(alias, exp.Literal)
 
             if identifier_alias and not self.UNPIVOT_ALIASES_ARE_IDENTIFIERS:
-                alias.replace(exp.Literal.string(alias.output_name))
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("alias", exp.Literal.string(alias.output_name))
+                return self.alias_sql(copied)
             elif not identifier_alias and literal_alias and self.UNPIVOT_ALIASES_ARE_IDENTIFIERS:
-                alias.replace(exp.to_identifier(alias.output_name))
+                copied = expression.copy()
+                copied.parent = expression.parent
+                copied.set("alias", exp.to_identifier(alias.output_name))
+                return self.alias_sql(copied)
 
         return self.alias_sql(expression)
 
@@ -6509,7 +6515,10 @@ class Generator:
                 else:
                     args.append(arg_value)
 
-        return self.func(self.function_name(expression), *args)
+        sql = self.func(self.function_name(expression), *args)
+        if isinstance(expression, self.EXCLUDE_COMMENTS) and expression.comments:
+            return self.maybe_comment(sql, comments=expression.comments)
+        return sql
 
     def function_name(self, expression: exp.Func) -> str:
         name_key = self.dialect.ORIGINAL_NAME_META_KEY
@@ -7340,12 +7349,24 @@ class Generator:
                     ),
                 )
 
-                if mods:
-                    mod = mods[0]
-                    this = expression.__class__(this=mod.this.copy())
-                    this.meta["inline"] = True
-                    mod.this.replace(this)
-                    return self.sql(expression.this)
+                if mods and mods[0].this is not None:
+                    copied = expression.copy()
+                    copied.parent = expression.parent
+                    copied.arg_key = expression.arg_key
+                    copied.index = expression.index
+                    copied_mods = sorted(
+                        find_all_in_scope(copied, exp.HavingMax, exp.Order, exp.Limit),
+                        key=lambda x: (
+                            0
+                            if isinstance(x, exp.HavingMax)
+                            else (1 if isinstance(x, exp.Order) else 2)
+                        ),
+                    )
+                    mod = copied_mods[0]
+                    inline = expression.__class__(this=mod.this.copy())
+                    inline.meta["inline"] = True
+                    mod.this.replace(inline)
+                    return self.sql(copied.this)
 
             agg_func = expression.find(exp.AggFunc)
 
@@ -8033,8 +8054,9 @@ class Generator:
         end = self.sql(expression, "end")
 
         every = expression.args["every"]
-        if isinstance(every, exp.Interval) and every.this.is_string:
-            every.this.replace(exp.Literal.number(every.name))
+        if isinstance(every, exp.Interval) and every.this and every.this.is_string:
+            every = every.copy()
+            every.set("this", exp.Literal.number(every.name))
 
         return f"START {self.wrap(start)} END {self.wrap(end)} EVERY {self.wrap(self.sql(every))}"
 

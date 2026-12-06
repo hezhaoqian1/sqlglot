@@ -76,9 +76,7 @@ def _rewrite_delete_alias_columns(
         can_rewrite_alias: bool,
     ) -> bool:
         if col.table:
-            new_alias = renames.get(
-                (col.catalog.lower(), col.db.lower(), col.table.lower())
-            )
+            new_alias = renames.get((col.catalog.lower(), col.db.lower(), col.table.lower()))
             if new_alias is not None:
                 col.set("table", exp.to_identifier(new_alias))
                 col.set("db", None)
@@ -162,7 +160,9 @@ def _rewrite_delete_alias_columns(
                 for c in query.find_all(exp.Column)
             )
             source_aliases_lower = {
-                src.alias_or_name.lower() for src in sources if src is not None and src.alias_or_name
+                src.alias_or_name.lower()
+                for src in sources
+                if src is not None and src.alias_or_name
             }
             alias_shadowed_by_source = alias_lower in source_aliases_lower
 
@@ -240,13 +240,9 @@ def _rewrite_delete_alias_columns(
                         if isinstance(src, exp.Table) and not src.alias:
                             src_db_lower = src.db.lower()
                             src_cat_lower = src.catalog.lower()
-                            collides_with_target = (
-                                src.name.lower() == target_name_lower
-                                and (
-                                    (src_cat_lower, src_db_lower)
-                                    == (target_cat_lower, target_db_lower)
-                                    or not src_db_lower
-                                )
+                            collides_with_target = src.name.lower() == target_name_lower and (
+                                (src_cat_lower, src_db_lower) == (target_cat_lower, target_db_lower)
+                                or not src_db_lower
                             )
                     else:
                         collides_with_target = src_name_lower == target_name_lower
@@ -917,13 +913,20 @@ class PrestoGenerator(generator.Generator):
         this = expression.this
         is_json = expression.args.get("is_json")
 
-        if this and not (is_json or this.type):
+        if this is None:
+            return self.function_fallback_sql(expression)
+
+        typed_this = this
+        if not (is_json or typed_this.type):
             from sqlglot.optimizer.annotate_types import annotate_types
 
-            this = annotate_types(this, dialect=self.dialect)
+            typed_this = annotate_types(this.copy(), dialect=self.dialect)
 
-        if not (is_json or this.is_type(exp.DType.JSON)):
-            this.replace(exp.cast(this, exp.DType.JSON))
+        if not (is_json or typed_this.is_type(exp.DType.JSON)):
+            copied = expression.copy()
+            copied.parent = expression.parent
+            copied.set("this", exp.cast(this.copy(), exp.DType.JSON))
+            return self.function_fallback_sql(copied)
 
         return self.function_fallback_sql(expression)
 
