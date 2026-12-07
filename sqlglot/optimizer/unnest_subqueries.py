@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import functools
 import typing as t
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect, DialectType
 from sqlglot.generator import Generator
 from sqlglot.helper import find_new_name, name_sequence
-from sqlglot.optimizer.scope import Scope, ScopeType, find_in_scope, traverse_scope
+from sqlglot.optimizer.scope import (
+    Scope,
+    ScopeType,
+    find_all_in_scope,
+    find_in_scope,
+    traverse_scope,
+)
 from sqlglot.optimizer.helpers import (
     comma_join_has_tighter_follower,
     external_table_column_names,
@@ -14,6 +21,8 @@ from sqlglot.optimizer.helpers import (
     is_auto_grouping_element,
     is_comma_join,
     is_implicit_group_by_all,
+    is_lambda_param,
+    is_positional_literal,
     projection_has_aggregate,
 )
 from sqlglot._typing import E
@@ -22,6 +31,9 @@ from sqlglot._typing import E
 _INPUT_ROW_CLAUSES = ("with_", "from_", "laterals", "joins", "where")
 _BLOCKED_ENCLOSING_CLAUSES = ("from_", "laterals", "limit", "offset", "fetch", "sample")
 _SCALAR_AGGREGATES = (exp.Avg, exp.Count, exp.Max, exp.Min, exp.Sum)
+_AGG_CLAUSE_WRAPPERS = (exp.Filter, exp.WithinGroup, exp.HavingMax)
+_AGG_WRAPPERS = (*_AGG_CLAUSE_WRAPPERS, exp.IgnoreNulls, exp.RespectNulls, exp.Paren)
+_SUBQUERY_TYPES = (exp.Subquery, *exp.UNWRAPPED_QUERIES, exp.Values)
 _GENERATOR_ARRAY_ANY_UNSAFE_NULLS = frozenset({"ClickHouseGenerator"})
 _GENERATOR_ARRAY_ANY_NO_SCALAR_NULLS = frozenset({"BigQueryGenerator"})
 _GENERATOR_SPARK_CLASSES = frozenset({"Spark2Generator"})
@@ -450,27 +462,39 @@ def decorrelate(
 
         group = select.args.get("group")
         windows = select.args.get("windows")
+        external_col_ids = {id(column) for column in external_columns}
+        is_local_agg = functools.partial(
+            _is_local_aggregate,
+            select=select,
+            external_col_ids=external_col_ids,
+        )
+        has_proj_agg: bool | None = None
         if is_implicit_group_by_all(select):
-            if any(
-                not projection_has_aggregate(projection, windows)
-                and find_in_scope(projection, exp.Subquery)
-                for projection in select.selects
-            ):
-                return
-            has_grouping_key = any(
-                not projection_has_aggregate(projection, windows)
-                and find_in_scope(projection, exp.Column, exp.TableColumn)
-                for projection in select.selects
-            )
+            has_proj_agg = False
+            has_grouping_key = False
+            for projection in select.selects:
+                if projection_has_aggregate(projection, windows, aggregate_filter=is_local_agg):
+                    has_proj_agg = True
+                elif find_in_scope(projection, *_SUBQUERY_TYPES):
+                    return
+                elif find_in_scope(projection, exp.Column, exp.TableColumn):
+                    has_grouping_key = True
         else:
             has_grouping_key = bool(group)
 
         # GROUP BY ALL infers grouping keys only from non-aggregate projections with columns.
         if not has_grouping_key:
-            has_distinct_agg = bool(distinct_on and projection_has_aggregate(distinct_on, windows))
+            has_distinct_agg = bool(
+                distinct_on
+                and projection_has_aggregate(distinct_on, windows, aggregate_filter=is_local_agg)
+            )
             if (
-                _has_aggregate_projection(select)
-                or _has_order_aggregate(select)
+                (
+                    has_proj_agg
+                    if has_proj_agg is not None
+                    else _has_aggregate_projection(select, aggregate_filter=is_local_agg)
+                )
+                or _has_order_aggregate(select, aggregate_filter=is_local_agg)
                 or has_distinct_agg
             ):
                 _replace(parent_predicate, exp.true())
@@ -609,6 +633,14 @@ def decorrelate(
     array_keys = [key for key in key_aliases if key not in group_by]
     use_struct = len(array_keys) > 1
     is_exists = isinstance(parent_predicate, exp.Exists)
+    if any(is_positional_literal(key) for key in group_by):
+        return
+    if not is_exists:
+        group = select.args.get("group")
+        if group and any(
+            is_positional_literal(key) or key not in group_by for key in group.expressions
+        ):
+            return
     needs_array_all = isinstance(parent_predicate, exp.All) and value.this not in group_by
     needs_array_any = bool(array_keys) or (
         isinstance(parent_predicate, (exp.Any, exp.In)) and value.this not in group_by
@@ -857,7 +889,12 @@ def _is_plain_group(group: exp.Group) -> bool:
 
 def _has_plain_explicit_group(select: exp.Select) -> bool:
     group = select.args.get("group")
-    return isinstance(group, exp.Group) and not group.args.get("all") and _is_plain_group(group)
+    return (
+        isinstance(group, exp.Group)
+        and bool(group.expressions)
+        and not group.args.get("all")
+        and _is_plain_group(group)
+    )
 
 
 def _has_subquery_key(select: exp.Select) -> bool:
@@ -974,14 +1011,83 @@ def _is_supported_scalar_aggregate(expression: exp.Expr) -> bool:
     )
 
 
-def _has_aggregate_projection(select: exp.Select) -> bool:
+def _is_windowed_agg(node: exp.Expr) -> bool:
+    cur: exp.Expr = node
+    while cur.arg_key == "this" and isinstance(cur.parent, _AGG_WRAPPERS):
+        cur = cur.parent
+    return isinstance(cur.parent, exp.Window) and cur.arg_key == "this"
+
+
+def _is_local_aggregate(
+    agg: exp.AggFunc,
+    *,
+    select: exp.Select,
+    external_col_ids: set[int],
+) -> bool:
+    root: exp.Expr = agg
+    while root.arg_key == "this" and isinstance(root.parent, _AGG_WRAPPERS):
+        root = root.parent
+
+    if find_in_scope(root, *_SUBQUERY_TYPES):
+        return False
+
+    if any(node is not agg for node in find_all_in_scope(root, exp.AggFunc)):
+        return False
+
+    parent = root.parent
+    while parent is not None and parent is not select and not isinstance(parent, _SUBQUERY_TYPES):
+        if isinstance(parent, (exp.AggFunc, *_AGG_CLAUSE_WRAPPERS)) and not _is_windowed_agg(
+            parent
+        ):
+            return False
+        parent = parent.parent
+
+    has_local = False
+    has_external = False
+    local_aliases: set[str] | None = None
+    for node in find_all_in_scope(root, exp.Column, exp.TableColumn):
+        if isinstance(node, exp.TableColumn):
+            if local_aliases is None:
+                local_aliases, _ = _visible_source_aliases(select)
+            if node.name in local_aliases:
+                has_local = True
+            else:
+                has_external = True
+        elif id(node) in external_col_ids:
+            has_external = True
+        elif (
+            isinstance(node, exp.Column)
+            and not (isinstance(node.parent, exp.Alias) and node.parent.arg_key == "rename")
+            and not is_lambda_param(node, root)
+        ):
+            if not node.table:
+                return False
+            has_local = True
+
+    return has_local or not has_external
+
+
+def _has_aggregate_projection(
+    select: exp.Select,
+    *,
+    aggregate_filter: t.Callable[[exp.AggFunc], bool] | None = None,
+) -> bool:
     windows = select.args.get("windows")
-    return any(projection_has_aggregate(projection, windows) for projection in select.selects)
+    return any(
+        projection_has_aggregate(projection, windows, aggregate_filter=aggregate_filter)
+        for projection in select.selects
+    )
 
 
-def _has_order_aggregate(select: exp.Select) -> bool:
+def _has_order_aggregate(
+    select: exp.Select,
+    *,
+    aggregate_filter: t.Callable[[exp.AggFunc], bool] | None = None,
+) -> bool:
     order = select.args.get("order")
-    return order is not None and projection_has_aggregate(order, select.args.get("windows"))
+    return order is not None and projection_has_aggregate(
+        order, select.args.get("windows"), aggregate_filter=aggregate_filter
+    )
 
 
 def _has_enclosing_limit_or_offset(select: exp.Expr) -> bool:
