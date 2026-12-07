@@ -193,7 +193,9 @@ class TSQLGenerator(generator.Generator):
     FLAT_BITWISE_PRECEDENCE = True
     BITWISE_EQUAL_ADDITIVE_PRECEDENCE = True
     LEFT_RIGHT_NEGATIVE_MODE = "error"
+    VARIANCE_NAME = "VAR"
     STDDEV_NAME = "STDEV"
+    ANY_VALUE_IGNORES_NULLS = True
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
         exp.Create,
@@ -286,6 +288,8 @@ class TSQLGenerator(generator.Generator):
         exp.SHA1Digest: lambda self, e: self.func("HASHBYTES", exp.Literal.string("SHA1"), e.this),
         exp.SHA2: _sha2_sql,
         exp.SHA2Digest: _sha2_sql,
+        exp.StddevPop: rename_func("STDEVP"),
+        exp.StddevSamp: rename_func("STDEV"),
         exp.TemporaryProperty: lambda self, e: "",
         exp.TimeStrToTime: _timestrtotime_sql,
         exp.TimeToStr: _format_sql,
@@ -300,6 +304,7 @@ class TSQLGenerator(generator.Generator):
             exp.Literal.number(1),
         ),
         exp.Uuid: lambda *_: "NEWID()",
+        exp.VariancePop: rename_func("VARP"),
         exp.Year: remove_ts_or_ds_to_date(),
         exp.DateFromParts: rename_func("DATEFROMPARTS"),
         exp.DayOfYear: lambda self, e: self.func("DATEPART", "DAYOFYEAR", e.this),

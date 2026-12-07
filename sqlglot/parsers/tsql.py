@@ -529,6 +529,7 @@ class TSQLParser(parser.Parser):
         "ROUND": _build_round,
         "SCHEMA_NAME": exp.CurrentSchema.from_arg_list,
         "SQUARE": lambda args: exp.Pow(this=seq_get(args, 0), expression=exp.Literal.number(2)),
+        "STDEVP": exp.StddevPop.from_arg_list,
         "SYSDATETIME": exp.CurrentTimestamp.from_arg_list,
         "SUSER_NAME": exp.CurrentUser.from_arg_list,
         "SUSER_SNAME": exp.CurrentUser.from_arg_list,
@@ -536,6 +537,8 @@ class TSQLParser(parser.Parser):
         "SYSTEM_USER": exp.CurrentUser.from_arg_list,
         "TIMEFROMPARTS": _build_timefromparts,
         "DATETRUNC": _build_datetrunc,
+        "VAR": exp.Variance.from_arg_list,
+        "VARP": exp.VariancePop.from_arg_list,
         "YEAR": lambda args: exp.Year(
             this=exp.TsOrDsToDate(
                 this=seq_get(args, 0), default_date=exp.Literal.string("1900-01-01")
