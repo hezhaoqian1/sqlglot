@@ -440,8 +440,10 @@ def _date_delta_to_binary_interval_op(
 
         if interval_value.is_type(*exp.DataType.REAL_TYPES):
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set("expression", exp.cast(exp.func("ROUND", interval_value.copy()), "INT"))
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return base_impl(self, copied)
 
         return base_impl(self, expression)
@@ -1005,12 +1007,15 @@ def _arrow_json_extract_sql(self: DuckDBGenerator, expression: JSON_EXTRACT_TYPE
     if isinstance(expression, exp.JSONExtract) and paths:
         # JSON_EXTRACT with several paths (SQLite, MySQL) returns a JSON array of the results,
         # which DuckDB builds from a list of paths
+        array_paths = [p.copy() for p in paths]
+        if expression.expression is not None:
+            array_paths.insert(0, expression.expression.copy())
         return self.func(
             "TO_JSON",
             self.func(
                 "JSON_EXTRACT",
                 expression.this,
-                exp.Array(expressions=[expression.expression, *paths]),
+                exp.Array(expressions=array_paths),
             ),
         )
 
@@ -2571,8 +2576,10 @@ class DuckDBGenerator(generator.Generator):
             and expression.expressions
         ):
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set("expressions", None)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return super().datatype_sql(copied)
 
         return super().datatype_sql(expression)
@@ -3400,11 +3407,13 @@ class DuckDBGenerator(generator.Generator):
         # Default: MAKE_TIME
         if nano:
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set(
                 "sec",
                 copied.args["sec"] + copied.args["nano"].pop() / exp.Literal.number(1000000000.0),
             )
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             expression = copied
 
         return rename_func("MAKE_TIME")(self, expression)
@@ -3612,7 +3621,7 @@ class DuckDBGenerator(generator.Generator):
 
         if date_expr is not None and time_expr is not None:
             # In DuckDB, DATE + TIME produces TIMESTAMP
-            return self.sql(exp.Add(this=date_expr, expression=time_expr))
+            return self.sql(exp.Add(this=date_expr.copy(), expression=time_expr.copy()))
 
         # Component-based form: TIMESTAMP_FROM_PARTS(year, month, day, hour, minute, second, ...)
         sec = expression.args.get("sec")
@@ -3621,40 +3630,59 @@ class DuckDBGenerator(generator.Generator):
             return rename_func("MAKE_TIMESTAMP")(self, expression)
 
         milli = expression.args.get("milli")
-        if milli is not None:
-            sec += milli.pop() / exp.Literal.number(1000.0)
-
         nano = expression.args.get("nano")
-        if nano is not None:
-            sec += nano.pop() / exp.Literal.number(1000000000.0)
-
-        if milli or nano:
-            expression.set("sec", sec)
-
-        if zone := expression.args.get("zone"):
-            return self.sql(exp.AtTimeZone(this=expression, zone=zone.pop()))
+        zone = expression.args.get("zone")
+        if milli is not None or nano is not None or zone is not None:
+            copied = expression.copy()
+            copied_sec = copied.args["sec"]
+            if copied_milli := copied.args.get("milli"):
+                copied_sec = copied_sec + copied_milli.pop() / exp.Literal.number(1000.0)
+            if copied_nano := copied.args.get("nano"):
+                copied_sec = copied_sec + copied_nano.pop() / exp.Literal.number(1000000000.0)
+            if milli is not None or nano is not None:
+                copied.set("sec", copied_sec)
+            if copied_zone := copied.args.get("zone"):
+                at_tz = exp.AtTimeZone(this=copied, zone=copied_zone.pop())
+                at_tz.parent = expression.parent
+                at_tz.arg_key = expression.arg_key
+                at_tz.index = expression.index
+                return self.sql(at_tz)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
 
         return rename_func("MAKE_TIMESTAMP")(self, expression)
 
     @unsupported_args("nano")
     def timestampltzfromparts_sql(self, expression: exp.TimestampLtzFromParts) -> str:
         # Pop nano so rename_func only passes args that MAKE_TIMESTAMP accepts
-        if nano := expression.args.get("nano"):
-            nano.pop()
+        if expression.args.get("nano"):
+            copied = expression.copy()
+            copied.args["nano"].pop()
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
 
         timestamp = rename_func("MAKE_TIMESTAMP")(self, expression)
         return f"CAST({timestamp} AS TIMESTAMPTZ)"
 
     @unsupported_args("nano")
     def timestamptzfromparts_sql(self, expression: exp.TimestampTzFromParts) -> str:
-        # Extract zone before popping
         zone = expression.args.get("zone")
-        # Pop zone and nano so rename_func only passes args that MAKE_TIMESTAMP accepts
-        if zone:
-            zone = zone.pop()
-
-        if nano := expression.args.get("nano"):
-            nano.pop()
+        nano = expression.args.get("nano")
+        if zone or nano:
+            copied = expression.copy()
+            # Pop zone and nano so rename_func only passes args that MAKE_TIMESTAMP accepts
+            if copied_zone := copied.args.get("zone"):
+                zone = copied_zone.pop()
+            if copied_nano := copied.args.get("nano"):
+                copied_nano.pop()
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
 
         timestamp = rename_func("MAKE_TIMESTAMP")(self, expression)
 
@@ -3685,8 +3713,10 @@ class DuckDBGenerator(generator.Generator):
                     "defaulting to reservoir sampling"
                 )
                 copied = expression.copy()
-                copied.parent = expression.parent
                 copied.set("method", exp.var("RESERVOIR"))
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
                 expression = copied
 
         return super().tablesample_sql(expression, tablesample_keyword=tablesample_keyword)
@@ -3736,9 +3766,11 @@ class DuckDBGenerator(generator.Generator):
                 return super().join_sql(copied, join_op=join_op)
 
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set("side", None)
             copied.set("kind", None)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             expression = copied
 
         return super().join_sql(expression, join_op=join_op)
@@ -3774,8 +3806,10 @@ class DuckDBGenerator(generator.Generator):
             this = expression.this
             if isinstance(this, exp.Array):
                 copied = expression.copy()
-                copied.parent = expression.parent
                 copied.set("this", exp.paren(copied.this, copy=False))
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
                 bracket = super().bracket_sql(copied)
             else:
                 bracket = super().bracket_sql(expression)
@@ -3810,7 +3844,6 @@ class DuckDBGenerator(generator.Generator):
             array_agg = func.this if outer_ignore_nulls else func
             # Save the original column for FILTER clause (before wrapping with Order)
             copied_func = array_agg.copy()
-            copied_func.parent = expression
             if outer_ignore_nulls:
                 copied_func.set("nulls_excluded", True)
             if isinstance(copied_func.this, exp.IgnoreNulls):
@@ -3827,6 +3860,8 @@ class DuckDBGenerator(generator.Generator):
                     expressions=[e.copy() for e in order.expressions],
                 ),
             )
+            copied_func.parent = expression
+            copied_func.arg_key = "this"
 
             # Generate the ARRAY_AGG function with ORDER BY and add FILTER clause if needed
             # Use original_this (not the Order-wrapped version) for the FILTER condition
@@ -3842,9 +3877,11 @@ class DuckDBGenerator(generator.Generator):
             order_col = expression.find(exp.Ordered)
             if order_col:
                 copied_pct = func.copy()
-                copied_pct.parent = func.parent
                 copied_pct.set("expression", copied_pct.this)
                 copied_pct.set("this", order_col.this.copy())
+                copied_pct.parent = func.parent
+                copied_pct.arg_key = func.arg_key
+                copied_pct.index = func.index
                 this = self.sql(copied_pct).removesuffix(")")
                 return f"{this}{expression_sql})"
 
@@ -4802,18 +4839,23 @@ class DuckDBGenerator(generator.Generator):
         if explode_array:
             # In BigQuery, UNNESTing a nested array leads to explosion of the top-level array & struct
             # This is transpiled to DDB by transforming "FROM UNNEST(...)" to "FROM (SELECT UNNEST(..., max_depth => 2))"
-            expression.expressions.append(
-                exp.Kwarg(this=exp.var("max_depth"), expression=exp.Literal.number(2))
+            copied = expression.copy()
+            copied.append(
+                "expressions",
+                exp.Kwarg(this=exp.var("max_depth"), expression=exp.Literal.number(2)),
             )
 
             # If BQ's UNNEST is aliased, we transform it from a column alias to a table alias in DDB
-            alias = expression.args.get("alias")
+            alias = copied.args.get("alias")
             if isinstance(alias, exp.TableAlias):
-                expression.set("alias", None)
+                copied.set("alias", None)
                 if alias.columns:
                     alias = exp.TableAlias(this=seq_get(alias.columns, 0))
 
-            unnest_sql = super().unnest_sql(expression)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            unnest_sql = super().unnest_sql(copied)
             select = exp.Select(expressions=[unnest_sql]).subquery(alias)
             return self.sql(select)
 
@@ -4831,7 +4873,6 @@ class DuckDBGenerator(generator.Generator):
             and isinstance(expression.this.this, exp.IgnoreNulls)
         ):
             copied = expression.copy()
-            copied.parent = expression.parent
             if isinstance(copied.this, exp.IgnoreNulls):
                 copied.set("this", copied.this.this)
             elif isinstance(copied.this, exp.Order) and isinstance(
@@ -4839,6 +4880,9 @@ class DuckDBGenerator(generator.Generator):
             ):
                 copied.this.set("this", copied.this.this.this)
             copied.set("nulls_excluded", True)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return super().arrayagg_sql(copied)
 
         return super().arrayagg_sql(expression)
@@ -4857,14 +4901,18 @@ class DuckDBGenerator(generator.Generator):
         # methods emit or merge the FILTER clause without mutating the AST.
         if isinstance(this, exp.ArrayAgg):
             copied = this.copy()
-            copied.parent = expression.parent
             copied.set("nulls_excluded", True)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return self.sql(copied)
 
         if isinstance(this, exp.WithinGroup) and isinstance(this.this, exp.ArrayAgg):
             copied_wg = this.copy()
-            copied_wg.parent = expression.parent
             copied_wg.this.set("nulls_excluded", True)
+            copied_wg.parent = expression.parent
+            copied_wg.arg_key = expression.arg_key
+            copied_wg.index = expression.index
             return self.sql(copied_wg)
 
         if isinstance(this, exp.Filter) and (
@@ -4872,17 +4920,22 @@ class DuckDBGenerator(generator.Generator):
             or (isinstance(this.this, exp.WithinGroup) and isinstance(this.this.this, exp.ArrayAgg))
         ):
             copied_f = this.copy()
-            copied_f.parent = expression.parent
             agg = (
                 copied_f.this.this if isinstance(copied_f.this, exp.WithinGroup) else copied_f.this
             )
             agg.set("nulls_excluded", True)
+            copied_f.parent = expression.parent
+            copied_f.arg_key = expression.arg_key
+            copied_f.index = expression.index
             return self.sql(copied_f)
 
         if isinstance(this, exp.First):
-            this = exp.AnyValue(this=this.this)
+            this = exp.AnyValue(this=this.this.copy() if this.this else None)
 
-        if not isinstance(this, (exp.AnyValue, exp.ApproxQuantiles)):
+        inner: exp.Expr | None = this
+        while isinstance(inner, (exp.Filter, exp.IgnoreNulls)):
+            inner = inner.this
+        if not isinstance(inner, (exp.AnyValue, exp.ApproxQuantiles)):
             self.unsupported("IGNORE NULLS is not supported for non-window functions.")
 
         return self.sql(this)
@@ -5527,10 +5580,12 @@ class DuckDBGenerator(generator.Generator):
 
     def trim_sql(self, expression: exp.Trim) -> str:
         copied = expression.copy()
-        copied.parent = expression.parent
         copied.set("this", _cast_to_varchar(copied.this))
         if copied.expression:
             copied.set("expression", _cast_to_varchar(copied.expression))
+        copied.parent = expression.parent
+        copied.arg_key = expression.arg_key
+        copied.index = expression.index
 
         result_sql = super().trim_sql(copied)
         return _gen_with_cast_to_blob(self, expression, result_sql)
@@ -5910,7 +5965,6 @@ class DuckDBGenerator(generator.Generator):
             )
         ):
             copied = expression.copy()
-            copied.parent = expression.parent
             if isinstance(copied.this, exp.IgnoreNulls):
                 inner = copied.this.this
                 agg = inner.this if isinstance(inner, exp.WithinGroup) else inner
@@ -5932,6 +5986,9 @@ class DuckDBGenerator(generator.Generator):
                 elif isinstance(agg.this, exp.Order) and isinstance(agg.this.this, exp.IgnoreNulls):
                     agg.this.set("this", agg.this.this.this)
                 agg.set("nulls_excluded", True)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return super().filter_sql(copied)
 
         return super().filter_sql(expression)

@@ -259,8 +259,10 @@ def _json_extract_sql(
         # JSON_EXTRACT_PATH requires a key, so use an empty variadic array for the root path
         if len(path.expressions) == 1 and isinstance(path.expressions[0], exp.JSONPathRoot):
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set("expression", exp.Variadic(this=exp.Literal.string("{}")))
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             expression = copied
 
         if expression.args.get("only_json_types"):
@@ -732,7 +734,14 @@ class PostgresGenerator(generator.Generator):
     def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
         if expression.this is None:
             return self.function_fallback_sql(expression)
-        return self.sql(exp.Extract(this=exp.var("WEEK"), expression=expression.this.copy()))
+        this = expression.this
+        cur = this.unnest()
+        if isinstance(cur, exp.Literal) and cur.is_string:
+            dtype = exp.DType.TIMESTAMP if ":" in cur.name else exp.DType.DATE
+            arg: exp.Expr = exp.cast(cur.copy(), dtype)
+        else:
+            arg = this.copy()
+        return self.sql(exp.Extract(this=exp.var("WEEK"), expression=arg))
 
     def extract_sql(self, expression: exp.Extract) -> str:
         if not expression.args.get("date_part"):
@@ -860,8 +869,14 @@ class PostgresGenerator(generator.Generator):
 
         if param_constraint:
             mode_sql = self.sql(param_constraint)
-            param_constraint.pop()  # Remove to prevent double-rendering
-            base_sql = super().columndef_sql(expression, sep)
+            copied = expression.copy()
+            copied_param = copied.find(exp.InOutColumnConstraint)
+            if copied_param:
+                copied_param.pop()  # Remove to prevent double-rendering
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            base_sql = super().columndef_sql(copied, sep)
             return f"{mode_sql} {base_sql}"
 
         return super().columndef_sql(expression, sep)
@@ -987,7 +1002,12 @@ class PostgresGenerator(generator.Generator):
     def bracket_sql(self, expression: exp.Bracket) -> str:
         """Forms like ARRAY[1, 2, 3][3] aren't allowed; we need to wrap the ARRAY."""
         if isinstance(expression.this, exp.Array):
-            expression.set("this", exp.paren(expression.this, copy=False))
+            copied = expression.copy()
+            copied.set("this", exp.paren(copied.this, copy=False))
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            return super().bracket_sql(copied)
 
         return super().bracket_sql(expression)
 
@@ -1342,9 +1362,11 @@ class PostgresGenerator(generator.Generator):
                 self.unsupported("Postgres intervals need a whole number of quarters")
             else:
                 copied = expression.copy()
-                copied.parent = expression.parent
                 copied.set("this", exp.Literal.string(quarters * 3))
                 copied.set("unit", exp.var("MONTH"))
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
                 return super().interval_sql(copied)
 
         return super().interval_sql(expression)

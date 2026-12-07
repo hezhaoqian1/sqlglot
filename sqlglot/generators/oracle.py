@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     approx_count_distinct_sql,
@@ -14,6 +16,12 @@ from sqlglot.dialects.dialect import (
     rename_func,
     strposition_sql,
     trim_sql,
+)
+
+
+_ISO_TIMESTAMP_RE = re.compile(
+    r"^\s*\d{4}-\d{2}-\d{2}([Tt ])\d{2}:\d{2}(:\d{2})?(\.\d+)?(\s*)"
+    r"(Z|z|[+-]\d{2}:?\d{2}|[+-]\d{2}|[A-Za-z][A-Za-z0-9_/+.-]*)?\s*$"
 )
 
 
@@ -242,10 +250,12 @@ class OracleGenerator(generator.Generator):
         if param_constraint:
             sep = f" {self.sql(param_constraint)} "
             copied = expression.copy()
-            copied.parent = expression.parent
             copied_param = copied.find(exp.InOutColumnConstraint)
             if copied_param:
                 copied_param.pop()
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return super().columndef_sql(copied, sep)
         return super().columndef_sql(expression, sep)
 
@@ -447,6 +457,36 @@ class OracleGenerator(generator.Generator):
     def weekofyear_sql(self, expression: exp.WeekOfYear) -> str:
         if expression.this is None:
             return self.function_fallback_sql(expression)
-        return self.func(
-            "TO_NUMBER", self.func("TO_CHAR", expression.this, exp.Literal.string("IW"))
-        )
+        this = expression.this
+        cur = this.unnest()
+        if isinstance(cur, exp.Literal) and cur.is_string:
+            if match := _ISO_TIMESTAMP_RE.match(cur.name):
+                sep_char, secs, frac, tz_sp, tz = match.groups()
+                sep = " " if sep_char == " " else f'"{sep_char}"'
+                fmt = f"YYYY-MM-DD{sep}HH24:MI{':SS' if secs else ''}{'.FF' if frac else ''}"
+                sp = " " if tz_sp else ""
+                if not tz:
+                    arg: exp.Expr | str = self.func("TO_TIMESTAMP", cur, exp.Literal.string(fmt))
+                elif tz in ("Z", "z"):
+                    arg = self.func("TO_TIMESTAMP", cur, exp.Literal.string(f'{fmt}{sp}"{tz}"'))
+                elif tz[0] in ("+", "-"):
+                    if ":" in tz:
+                        tz_fmt = "TZH:TZM"
+                    elif len(tz) > 3:
+                        tz_fmt = "TZHTZM"
+                    else:
+                        tz_fmt = "TZH"
+                    arg = self.func(
+                        "TO_TIMESTAMP_TZ", cur, exp.Literal.string(f"{fmt}{sp}{tz_fmt}")
+                    )
+                else:
+                    arg = self.func("TO_TIMESTAMP_TZ", cur, exp.Literal.string(f"{fmt}{sp}TZR"))
+            elif ":" in cur.name:
+                arg = self.func(
+                    "TO_TIMESTAMP", cur, exp.Literal.string("YYYY-MM-DD HH24:MI:SS.FF6")
+                )
+            else:
+                arg = exp.DateStrToDate(this=cur.copy())
+        else:
+            arg = this
+        return self.func("TO_NUMBER", self.func("TO_CHAR", arg, exp.Literal.string("IW")))

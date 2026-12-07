@@ -756,10 +756,14 @@ class SnowflakeGenerator(generator.Generator):
         )
 
     def timestampfromparts_sql(self, expression: exp.TimestampFromParts) -> str:
-        milli = expression.args.get("milli")
-        if milli is not None:
-            milli_to_nano = milli.pop() * exp.Literal.number(1000000)
-            expression.set("nano", milli_to_nano)
+        if expression.args.get("milli") is not None:
+            copied = expression.copy()
+            milli_to_nano = copied.args["milli"].pop() * exp.Literal.number(1000000)
+            copied.set("nano", milli_to_nano)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
 
         return rename_func("TIMESTAMP_FROM_PARTS")(self, expression)
 
@@ -818,12 +822,13 @@ class SnowflakeGenerator(generator.Generator):
             exp.to_identifier("seq"),
             exp.to_identifier("key"),
             exp.to_identifier("path"),
-            offset.pop() if isinstance(offset, exp.Expr) else exp.to_identifier("index"),
-            value,
+            offset.copy() if isinstance(offset, exp.Expr) else exp.to_identifier("index"),
+            value.copy(),
             exp.to_identifier("this"),
         ]
 
         if unnest_alias:
+            unnest_alias = unnest_alias.copy()
             unnest_alias.set("columns", columns)
         else:
             unnest_alias = exp.TableAlias(this="_u", columns=columns)
@@ -1034,7 +1039,11 @@ class SnowflakeGenerator(generator.Generator):
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
         if offset and (not limit or (isinstance(limit, exp.Limit) and limit.is_limit_all)):
-            expression.limit(exp.Null(), copy=False)
+            copied = expression.limit(exp.Null(), copy=True)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
         return super().select_sql(expression)
 
     def createable_sql(self, expression: exp.Create, locations: defaultdict) -> str:
@@ -1065,10 +1074,12 @@ class SnowflakeGenerator(generator.Generator):
         # and add it later as part of the WITHIN GROUP clause
         if isinstance(this, exp.Order):
             copied = expression.copy()
-            copied.parent = expression.parent
             copied_order = copied.this
             assert isinstance(copied_order, exp.Order)
             copied.set("this", copied_order.this.pop())
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             expr_sql = super().arrayagg_sql(copied)
             return self.sql(exp.WithinGroup(this=expr_sql, expression=copied_order))
 
@@ -1123,14 +1134,17 @@ class SnowflakeGenerator(generator.Generator):
                     # Column case: SELECT AS STRUCT foo -> OBJECT_CONSTRUCT('foo', foo)
                     name = expr.this if isinstance(expr, exp.Alias) else expr
 
-                    object_construct_args.extend([exp.Literal.string(expr.alias_or_name), name])
+                    object_construct_args.extend(
+                        [exp.Literal.string(expr.alias_or_name), name.copy()]
+                    )
 
                 array_agg = exp.ArrayAgg(this=build_object_construct(args=object_construct_args))
 
-                first_expr.set("kind", None)
-                first_expr.set("expressions", [array_agg])
+                copied_select = first_expr.copy()
+                copied_select.set("kind", None)
+                copied_select.set("expressions", [array_agg])
 
-                return self.sql(first_expr.subquery())
+                return self.sql(copied_select.subquery())
 
         return inline_array_unless_query(self, expression)
 
@@ -1215,7 +1229,12 @@ class SnowflakeGenerator(generator.Generator):
             )
         ):
             # omit the default window from window ranking functions
-            expression.set("spec", None)
+            copied = expression.copy()
+            copied.set("spec", None)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            expression = copied
         return super().window_sql(expression)
 
     def withingroup_sql(self, expression: exp.WithinGroup) -> str:
@@ -1224,7 +1243,7 @@ class SnowflakeGenerator(generator.Generator):
         if isinstance(expression.this, exp.Mode) and not expression.this.this:
             order = expression.expression
             if isinstance(order, exp.Order) and len(order.expressions) == 1:
-                return self.sql(exp.Mode(this=order.expressions[0].this))
+                return self.sql(exp.Mode(this=order.expressions[0].this.copy()))
 
         return super().withingroup_sql(expression)
 
