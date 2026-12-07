@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import typing as t
+import weakref
 from collections import defaultdict
 from decimal import Decimal
 from functools import reduce, wraps
@@ -69,7 +70,9 @@ AFTER_HAVING_MODIFIER_TRANSFORMS: dict[str, t.Any] = {
 }
 
 
-_DISPATCH_CACHE: dict[type[Generator], dict[type[exp.Expr], t.Callable[..., str]]] = {}
+_DISPATCH_CACHE: weakref.WeakKeyDictionary[
+    type[Generator], dict[type[exp.Expr], t.Callable[..., str]]
+] = weakref.WeakKeyDictionary()
 
 
 def _build_dispatch(
@@ -718,11 +721,13 @@ class Generator:
     EXTRACT_DOW_IS_ZERO_BASED = True
     EXTRACT_ISODOW_SUPPORTED = True
 
-    # Override for sample variance; otherwise use the expression's function name.
+    # Override for sample variance / stddev; otherwise use the expression's function name.
     VARIANCE_NAME: str = ""
+    STDDEV_NAME: str = ""
 
-    # Whether VARIANCE natively returns zero for a single non-NULL value.
+    # Whether VARIANCE / STDDEV natively returns zero for a single non-NULL value.
     VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE = False
+    STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE = False
 
     # The syntax to use when altering the type of a column
     ALTER_SET_TYPE = "SET DATA TYPE"
@@ -2269,6 +2274,18 @@ class Generator:
         return f"{percent}{rows}{with_ties}"
 
     def filter_sql(self, expression: exp.Filter) -> str:
+        if (
+            isinstance(expression.this, (exp.Variance, exp.Stddev))
+            and expression.this.args.get("single_value_returns_zero")
+            and not self._in_window_this(expression)
+            and not (
+                self.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE
+                if isinstance(expression.this, exp.Variance)
+                else self.STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE
+            )
+        ):
+            return self._single_value_stat_sql(expression.this, filter_=expression)
+
         this = self.sql(expression, "this")
         where_expr = expression.expression
         if (
@@ -4217,13 +4234,22 @@ class Generator:
         return f"{self.seg('WHERE')}{self.sep()}{this}"
 
     def window_sql(self, expression: exp.Window) -> str:
+        stat_expr: exp.Expr | None = expression.this
+        filter_expr: exp.Filter | None = None
+        if isinstance(stat_expr, exp.Filter):
+            filter_expr = stat_expr
+            stat_expr = stat_expr.this
         if (
-            isinstance(expression.this, exp.Variance)
-            and expression.this.args.get("single_value_returns_zero")
+            isinstance(stat_expr, (exp.Variance, exp.Stddev))
+            and stat_expr.args.get("single_value_returns_zero")
             and expression.text("over") != "KEEP"
-            and not self.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE
+            and not (
+                self.VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE
+                if isinstance(stat_expr, exp.Variance)
+                else self.STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE
+            )
         ):
-            return self.variance_sql(expression.this, window=expression)
+            return self._single_value_stat_sql(stat_expr, window=expression, filter_=filter_expr)
 
         this = self.sql(expression, "this")
         partition = self.partition_by_sql(expression)
@@ -4887,13 +4913,17 @@ class Generator:
 
             if identifier_alias and not self.UNPIVOT_ALIASES_ARE_IDENTIFIERS:
                 copied = expression.copy()
-                copied.parent = expression.parent
                 copied.set("alias", exp.Literal.string(alias.output_name))
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
                 return self.alias_sql(copied)
             elif not identifier_alias and literal_alias and self.UNPIVOT_ALIASES_ARE_IDENTIFIERS:
                 copied = expression.copy()
-                copied.parent = expression.parent
                 copied.set("alias", exp.to_identifier(alias.output_name))
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
                 return self.alias_sql(copied)
 
         return self.alias_sql(expression)
@@ -7271,9 +7301,13 @@ class Generator:
 
     def arrayany_sql(self, expression: exp.ArrayAny) -> str:
         if self.CAN_IMPLEMENT_ARRAY_ANY:
-            filtered = exp.ArrayFilter(this=expression.this, expression=expression.expression)
+            this_copy = expression.this.copy() if expression.this is not None else None
+            expr_copy = expression.expression.copy() if expression.expression is not None else None
+            filtered = exp.ArrayFilter(this=this_copy, expression=expr_copy)
             filtered_not_empty = exp.ArraySize(this=filtered).neq(0)
-            original_is_empty = exp.ArraySize(this=expression.this).eq(0)
+            original_is_empty = exp.ArraySize(
+                this=expression.this.copy() if expression.this is not None else None
+            ).eq(0)
             return self.sql(exp.paren(original_is_empty.or_(filtered_not_empty)))
 
         import sqlglot.dialects.dialect
@@ -7285,15 +7319,21 @@ class Generator:
         return self.function_fallback_sql(expression)
 
     def struct_sql(self, expression: exp.Struct) -> str:
-        expression.set(
-            "expressions",
-            [
-                exp.alias_(e.expression, e.name if e.this.is_string else e.this)
-                if isinstance(e, exp.PropertyEQ)
-                else e
-                for e in expression.expressions
-            ],
-        )
+        if any(isinstance(e, exp.PropertyEQ) for e in expression.expressions):
+            copied = expression.copy()
+            copied.set(
+                "expressions",
+                [
+                    exp.alias_(e.expression, e.name if e.this.is_string else e.this, copy=False)
+                    if isinstance(e, exp.PropertyEQ)
+                    else e
+                    for e in copied.expressions
+                ],
+            )
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
+            return self.function_fallback_sql(copied)
 
         return self.function_fallback_sql(expression)
 
@@ -7423,9 +7463,6 @@ class Generator:
 
                 if mods and mods[0].this is not None:
                     copied = expression.copy()
-                    copied.parent = expression.parent
-                    copied.arg_key = expression.arg_key
-                    copied.index = expression.index
                     copied_mods = sorted(
                         find_all_in_scope(copied, exp.HavingMax, exp.Order, exp.Limit),
                         key=lambda x: (
@@ -7438,6 +7475,9 @@ class Generator:
                     inline = expression.__class__(this=mod.this.copy())
                     inline.meta["inline"] = True
                     mod.this.replace(inline)
+                    copied.parent = expression.parent
+                    copied.arg_key = expression.arg_key
+                    copied.index = expression.index
                     return self.sql(copied.this)
 
             agg_func = expression.find(exp.AggFunc)
@@ -8001,37 +8041,70 @@ class Generator:
             self.unsupported("ARRAY_SORT only sorts ascending with NULLs last")
         return self.func("ARRAY_SORT", expression.this, expression.expression)
 
-    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
-        this = expression.this
-        name = self.VARIANCE_NAME or self.function_name(expression)
-        if not expression.args.get("single_value_returns_zero"):
-            return self.func(name, this)
-
+    @staticmethod
+    def _in_window_this(expression: exp.Expr) -> bool:
         node: exp.Expr = expression
         while node.parent and not isinstance(node.parent, (exp.Window, exp.AggFunc, exp.Select)):
             node = node.parent
-        if window is None and isinstance(node.parent, exp.Window) and node.arg_key == "this":
-            self.unsupported("VARIANCE returning 0 for a single value is not supported in a window")
+        return isinstance(node.parent, exp.Window) and node.arg_key == "this"
+
+    def _single_value_stat_sql(
+        self,
+        expression: exp.Variance | exp.Stddev,
+        window: exp.Window | None = None,
+        filter_: exp.Filter | None = None,
+    ) -> str:
+        this = expression.this
+        name = (
+            self.VARIANCE_NAME if isinstance(expression, exp.Variance) else self.STDDEV_NAME
+        ) or self.function_name(expression)
+        if not expression.args.get("single_value_returns_zero"):
+            return self.func(name, this)
+
+        if window is None and self._in_window_this(expression):
+            stat_label = "VARIANCE" if isinstance(expression, exp.Variance) else "STDDEV"
+            self.unsupported(
+                f"{stat_label} returning 0 for a single value is not supported in a window"
+            )
+            if filter_ is not None:
+                copied_expr = expression.copy()
+                copied_expr.set("single_value_returns_zero", None)
+                copied_filter = filter_.copy()
+                copied_filter.set("this", copied_expr)
+                return self.sql(copied_filter)
             return self.func(name, this)
 
         copied = expression.copy()
         copied.set("single_value_returns_zero", None)
-        count: exp.Expr
-        variance: exp.Expr = copied
-        if window:
-            count = window.copy()
-            count.set("this", exp.Count(this=this.copy() if this is not None else None))
-            variance = window.copy()
-            variance.set("this", copied)
-        else:
-            count = exp.Count(this=this.copy() if this is not None else None)
+        count: exp.Expr = exp.Count(this=this.copy() if this is not None else None)
+        stat: exp.Expr = copied
+        if filter_ is not None:
+            count_filter = filter_.copy()
+            count_filter.set("this", count)
+            count = count_filter
+            stat_filter = filter_.copy()
+            stat_filter.set("this", stat)
+            stat = stat_filter
+        if window is not None:
+            count_win = window.copy()
+            count_win.set("this", count)
+            count = count_win
+            stat_win = window.copy()
+            stat_win.set("this", stat)
+            stat = stat_win
 
         return self.sql(
             exp.case(count, copy=False)
             .when(0, exp.null(), copy=False)
             .when(1, 0, copy=False)
-            .else_(variance, copy=False)
+            .else_(stat, copy=False)
         )
+
+    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
+        return self._single_value_stat_sql(expression, window=window)
+
+    def stddev_sql(self, expression: exp.Stddev, window: exp.Window | None = None) -> str:
+        return self._single_value_stat_sql(expression, window=window)
 
     def arraysize_sql(self, expression: exp.ArraySize) -> str:
         dim = expression.expression
@@ -8347,22 +8420,29 @@ class Generator:
     def getextract_sql(self, expression: exp.GetExtract) -> str:
         this = expression.this
         expr = expression.expression
+        if this is None or expr is None:
+            return self.function_fallback_sql(expression)
 
-        if not this.type or not expression.type:
+        this_copy = this.copy()
+        if not this_copy.type or not expression.type:
             import sqlglot.optimizer.annotate_types
 
-            this = sqlglot.optimizer.annotate_types.annotate_types(this, dialect=self.dialect)
+            this_copy = sqlglot.optimizer.annotate_types.annotate_types(
+                this_copy, dialect=self.dialect
+            )
 
-        if this.is_type(*(exp.DType.ARRAY, exp.DType.MAP)):
-            return self.sql(exp.Bracket(this=this, expressions=[expr]))
+        if this_copy.is_type(*(exp.DType.ARRAY, exp.DType.MAP)):
+            return self.sql(exp.Bracket(this=this_copy, expressions=[expr.copy()]))
 
-        return self.sql(exp.JSONExtract(this=this, expression=self.dialect.to_json_path(expr)))
+        return self.sql(
+            exp.JSONExtract(this=this_copy, expression=self.dialect.to_json_path(expr.copy()))
+        )
 
     def datefromunixdate_sql(self, expression: exp.DateFromUnixDate) -> str:
         return self.sql(
             exp.DateAdd(
                 this=exp.cast(exp.Literal.string("1970-01-01"), exp.DType.DATE),
-                expression=expression.this,
+                expression=expression.this.copy() if expression.this is not None else None,
                 unit=exp.var("DAY"),
             )
         )

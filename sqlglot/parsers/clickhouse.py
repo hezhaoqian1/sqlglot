@@ -344,6 +344,8 @@ class ClickHouseParser(parser.Parser):
         "COUNTMATCHES": exp.RegexpCount.from_arg_list,
         "CITYHASH64": exp.CityHash64.from_arg_list,
         "COSINEDISTANCE": exp.CosineDistance.from_arg_list,
+        "COVARPOP": exp.CovarPop.from_arg_list,
+        "COVARSAMP": exp.CovarSamp.from_arg_list,
         "VERSION": exp.CurrentVersion.from_arg_list,
         "DATE_ADD": build_date_delta(exp.DateAdd, default_unit=None),
         "DATEADD": build_date_delta(exp.DateAdd, default_unit=None),
@@ -401,6 +403,9 @@ class ClickHouseParser(parser.Parser):
             decimals=seq_get(args, 1),
             truncate=exp.Literal.string("ROUND_HALF_EVEN"),
         ),
+        "STD": exp.StddevPop.from_arg_list,
+        "STDDEVPOP": exp.StddevPop.from_arg_list,
+        "STDDEVSAMP": exp.StddevSamp.from_arg_list,
         "STR_TO_DATE": _build_str_to_date,
         "TIMESTAMP_SUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
@@ -431,6 +436,8 @@ class ClickHouseParser(parser.Parser):
         "JAROWINKLERSIMILARITY": exp.JarowinklerSimilarity.from_arg_list,
         "LEVENSHTEINDISTANCE": exp.Levenshtein.from_arg_list,
         "UTCTIMESTAMP": exp.UtcTimestamp.from_arg_list,
+        "VARPOP": exp.VariancePop.from_arg_list,
+        "VARSAMP": exp.Variance.from_arg_list,
     }
 
     AGG_FUNCTIONS: t.ClassVar = _AGG_FUNCTIONS

@@ -155,6 +155,7 @@ class MySQLGenerator(generator.Generator):
     EXTRACT_ISODOW_SUPPORTED = False
     BYTE_STRING_FUNCTION = "UNHEX"
     VARIANCE_NAME = "VAR_SAMP"
+    STDDEV_NAME = "STDDEV_SAMP"
     SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
@@ -248,7 +249,6 @@ class MySQLGenerator(generator.Generator):
                 transforms.unnest_generate_date_array_using_recursive_cte,
             ]
         ),
-        exp.Stddev: rename_func("STDDEV_SAMP"),
         exp.StrPosition: lambda self, e: strposition_sql(
             self, e, func_name="LOCATE", supports_position=True
         ),

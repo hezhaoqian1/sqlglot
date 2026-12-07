@@ -120,15 +120,18 @@ class _SelectPushdownInfo:
                     self.invalid_star = True
                 continue
 
+            is_named_col = isinstance(projection, exp.Column) and isinstance(
+                projection.this, exp.Identifier
+            )
             if isinstance(projection, exp.Alias):
                 name = projection.alias
                 aliases[name] = projection.this
             else:
                 name = projection.name
-                if name:
+                if name or is_named_col:
                     aliases[name] = projection
 
-            if name:
+            if isinstance(projection, exp.Alias) or is_named_col or name:
                 select_names.add(name)
                 lower = name.lower()
                 select_names_lower[lower] = select_names_lower.get(lower, 0) + 1

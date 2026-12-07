@@ -91,11 +91,15 @@ class ExasolParser(parser.Parser):
         ),
         "REGEXP_SUBSTR": exp.RegexpExtract.from_arg_list,
         "REGEXP_REPLACE": _build_regexp_replace,
+        "STDDEV": lambda args: exp.Stddev(this=seq_get(args, 0), single_value_returns_zero=True),
         "TRUNC": build_formatted_trunc,
         "TRUNCATE": build_formatted_trunc,
         "TO_CHAR": build_timetostr_or_tochar,
         "TO_DATE": build_formatted_time(exp.TsOrDsToDate),
         "USER": exp.CurrentUser.from_arg_list,
+        "VARIANCE": lambda args: exp.Variance(
+            this=seq_get(args, 0), single_value_returns_zero=True
+        ),
         "VAR_POP": exp.VariancePop.from_arg_list,
         "ZEROIFNULL": _build_zeroifnull,
     }

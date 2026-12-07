@@ -193,6 +193,7 @@ class TSQLGenerator(generator.Generator):
     FLAT_BITWISE_PRECEDENCE = True
     BITWISE_EQUAL_ADDITIVE_PRECEDENCE = True
     LEFT_RIGHT_NEGATIVE_MODE = "error"
+    STDDEV_NAME = "STDEV"
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
         exp.Create,
@@ -277,7 +278,6 @@ class TSQLGenerator(generator.Generator):
                 transforms.unnest_generate_date_array_using_recursive_cte,
             ]
         ),
-        exp.Stddev: rename_func("STDEV"),
         exp.StrPosition: lambda self, e: strposition_sql(
             self, e, func_name="CHARINDEX", supports_position=True, supports_clamp_position=True
         ),

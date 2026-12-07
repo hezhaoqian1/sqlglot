@@ -108,6 +108,7 @@ class OracleParser(parser.Parser):
         "NVL": lambda args: build_coalesce(args, is_nvl=True),
         "REGEXP_SUBSTR": _build_regexp_substr,
         "SQUARE": lambda args: exp.Pow(this=seq_get(args, 0), expression=exp.Literal.number(2)),
+        "STDDEV": lambda args: exp.Stddev(this=seq_get(args, 0), single_value_returns_zero=True),
         "TO_CHAR": build_timetostr_or_tochar,
         "TO_TIMESTAMP": _build_to_timestamp,
         "TO_DATE": _build_str_to_time(exp.StrToDate),

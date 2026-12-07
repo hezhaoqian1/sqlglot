@@ -312,6 +312,8 @@ class Skewness(Expression, AggFunc):
 
 
 class Stddev(Expression, AggFunc):
+    # single_value_returns_zero: Oracle/Exasol STDDEV returns 0 instead of NULL for a single value
+    arg_types = {"this": True, "single_value_returns_zero": False}
     _sql_names = ["STDDEV", "STDEV"]
 
 

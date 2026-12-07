@@ -842,9 +842,17 @@ class PrestoGenerator(generator.Generator):
 
     def datatype_sql(self, expression: exp.DataType) -> str:
         if not self.SUPPORTS_TEMPORAL_PRECISION and expression.this in exp.DataType.TEMPORAL_TYPES:
-            if expression.expressions and expression.expressions[0].name != "3":
-                self.unsupported("Presto only supports millisecond precision for temporal types")
-            expression.set("expressions", None)
+            if expression.expressions:
+                if expression.expressions[0].name != "3":
+                    self.unsupported(
+                        "Presto only supports millisecond precision for temporal types"
+                    )
+                copied = expression.copy()
+                copied.set("expressions", None)
+                copied.parent = expression.parent
+                copied.arg_key = expression.arg_key
+                copied.index = expression.index
+                expression = copied
         return super().datatype_sql(expression)
 
     def exists_sql(self, expression: exp.Exists) -> str:
@@ -925,8 +933,10 @@ class PrestoGenerator(generator.Generator):
 
         if not (is_json or typed_this.is_type(exp.DType.JSON)):
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.set("this", exp.cast(this.copy(), exp.DType.JSON))
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             return self.function_fallback_sql(copied)
 
         return self.function_fallback_sql(expression)
@@ -1057,8 +1067,10 @@ class PrestoGenerator(generator.Generator):
         schema = expression.this
         if kind == "VIEW" and schema.expressions:
             copied = expression.copy()
-            copied.parent = expression.parent
             copied.this.set("expressions", None)
+            copied.parent = expression.parent
+            copied.arg_key = expression.arg_key
+            copied.index = expression.index
             expression = copied
         return super().create_sql(expression)
 
@@ -1073,7 +1085,6 @@ class PrestoGenerator(generator.Generator):
             return super().delete_sql(expression)
 
         copied = expression.copy()
-        copied.parent = expression.parent
         copied_tables = copied.args.get("tables") or [copied.this]
         table = copied_tables[0]
         copied.set("this", table)
@@ -1087,6 +1098,9 @@ class PrestoGenerator(generator.Generator):
                 if alias_lower:
                     _rewrite_delete_alias_columns(copied, alias_lower, table)
 
+        copied.parent = expression.parent
+        copied.arg_key = expression.arg_key
+        copied.index = expression.index
         return super().delete_sql(copied)
 
     def jsonextract_sql(self, expression: exp.JSONExtract) -> str:
