@@ -78,6 +78,17 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT typeof(COALESCE(1.0, 1e0))",
             "SELECT typeof(COALESCE(1e0, 1.0))",
             "SELECT COALESCE('a', 'b' COLLATE 'nocase') = 'A'",
+            # Audit #1.1: TRY_CAST / non-ISO / numeric literal casts can evaluate to NULL.
+            "SELECT COALESCE(TRY_CAST('20240101' AS DATE), DATE '2024-01-02')",
+            "SELECT COALESCE(TRY_CAST('2024-W01-1' AS DATE), DATE '2024-01-02')",
+            "SELECT COALESCE(TRY_CAST(20240101 AS DATE), DATE '2024-01-02')",
+            # c3250500 07:21 & Audit #1.3: leading-zero / edge fixed-point decimals.
+            "SELECT typeof(COALESCE(01.0, 20.0))",
+            "SELECT typeof(COALESCE(00.5, 10.5))",
+            "SELECT typeof(COALESCE(0.5, 00.5))",
+            "SELECT typeof(COALESCE(01.0, 1.0))",
+            "SELECT typeof(COALESCE(.5, 0.5))",
+            "SELECT typeof(COALESCE(0., 0.0))",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
@@ -113,6 +124,8 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             "SELECT id FROM t WHERE COALESCE(d, CAST(16777216.0 AS FLOAT)) = 16777217 ORDER BY id",
             # Blocker #4: unknown non-Column kept_args (LIST_EXTRACT) must not bypass guard.
             "SELECT id FROM t WHERE COALESCE(LIST_EXTRACT([d], 1), 9007199254740993) = 9007199254740992 ORDER BY id",
+            # Audit #1.1: TRY_CAST in comparison rewrite must not drop fallback DATE.
+            "SELECT COALESCE(x, TRY_CAST('20240101' AS DATE), DATE '2024-01-02') = DATE '2024-01-02' FROM (VALUES (CAST(NULL AS DATE))) AS v(x)",
         ]
         for sql in cases:
             with self.subTest(sql=sql):
@@ -187,6 +200,15 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
         malformed_res = simplify(malformed_coalesce, dialect="duckdb", coalesce_simplification=True)
         self.assertIsInstance(malformed_res, exp.Coalesce)
 
+        # Programmatic leading-dot literal '.5' vs '0.5' must not fold.
+        dot_coal = exp.Coalesce(
+            this=exp.Literal(this=".5", is_string=False),
+            expressions=[exp.Literal(this="0.5", is_string=False)],
+        )
+        self.assertIsInstance(
+            simplify(dot_coal, dialect="duckdb", coalesce_simplification=True), exp.Coalesce
+        )
+
         # Unannotated columns on a concrete dialect must not fold (type could be DOUBLE/FLOAT/VARCHAR/DATE).
         for sql in (
             "SELECT typeof(COALESCE(1, d)) FROM t ORDER BY id",
@@ -221,6 +243,44 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
             ("clickhouse", "SELECT COALESCE(2.0, CAST(1 AS Decimal(2, 1)))"),
             ("clickhouse", "SELECT id FROM t WHERE COALESCE(CAST(n AS Decimal(2, 1)), 2.0) = 2.0"),
             ("tsql", "SELECT COALESCE('a', CAST('b' AS TEXT)) = 'a'"),
+            ("oracle", "SELECT COALESCE('a', CAST('b' AS TEXT)) = 'a' FROM DUAL"),
+            ("mysql", "SELECT COALESCE('a', CAST('b' AS TEXT)) = 'a'"),
+            ("oracle", "SELECT COALESCE('', 'fallback') FROM DUAL"),
+            ("oracle", "SELECT COALESCE(t.s, '', 'fallback') = 'fallback' FROM t"),
+            (
+                "bigquery",
+                "SELECT COALESCE(SAFE_CAST('2024-01-01 12:34:56' AS DATE), DATE '2024-01-02')",
+            ),
+            (
+                "",
+                "SELECT COALESCE(CAST(TS_OR_DS_TO_DATE('2024-01-01 12') AS DATE), DATE '2024-01-02')",
+            ),
+            (
+                "",
+                "SELECT COALESCE(CAST(TS_OR_DS_TO_DATE('2024-01-01 120000') AS DATE), DATE '2024-01-02')",
+            ),
+            (
+                "",
+                "SELECT COALESCE(CAST(TS_OR_DS_TO_DATE('2024-01-01') AS DATE), DATE '2024-01-02')",
+            ),
+            ("postgres", "SELECT COALESCE(1e20, CAST(1 AS DOUBLE PRECISION)) + 1 = 1e20"),
+            ("oracle", "SELECT COALESCE(1e20, CAST(1 AS BINARY_DOUBLE)) FROM DUAL"),
+            ("duckdb", "SELECT COALESCE(1e400, 1e0)"),
+            ("spark", "SELECT COALESCE(01.0, 20.0)"),
+            ("spark", "SELECT COALESCE(00.5, 10.5)"),
+            ("spark", "SELECT COALESCE(0.5, 1.5)"),
+            ("snowflake", "SELECT COALESCE(0.5, 1.5)"),
+            ("duckdb", "SELECT COALESCE(01.0, 20.0)"),
+            ("duckdb", "SELECT COALESCE(0.5, 00.5)"),
+            ("duckdb", "SELECT COALESCE(0., 0.0)"),
+            (
+                "postgres",
+                "SELECT COALESCE(1, CAST(json_array_elements_text('[10, 20, 30]') AS INT))",
+            ),
+            (
+                "postgres",
+                "SELECT id FROM t WHERE COALESCE(CAST(s AS BPCHAR), CAST('a' AS BPCHAR)) = CAST('a' AS BPCHAR)",
+            ),
             ("duckdb", "SELECT COALESCE('2', -'10')"),
             ("duckdb", "SELECT COALESCE(TRUE, -TRUE)"),
             ("duckdb", "SELECT COALESCE(DATE '2024-01-01', -DATE '2024-01-02')"),
@@ -280,6 +340,24 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
         self.assertIn("COALESCE", unannotated_err)
         with self.assertRaises(duckdb.BinderException):
             self.con.execute(unannotated_err).fetchall()
+
+        # Formatted CAST and Spark/Hive safe TO_DATE with Python-3.11-only compact/hour-only
+        # timestamps must not fold to TRUE.
+        for dialect, sql in (
+            (
+                "bigquery",
+                "SELECT CAST('2024-01-02' AS DATE FORMAT 'YYYY-DD-MM') = DATE '2024-01-02'",
+            ),
+            ("spark", "SELECT TO_DATE('2024-01-01 12') = DATE '2024-01-01'"),
+            ("spark", "SELECT TO_DATE('2024-01-01 120000') = DATE '2024-01-01'"),
+        ):
+            with self.subTest(date_fold_dialect=dialect, sql=sql):
+                res = simplify(
+                    annotate_types(sqlglot.parse_one(sql, read=dialect), dialect=dialect),
+                    dialect=dialect,
+                    coalesce_simplification=True,
+                )
+                self.assertNotEqual(res.sql(dialect), "SELECT TRUE")
 
         # SQLite flexible-typing parity: must preserve results too.
         for sql in (
@@ -352,6 +430,11 @@ class TestOptSimp2CoalesceUnknownType(unittest.TestCase):
 
         opt_same_dec = self._assert_duckdb_matches("SELECT CAST(COALESCE(1.0, 2.0) AS VARCHAR)")
         self.assertNotIn("COALESCE", opt_same_dec)
+
+        opt_same_zero_dec = self._assert_duckdb_matches(
+            "SELECT CAST(COALESCE(0.5, 0.2) AS VARCHAR)"
+        )
+        self.assertNotIn("COALESCE", opt_same_zero_dec)
 
         opt_wider_int = self._assert_duckdb_matches("SELECT typeof(COALESCE(9007199254740993, 2))")
         self.assertNotIn("COALESCE", opt_wider_int)

@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 import logging
 import functools
 import itertools
+import math
 import re
 import typing as t
 from collections import deque, defaultdict
@@ -40,6 +41,7 @@ logger = logging.getLogger("sqlglot")
 FINAL = "final"
 
 SUBMICROSECOND_PRECISION = re.compile(r"[.,]\d{7}")
+ISO_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}(?:$|[ T]\d{2}:\d{2})")
 
 COMPARABLE_TEMPORAL_TYPES = (
     exp.DType.DATE,
@@ -338,16 +340,37 @@ _OPAQUE_COALESCE_TYPES: set[exp.DType] = {
 }
 _UNPARAM_UNSAFE_COALESCE_TYPES: set[exp.DType] = {
     exp.DType.DECIMAL,
+    exp.DType.BIGDECIMAL,
+    exp.DType.UDECIMAL,
+    exp.DType.DECIMAL32,
+    exp.DType.DECIMAL64,
+    exp.DType.DECIMAL128,
+    exp.DType.DECIMAL256,
     exp.DType.CHAR,
     exp.DType.NCHAR,
+    exp.DType.BPCHAR,
     exp.DType.BINARY,
     exp.DType.VARBINARY,
+    exp.DType.FIXEDSTRING,
 }
+_SCIENTIFIC_EXACT_DIALECTS: frozenset[str] = frozenset({"Postgres", "Oracle"})
+_DISALLOW_VARCHAR_TEXT_EQUIV_DIALECTS: frozenset[str] = frozenset(
+    {"TSQL", "Oracle", "MySQL", "Redshift"}
+)
 _FLOAT32_EXACT_INT_MAX = 1 << 24
 
-
-def _is_dialect(dialect: Dialect, name: str) -> bool:
-    return any(cls.__name__ == name for cls in type(dialect).__mro__)
+_DT_TINYINT: exp.DataType = exp.DataType.build(exp.DType.TINYINT)
+_DT_SMALLINT: exp.DataType = exp.DataType.build(exp.DType.SMALLINT)
+_DT_INT: exp.DataType = exp.DataType.build(exp.DType.INT)
+_DT_BIGINT: exp.DataType = exp.DataType.build(exp.DType.BIGINT)
+_DT_UTINYINT: exp.DataType = exp.DataType.build(exp.DType.UTINYINT)
+_DT_USMALLINT: exp.DataType = exp.DataType.build(exp.DType.USMALLINT)
+_DT_UINT: exp.DataType = exp.DataType.build(exp.DType.UINT)
+_DT_UBIGINT: exp.DataType = exp.DataType.build(exp.DType.UBIGINT)
+_DT_DOUBLE: exp.DataType = exp.DataType.build(exp.DType.DOUBLE)
+_DT_BOOLEAN: exp.DataType = exp.DataType.build(exp.DType.BOOLEAN)
+_DT_VARCHAR: exp.DataType = exp.DataType.build(exp.DType.VARCHAR)
+_DT_DATE: exp.DataType = exp.DataType.build(exp.DType.DATE)
 
 
 def _int_literal_value(arg: exp.Expr) -> int | None:
@@ -366,54 +389,65 @@ def _int_literal_value(arg: exp.Expr) -> int | None:
     return None
 
 
-def _int_literal_data_type(val: int, dialect: Dialect) -> exp.DataType | None:
-    if _is_dialect(dialect, "ClickHouse"):
+def _int_literal_data_type(val: int, *, is_clickhouse: bool) -> exp.DataType | None:
+    if is_clickhouse:
         if 0 <= val <= 255:
-            return exp.DataType.build(exp.DType.UTINYINT)
+            return _DT_UTINYINT
         if 256 <= val <= 65535:
-            return exp.DataType.build(exp.DType.USMALLINT)
+            return _DT_USMALLINT
         if 65536 <= val <= 4294967295:
-            return exp.DataType.build(exp.DType.UINT)
+            return _DT_UINT
         if 4294967296 <= val <= 18446744073709551615:
-            return exp.DataType.build(exp.DType.UBIGINT)
+            return _DT_UBIGINT
         if -128 <= val < 0:
-            return exp.DataType.build(exp.DType.TINYINT)
+            return _DT_TINYINT
         if -32768 <= val < -128:
-            return exp.DataType.build(exp.DType.SMALLINT)
+            return _DT_SMALLINT
         if -2147483648 <= val < -32768:
-            return exp.DataType.build(exp.DType.INT)
+            return _DT_INT
         if -9223372036854775808 <= val < -2147483648:
-            return exp.DataType.build(exp.DType.BIGINT)
+            return _DT_BIGINT
         return None
     if -2147483647 <= val <= 2147483647:
-        return exp.DataType.build(exp.DType.INT)
+        return _DT_INT
     if -9223372036854775807 <= val <= 9223372036854775807 and val != -2147483648:
-        return exp.DataType.build(exp.DType.BIGINT)
+        return _DT_BIGINT
     return None
 
 
-def _decimal_literal_data_type(raw: str) -> tuple[exp.DataType, bool] | None:
+def _decimal_literal_data_type(
+    raw: str, *, is_scientific_exact: bool = False
+) -> tuple[exp.DataType, bool] | None:
     text = raw.strip().lstrip("+-").replace("_", "")
     if not text or text.lower().startswith("0x"):
         return None
     if "e" in text or "E" in text:
+        if is_scientific_exact:
+            return None
         try:
-            float(text)
+            if not math.isfinite(float(text)):
+                return None
         except ValueError:
             return None
-        return (exp.DataType.build(exp.DType.DOUBLE), False)
+        return (_DT_DOUBLE, False)
     if "." in text:
         int_part, frac_part = text.split(".", 1)
         if (
-            (int_part or frac_part)
-            and (not int_part or int_part.isdigit())
-            and (not frac_part or frac_part.isdigit())
+            int_part
+            and frac_part
+            and int_part.isdigit()
+            and frac_part.isdigit()
+            and not (len(int_part) > 1 and int_part[0] == "0")
         ):
+            sig_int = int_part.lstrip("0")
+            precision = len(sig_int) + len(frac_part)
+            if precision == 0:
+                return None
             return (
                 exp.DataType(
                     this=exp.DType.DECIMAL,
                     expressions=[
-                        exp.DataTypeParam(this=exp.Literal.number(len(int_part) + len(frac_part))),
+                        exp.DataTypeParam(this=exp.Literal.number(precision)),
                         exp.DataTypeParam(this=exp.Literal.number(len(frac_part))),
                     ],
                 ),
@@ -422,7 +456,12 @@ def _decimal_literal_data_type(raw: str) -> tuple[exp.DataType, bool] | None:
     return None
 
 
-def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> tuple[exp.DataType, bool] | None:
+def _coalesce_arg_type(
+    arg: exp.Expr,
+    *,
+    is_clickhouse: bool = False,
+    is_scientific_exact: bool = False,
+) -> tuple[exp.DataType, bool] | None:
     unwrapped = arg.unnest()
     if isinstance(unwrapped, exp.Null):
         return None
@@ -444,10 +483,10 @@ def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> tuple[exp.DataType, b
             if isinstance(val, int):
                 if negated:
                     val = -val
-                dt = _int_literal_data_type(val, dialect)
+                dt = _int_literal_data_type(val, is_clickhouse=is_clickhouse)
                 return (dt, False) if dt is not None else None
             return None
-        return _decimal_literal_data_type(lit.this)
+        return _decimal_literal_data_type(lit.this, is_scientific_exact=is_scientific_exact)
 
     dtype = arg.type
     if (
@@ -461,16 +500,16 @@ def _coalesce_arg_type(arg: exp.Expr, dialect: Dialect) -> tuple[exp.DataType, b
         return (dtype, False)
 
     if isinstance(unwrapped, exp.Boolean):
-        return (exp.DataType.build(exp.DType.BOOLEAN), False)
+        return (_DT_BOOLEAN, False)
     if isinstance(unwrapped, exp.Literal) and unwrapped.is_string:
-        return (exp.DataType.build(exp.DType.VARCHAR), False)
+        return (_DT_VARCHAR, False)
     if isinstance(unwrapped, (exp.Cast, exp.TryCast)):
         to = unwrapped.args.get("to")
         if isinstance(to, exp.DataType) and not to.is_type(exp.DType.UNKNOWN, exp.DType.NULL):
             return (to, False)
         return None
     if _is_date_literal(unwrapped):
-        return (exp.DataType.build(exp.DType.DATE), False)
+        return (_DT_DATE, False)
     return None
 
 
@@ -486,7 +525,8 @@ def _is_unsafe_coalesce_type(dtype: exp.DataType) -> bool:
 def _type_dominates(
     kept_info: tuple[exp.DataType, bool],
     dropped_info: tuple[exp.DataType, bool],
-    dialect: Dialect,
+    *,
+    allow_varchar_text_equiv: bool = True,
 ) -> bool:
     kept, kept_dec_lit = kept_info
     dropped, dropped_dec_lit = dropped_info
@@ -508,7 +548,7 @@ def _type_dominates(
     if kept.this == dropped.this:
         return True
     if (
-        not _is_dialect(dialect, "TSQL")
+        allow_varchar_text_equiv
         and kept.this in _UNBOUNDED_TEXT_TYPES
         and dropped.this in _UNBOUNDED_TEXT_TYPES
     ):
@@ -527,18 +567,22 @@ def _type_dominates(
 def _coalesce_types_compatible(
     kept_args: t.Sequence[exp.Expr],
     dropped_args: t.Sequence[exp.Expr],
-    dialect: Dialect,
     *,
+    is_base_dialect: bool = False,
+    is_clickhouse: bool = False,
+    is_scientific_exact: bool = False,
+    allow_varchar_text_equiv: bool = True,
+    has_collate: bool = True,
     other: exp.Expr | None = None,
     is_comparison: bool = False,
 ) -> bool:
-    for arg in (*kept_args, *dropped_args):
-        if arg.find(exp.Collate):
+    if has_collate:
+        for arg in (*kept_args, *dropped_args):
+            if arg.find(exp.Collate):
+                return False
+        if other is not None and other.find(exp.Collate):
             return False
-    if other is not None and other.find(exp.Collate):
-        return False
 
-    is_base_dialect = type(dialect) is Dialect
     kept_types: list[tuple[exp.DataType, bool]] = []
     dropped_types: list[tuple[exp.DataType, bool]] = []
     has_unknown_kept = False
@@ -548,8 +592,13 @@ def _coalesce_types_compatible(
         unwrapped = arg.unnest()
         if isinstance(unwrapped, exp.Null):
             continue
-        if (kt := _coalesce_arg_type(arg, dialect)) is not None:
-            kept_types.append(kt)
+        if (
+            kt := _coalesce_arg_type(
+                arg, is_clickhouse=is_clickhouse, is_scientific_exact=is_scientific_exact
+            )
+        ) is not None:
+            if kt not in kept_types:
+                kept_types.append(kt)
         elif isinstance(unwrapped, exp.Column) or (
             is_base_dialect and isinstance(unwrapped, exp.Window)
         ):
@@ -561,15 +610,26 @@ def _coalesce_types_compatible(
         unwrapped = arg.unnest()
         if isinstance(unwrapped, exp.Null):
             continue
-        if (dt := _coalesce_arg_type(arg, dialect)) is not None:
-            dropped_types.append(dt)
+        if (
+            dt := _coalesce_arg_type(
+                arg, is_clickhouse=is_clickhouse, is_scientific_exact=is_scientific_exact
+            )
+        ) is not None:
+            if not dropped_types or dt not in dropped_types:
+                dropped_types.append(dt)
         elif is_base_dialect and isinstance(unwrapped, exp.Column):
             has_unknown_dropped = True
         else:
             return False
 
     other_is_null = other is not None and isinstance(other.unnest(), exp.Null)
-    other_type = None if other is None or other_is_null else _coalesce_arg_type(other, dialect)
+    other_type = (
+        None
+        if other is None or other_is_null
+        else _coalesce_arg_type(
+            other, is_clickhouse=is_clickhouse, is_scientific_exact=is_scientific_exact
+        )
+    )
     if is_comparison and other is not None and not other_is_null and other_type is None:
         return False
 
@@ -583,8 +643,12 @@ def _coalesce_types_compatible(
             check_types = kept_types or dropped_types[:1]
             if any(
                 not (
-                    _type_dominates(t1, other_type, dialect)
-                    or _type_dominates(other_type, t1, dialect)
+                    _type_dominates(
+                        t1, other_type, allow_varchar_text_equiv=allow_varchar_text_equiv
+                    )
+                    or _type_dominates(
+                        other_type, t1, allow_varchar_text_equiv=allow_varchar_text_equiv
+                    )
                 )
                 for t1 in check_types
             ):
@@ -608,23 +672,34 @@ def _coalesce_types_compatible(
             if val is None or not (low <= val <= _FLOAT32_EXACT_INT_MAX):
                 return False
 
-    all_types = [*kept_types, *dropped_types]
+    all_types = list(dict.fromkeys((*kept_types, *dropped_types)))
     for i, t1 in enumerate(all_types):
         for t2 in all_types[i + 1 :]:
-            if not (_type_dominates(t1, t2, dialect) or _type_dominates(t2, t1, dialect)):
+            if not (
+                _type_dominates(t1, t2, allow_varchar_text_equiv=allow_varchar_text_equiv)
+                or _type_dominates(t2, t1, allow_varchar_text_equiv=allow_varchar_text_equiv)
+            ):
                 return False
 
     if kept_types and not all(
-        any(_type_dominates(kt, dt, dialect) for kt in kept_types) for dt in dropped_types
+        any(
+            _type_dominates(kt, dt, allow_varchar_text_equiv=allow_varchar_text_equiv)
+            for kt in kept_types
+        )
+        for dt in dropped_types
     ):
         return False
 
-    if not all(_type_dominates(dropped_types[0], dt, dialect) for dt in dropped_types[1:]):
+    if not all(
+        _type_dominates(dropped_types[0], dt, allow_varchar_text_equiv=allow_varchar_text_equiv)
+        for dt in dropped_types[1:]
+    ):
         return False
 
     if is_comparison and other_type is not None:
         if not all(
-            _type_dominates(t1, other_type, dialect) or _type_dominates(other_type, t1, dialect)
+            _type_dominates(t1, other_type, allow_varchar_text_equiv=allow_varchar_text_equiv)
+            or _type_dominates(other_type, t1, allow_varchar_text_equiv=allow_varchar_text_equiv)
             for t1 in all_types
         ):
             return False
@@ -632,8 +707,19 @@ def _coalesce_types_compatible(
     return True
 
 
-def _is_nonnull_constant(expression: exp.Expr) -> bool:
-    return isinstance(expression, exp.NONNULL_CONSTANTS) or _is_date_literal(expression)
+def _is_nonnull_constant(expression: exp.Expr, *, is_oracle: bool = False) -> bool:
+    if isinstance(expression, exp.NONNULL_CONSTANTS):
+        if (
+            is_oracle
+            and isinstance(expression, exp.Literal)
+            and expression.is_string
+            and not expression.this
+        ):
+            return False
+        return True
+    return (
+        type(expression) is exp.Cast and extract_date(expression, allow_ts_or_ds=False) is not None
+    )
 
 
 def _starts_with_subquery_predicate(expression: exp.Expr | None) -> bool:
@@ -735,6 +821,7 @@ _SET_RETURNING_FUNCS = (
     exp.UDTF,
     exp.ExplodingGenerateSeries,
 )
+_SET_RETURNING_FUNCS_WITH_ANON = (*_SET_RETURNING_FUNCS, exp.Anonymous)
 
 _WINDOW_FUNC_WRAPPERS = (
     exp.Filter,
@@ -752,16 +839,18 @@ def _is_window_func(node: exp.Expr) -> bool:
     return isinstance(cur.parent, exp.Window) and cur.arg_key == "this"
 
 
-def _has_set_returning_func(expression: exp.Expr) -> bool:
+def _has_set_returning_func(expression: exp.Expr, *, include_anonymous: bool = False) -> bool:
+    types = _SET_RETURNING_FUNCS_WITH_ANON if include_anonymous else _SET_RETURNING_FUNCS
     return any(
-        isinstance(node, _SET_RETURNING_FUNCS)
+        isinstance(node, types)
         for node in expression.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Subquery)))
     )
 
 
-def _has_row_cardinality_func(expression: exp.Expr) -> bool:
+def _has_row_cardinality_func(expression: exp.Expr, *, include_anonymous: bool = False) -> bool:
+    types = _SET_RETURNING_FUNCS_WITH_ANON if include_anonymous else _SET_RETURNING_FUNCS
     for node in expression.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Subquery))):
-        if isinstance(node, _SET_RETURNING_FUNCS):
+        if isinstance(node, types):
             return True
         if isinstance(node, exp.AggFunc) and not _is_window_func(node):
             return True
@@ -868,8 +957,9 @@ def cast_as_datetime(
         return value
     if isinstance(value, date):
         return datetime(year=value.year, month=value.month, day=value.day)
-    # fromisoformat silently drops fractional digits beyond microseconds.
-    if SUBMICROSECOND_PRECISION.search(value):
+    # fromisoformat silently drops fractional digits beyond microseconds, and Python 3.11+
+    # accepts compact/ISO-week forms (e.g. '20240101', '2024-W01-1') rejected by SQL engines.
+    if SUBMICROSECOND_PRECISION.search(value) or not ISO_DATE_PREFIX.match(value):
         return None
     try:
         return datetime.fromisoformat(value)
@@ -887,12 +977,26 @@ def cast_value(value: datetime | date | str, to: exp.DataType) -> date | None:
     return None
 
 
-def extract_date(cast: exp.Expr, *, for_comparison: bool = False) -> date | None:
-    if isinstance(cast, exp.Cast):
+def extract_date(
+    cast: exp.Expr, *, for_comparison: bool = False, allow_ts_or_ds: bool = True
+) -> date | None:
+    if type(cast) is exp.Cast:
+        if (
+            cast.args.get("safe")
+            or cast.args.get("format")
+            or cast.args.get("action")
+            or cast.args.get("default")
+        ):
+            return None
         to = cast.args.get("to")
         if to is None:
             return None
-    elif isinstance(cast, exp.TsOrDsToDate) and not cast.args.get("format"):
+    elif (
+        allow_ts_or_ds
+        and isinstance(cast, exp.TsOrDsToDate)
+        and not cast.args.get("format")
+        and not cast.args.get("safe")
+    ):
         to = exp.DType.DATE.into_expr()
     else:
         return None
@@ -903,9 +1007,15 @@ def extract_date(cast: exp.Expr, *, for_comparison: bool = False) -> date | None
         return None
 
     if isinstance(cast.this, exp.Literal):
+        if not cast.this.is_string:
+            return None
         value: t.Any = cast.this.name
-    elif isinstance(cast.this, (exp.Cast, exp.TsOrDsToDate)):
-        value = extract_date(cast.this, for_comparison=for_comparison)
+    elif type(cast.this) is exp.Cast or (
+        allow_ts_or_ds and isinstance(cast.this, exp.TsOrDsToDate)
+    ):
+        value = extract_date(
+            cast.this, for_comparison=for_comparison, allow_ts_or_ds=allow_ts_or_ds
+        )
     else:
         return None
     return cast_value(value, to)
@@ -1166,7 +1276,16 @@ class Simplifier:
         self._annotator: TypeAnnotator = TypeAnnotator(
             schema=ensure_schema(None, dialect=self.dialect), overwrite_types=False
         )
+        mro_names = {cls.__name__ for cls in type(self.dialect).__mro__}
+        self._is_base_dialect: bool = type(self.dialect) is Dialect
+        self._is_clickhouse: bool = "ClickHouse" in mro_names
+        self._is_oracle: bool = "Oracle" in mro_names
+        self._is_scientific_exact: bool = bool(mro_names & _SCIENTIFIC_EXACT_DIALECTS)
+        self._allow_varchar_text_equiv: bool = not bool(
+            mro_names & _DISALLOW_VARCHAR_TEXT_EQUIV_DIALECTS
+        )
         self._has_nondet: bool = True
+        self._has_collate: bool = True
         self._gen: Gen = Gen()
 
     # Value ranges for byte-sized and 64-bit signed/unsigned integers
@@ -1260,15 +1379,18 @@ class Simplifier:
         coalesce_simplification: bool = False,
     ) -> exp.Expr:
         prev_has_nondet = self._has_nondet
+        prev_has_collate = self._has_collate
         self._has_nondet = bool(self.NONDETERMINISTIC) and (
             expression.find(*self.NONDETERMINISTIC) is not None
         )
+        self._has_collate = coalesce_simplification and (expression.find(exp.Collate) is not None)
         try:
             return self._simplify_expression(
                 expression, constant_propagation, coalesce_simplification
             )
         finally:
             self._has_nondet = prev_has_nondet
+            self._has_collate = prev_has_collate
 
     def _simplify_expression(
         self,
@@ -2264,7 +2386,7 @@ class Simplifier:
         if isinstance(expression, exp.Coalesce) and not isinstance(expression.parent, exp.Hint):
             if not expression.expressions:
                 return expression.this
-            if _is_nonnull_constant(expression.this):
+            if _is_nonnull_constant(expression.this, is_oracle=self._is_oracle):
                 if (
                     expression.type is not None
                     and not expression.is_type(exp.DType.UNKNOWN)
@@ -2288,10 +2410,20 @@ class Simplifier:
                     else None
                 )
                 if not _coalesce_types_compatible(
-                    (expression.this,), expression.expressions, self.dialect, other=parent_other
+                    (expression.this,),
+                    expression.expressions,
+                    is_base_dialect=self._is_base_dialect,
+                    is_clickhouse=self._is_clickhouse,
+                    is_scientific_exact=self._is_scientific_exact,
+                    allow_varchar_text_equiv=self._allow_varchar_text_equiv,
+                    has_collate=self._has_collate,
+                    other=parent_other,
                 ):
                     return expression
-                if any(_has_row_cardinality_func(arg) for arg in expression.expressions):
+                if any(
+                    _has_row_cardinality_func(arg, include_anonymous=not self._is_base_dialect)
+                    for arg in expression.expressions
+                ):
                     return expression
                 return expression.this
 
@@ -2315,9 +2447,17 @@ class Simplifier:
         if not _is_constant(other):
             return expression
 
+        if (
+            self._is_oracle
+            and isinstance(other, exp.Literal)
+            and other.is_string
+            and not other.this
+        ):
+            return expression
+
         # Find the first non-NULL constant arg
         for arg_index, arg in enumerate(coalesce.expressions):
-            if _is_nonnull_constant(arg):
+            if _is_nonnull_constant(arg, is_oracle=self._is_oracle):
                 break
         else:
             return expression
@@ -2329,10 +2469,16 @@ class Simplifier:
         if self._has_nondet and any(e.find(*self.NONDETERMINISTIC) for e in remaining_args):
             return expression
 
-        if any(_has_set_returning_func(e) for e in remaining_args):
+        if any(
+            _has_set_returning_func(e, include_anonymous=not self._is_base_dialect)
+            for e in remaining_args
+        ):
             return expression
 
-        if any(_has_row_cardinality_func(e) for e in trailing_args):
+        if any(
+            _has_row_cardinality_func(e, include_anonymous=not self._is_base_dialect)
+            for e in trailing_args
+        ):
             return expression
 
         if coalesce.type is not None and not coalesce.is_type(exp.DType.UNKNOWN):
@@ -2348,7 +2494,15 @@ class Simplifier:
                 return expression
 
         if not _coalesce_types_compatible(
-            remaining_args, (arg, *trailing_args), self.dialect, other=other, is_comparison=True
+            remaining_args,
+            (arg, *trailing_args),
+            is_base_dialect=self._is_base_dialect,
+            is_clickhouse=self._is_clickhouse,
+            is_scientific_exact=self._is_scientific_exact,
+            allow_varchar_text_equiv=self._allow_varchar_text_equiv,
+            has_collate=self._has_collate,
+            other=other,
+            is_comparison=True,
         ):
             return expression
 
