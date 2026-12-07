@@ -211,6 +211,7 @@ class ClickHouseGenerator(generator.Generator):
     SET_OP_LIMITS = True
     ARRAY_SIZE_NAME = "LENGTH"
     VARIANCE_NAME = "varSamp"
+    STDDEV_NAME = "stddevSamp"
     HALF_EVEN_ROUND_NAME: str | None = "roundBankers"
     SUPPORTS_CEIL_FLOOR_SCALE = True
     SUPPORTS_COT = False
@@ -415,7 +416,6 @@ class ClickHouseGenerator(generator.Generator):
         exp.WeekOfYear: rename_func("toISOWeek"),
         exp.YearOfWeekIso: rename_func("toISOYear"),
         exp.SchemaCommentProperty: lambda self, e: self.naked_property(e),
-        exp.Stddev: rename_func("stddevSamp"),
         exp.Chr: rename_func("CHAR"),
         exp.Lag: rename_func("lag"),
         exp.Lead: rename_func("lead"),

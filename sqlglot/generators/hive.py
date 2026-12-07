@@ -268,6 +268,7 @@ class HiveGenerator(generator.Generator):
     SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
     VARIANCE_NAME = "VAR_SAMP"
+    STDDEV_NAME = "STDDEV_SAMP"
     ALTER_SET_TYPE = ""
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
@@ -377,7 +378,6 @@ class HiveGenerator(generator.Generator):
         exp.StrToUnix: _str_to_unix_sql,
         exp.StructExtract: struct_extract_sql,
         exp.StarMap: rename_func("MAP"),
-        exp.Stddev: rename_func("STDDEV_SAMP"),
         exp.Table: transforms.preprocess([transforms.unnest_generate_series]),
         exp.TimeStrToDate: rename_func("TO_DATE"),
         exp.TimeStrToTime: timestrtotime_sql,
@@ -791,6 +791,7 @@ class HiveGenerator(generator.Generator):
         )
         return self.sql(self._wrap_predicate(expression, cond))
 
+    @unsupported_args("json_scope")
     def contains_sql(self, expression: exp.Contains) -> str:
         this = expression.this
         substr = expression.expression
