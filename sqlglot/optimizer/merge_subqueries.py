@@ -131,7 +131,8 @@ class CopyBudget:
         ):
             # The last outer reference receives the projection itself rather than a copy,
             # while every _prepare_order substitution copies the projection.
-            count = max(references.get(exposed_name, 0) - 1, 0) + order_copies.get(idx, 0)
+            ref_count = references.get(exposed_name, 0) if exposed_name is not None else 0
+            count = max(ref_count - 1, 0) + order_copies.get(idx, 0)
             if count > 0:
                 for _ in projection.unalias().walk():
                     copies += count
@@ -700,34 +701,42 @@ def _mergeable(
         return False
 
     exposed_names = _exposed_projection_names(inner_scope, source)
-    if has_alias_cols:
-        exposed_counts = Counter(n for n in exposed_names if n)
-        if any(count > 1 for count in exposed_counts.values()):
-            return False
+    exposed_counts = Counter(n for n in exposed_names if n is not None)
+    if has_alias_cols and any(count > 1 for count in exposed_counts.values()):
+        return False
+    if exposed_counts.get("", 0) > 1:
+        return False
 
     # Single pass over the projections: replaces the separate AggFunc/Select/Explode and
     # Window tree walks, and precomputes what the checks below need per-projection.
     window_aliases: set[str] = set()
     volatile_aliases: set[str] = set()
+    window_indices: set[int] = set()
+    volatile_indices: set[int] = set()
     positional_literal_aliases: set[str] = set()
     column_free_aliases: set[str] = set()
     projections: dict[str, exp.Expr] = {}
 
-    for name, s in zip(exposed_names, inner_select.selects):
-        projections[name] = s
-        if is_positional_literal(s.unalias()):
-            positional_literal_aliases.add(name)
+    for idx, (name, s) in enumerate(zip(exposed_names, inner_select.selects)):
+        if name is not None:
+            projections[name] = s
+            if is_positional_literal(s.unalias()):
+                positional_literal_aliases.add(name)
         has_column = False
         for node in s.walk():
             if isinstance(node, (exp.AggFunc, exp.Select, *exp.SET_RETURNING_FUNCTIONS)):
                 return False
             if isinstance(node, exp.Window):
-                window_aliases.add(name)
+                window_indices.add(idx)
+                if name is not None:
+                    window_aliases.add(name)
             elif isinstance(node, exp.NONDETERMINISTIC_FUNCTIONS):
-                volatile_aliases.add(name)
+                volatile_indices.add(idx)
+                if name is not None:
+                    volatile_aliases.add(name)
             if isinstance(node, (exp.Column, exp.TableColumn)):
                 has_column = True
-        if not has_column:
+        if not has_column and name is not None:
             column_free_aliases.add(name)
 
     if volatile_aliases:
@@ -838,13 +847,13 @@ def _mergeable(
         def _target_uninlineable(idx: int) -> bool:
             exp_name = exposed_names[idx]
             target = inner_select.selects[idx].unalias()
-            if exp_name in window_aliases or is_positional_literal(target):
+            if idx in window_indices or is_positional_literal(target):
                 return True
-            if exp_name in volatile_aliases and (
-                exp_name in outer_ref_names or idx in seen_volatile_order
+            if idx in volatile_indices and (
+                (exp_name is not None and exp_name in outer_ref_names) or idx in seen_volatile_order
             ):
                 return True
-            if exp_name in volatile_aliases:
+            if idx in volatile_indices:
                 seen_volatile_order.add(idx)
             return any(not c.table for c in find_all_in_scope(target, exp.Column))
 
@@ -1174,18 +1183,24 @@ def _merge_joins(outer_scope: Scope, inner_scope: Scope, from_or_join: FromOrJoi
 
 def _exposed_projection_names(
     inner_scope: Scope, source: exp.Selectable | None = None
-) -> list[str]:
+) -> list[str | None]:
     inner_select = inner_scope.expression.unnest()
     outer_cols = inner_scope.outer_columns
     source_cols = source.alias_column_names if source is not None else []
-    names: list[str] = []
+    names: list[str | None] = []
     for idx, projection in enumerate(inner_select.expressions):
-        if idx < len(source_cols) and source_cols[idx]:
+        if idx < len(source_cols):
             names.append(source_cols[idx])
-        elif idx < len(outer_cols) and outer_cols[idx]:
+        elif idx < len(outer_cols):
             names.append(outer_cols[idx])
-        else:
+        elif isinstance(projection, exp.Alias):
+            names.append(projection.alias)
+        elif (
+            isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
+        ) or projection.alias_or_name:
             names.append(projection.alias_or_name)
+        else:
+            names.append(None)
     return names
 
 
@@ -1236,7 +1251,7 @@ def _merge_expressions(
 
     # Replace columns with the projection expression in the inner query
     for projection_name, expression in zip(exposed_names, inner_scope.expression.expressions):
-        if not projection_name:
+        if projection_name is None:
             continue
         columns_to_replace = outer_columns.get(projection_name, [])
         if not columns_to_replace:
@@ -1282,8 +1297,20 @@ def _merge_expressions(
                 replacement = exp.paren(replacement, copy=False)
 
             # make sure we do not accidentally change the name of the column
-            if isinstance(parent, exp.Select) and column.name != expression.name:
-                replacement = exp.alias_(replacement, column.name, copy=False)
+            if isinstance(parent, exp.Select) and (
+                column.name != expression.name
+                or (
+                    column.name == ""
+                    and not (
+                        isinstance(expression, exp.Column)
+                        and isinstance(expression.this, exp.Identifier)
+                    )
+                )
+            ):
+                alias_ident = (
+                    column.this.copy() if isinstance(column.this, exp.Identifier) else column.name
+                )
+                replacement = exp.alias_(replacement, alias_ident, copy=False)
 
             column.replace(replacement)
 
@@ -1407,7 +1434,7 @@ def _outer_preserved_aliases(
     outer: exp.Select,
     inner_name: str,
     inner_select: exp.Select | None = None,
-    exposed_names: list[str] | None = None,
+    exposed_names: list[str | None] | None = None,
 ) -> set[str]:
     counts = Counter(s.alias_or_name for s in outer.selects if s.alias_or_name)
     expected_source_col: dict[str, str] = {}
@@ -1415,7 +1442,7 @@ def _outer_preserved_aliases(
         inner_counts = Counter(s.alias_or_name for s in inner_select.selects if s.alias_or_name)
         for s_in, exp_name in zip(inner_select.selects, exposed_names):
             in_name = s_in.alias_or_name
-            if in_name and inner_counts[in_name] == 1:
+            if in_name and exp_name is not None and inner_counts[in_name] == 1:
                 expected_source_col[in_name] = exp_name
 
     preserved: set[str] = set()

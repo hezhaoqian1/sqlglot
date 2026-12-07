@@ -159,7 +159,7 @@ def normalize(expression: E) -> E:
             if join.kind in ("INNER", "OUTER"):
                 join.set("kind", None)
 
-            if not join.args.get("on") and not join.args.get("using"):
+            if not join.args.get("on") and not join.args.get("using") and join.method != "NATURAL":
                 join.set("on", exp.true())
     return expression
 

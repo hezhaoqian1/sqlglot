@@ -877,20 +877,20 @@ def _new_cte(
     name = parent.alias if parent else ""
     base = name or "cte"
 
+    taken_lower = {k.lower() for k in taken}
+    if shadowed:
+        taken_lower |= shadowed
+
     if not name:
-        name = find_new_name(taken=taken, base=base)
+        name = find_new_name(taken=taken_lower, base=base)
 
     if duplicate_cte_alias:
         name = duplicate_cte_alias
-    elif name in taken or (shadowed and name.lower() in shadowed):
-        if shadowed:
-            taken_lower = {k.lower() for k in taken}
-            suffix = 2
-            while name.lower() in taken_lower or name.lower() in shadowed:
-                name = f"{base}_{suffix}"
-                suffix += 1
-        else:
-            name = find_new_name(taken=taken, base=name)
+    elif name.lower() in taken_lower:
+        suffix = 2
+        while f"{base}_{suffix}".lower() in taken_lower:
+            suffix += 1
+        name = f"{base}_{suffix}"
 
     taken[name] = scope
 

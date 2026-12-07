@@ -3409,7 +3409,7 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
                     selection.args["alias"].set("quoted", True)
             else:
                 dialect.normalize_identifier(selection.args["alias"])
-        if aliased_column:
+        if aliased_column is not None:
             if (
                 isinstance(selection, exp.Alias)
                 and isinstance(inner_col := selection.this.unnest(), exp.Column)
@@ -3419,7 +3419,12 @@ def qualify_outputs(scope_or_expression: Scope | exp.Expr, dialect: Dialect) -> 
             ):
                 selection = inner_col
             else:
-                selection.set("alias", exp.to_identifier(aliased_column))
+                selection.set(
+                    "alias",
+                    exp.to_identifier(
+                        aliased_column, quoted=True if aliased_column == "" else None
+                    ),
+                )
 
         new_selections.append(selection)
 
