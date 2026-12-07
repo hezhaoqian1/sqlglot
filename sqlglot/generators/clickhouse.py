@@ -339,6 +339,8 @@ class ClickHouseGenerator(generator.Generator):
         exp.CurrentSchemas: rename_func("CURRENT_SCHEMAS"),
         exp.CountIf: rename_func("countIf"),
         exp.CosineDistance: rename_func("cosineDistance"),
+        exp.CovarPop: rename_func("covarPop"),
+        exp.CovarSamp: rename_func("covarSamp"),
         exp.CompressColumnConstraint: lambda self, e: (
             f"CODEC({self.expressions(e, key='this', flat=True)})"
         ),
@@ -375,6 +377,8 @@ class ClickHouseGenerator(generator.Generator):
         exp.RegexpLike: lambda self, e: self.func("match", e.this, e.expression),
         exp.Rand: rename_func("randCanonical"),
         exp.StartsWith: rename_func("startsWith"),
+        exp.StddevPop: rename_func("stddevPop"),
+        exp.StddevSamp: rename_func("stddevSamp"),
         exp.Struct: rename_func("tuple"),
         exp.Trunc: rename_func("trunc"),
         exp.EndsWith: rename_func("endsWith"),
