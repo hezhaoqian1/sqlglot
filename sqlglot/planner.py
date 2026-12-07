@@ -66,7 +66,22 @@ def check_subquery_modifiers(expression: exp.Expr | None) -> None:
             raise ExecuteError("TABLESAMPLE is not supported")
         if any(
             cur.args.get(k)
-            for k in ("limit", "offset", "order", "with_", "qualify", "where", "group", "having")
+            for k in (
+                "limit",
+                "offset",
+                "order",
+                "with_",
+                "qualify",
+                "where",
+                "group",
+                "having",
+                "prewhere",
+                "laterals",
+                "pivots",
+                "joins",
+                "match",
+                "connect",
+            )
         ):
             raise ExecuteError(f"Unsupported subquery modifier: {cur.sql()}")
         cur = cur.this
@@ -78,6 +93,23 @@ def _parse_non_negative_int(expression: exp.Expr | None, message: str) -> int:
         if value >= 0:
             return value
     raise ExecuteError(message)
+
+
+def _has_recursive_cte_ref(with_: exp.With) -> bool:
+    if not with_.args.get("recursive"):
+        return False
+    ctes = with_.expressions
+    for i, cte in enumerate(ctes):
+        if cte.this is None:
+            continue
+        later_names = {c.alias.lower() for c in ctes[i:] if c.alias}
+        if any(
+            table.name.lower() in later_names
+            for table in cte.this.find_all(exp.Table)
+            if not table.db and not table.catalog
+        ):
+            return True
+    return False
 
 
 class Plan:
@@ -171,12 +203,28 @@ class Step:
             raise ExecuteError("QUALIFY is not supported")
         if expression.args.get("sample"):
             raise ExecuteError("TABLESAMPLE is not supported")
+        if expression.args.get("prewhere"):
+            raise ExecuteError("PREWHERE is not supported")
+        if expression.args.get("laterals"):
+            raise ExecuteError("LATERAL is not supported")
+        if isinstance(expression, exp.Pivot) or expression.args.get("pivots"):
+            raise ExecuteError("PIVOT / UNPIVOT is not supported")
+        if expression.args.get("match"):
+            raise ExecuteError("MATCH_RECOGNIZE is not supported")
+        if expression.args.get("connect"):
+            raise ExecuteError("CONNECT BY is not supported")
+        if expression.args.get("joins") and not isinstance(expression, exp.Select):
+            raise ExecuteError("Nested joins are not supported")
         with_: exp.With | None = expression.args.get("with_")
 
         # CTEs break the mold of scope and introduce themselves to all in the context.
         if with_ is not None:
+            if _has_recursive_cte_ref(with_):
+                raise ExecuteError("Recursive CTEs are not supported")
             ctes = ctes.copy()
             for cte in with_.expressions:
+                if cte.args.get("scalar"):
+                    raise ExecuteError("Scalar CTEs are not supported")
                 step = Step.from_expression(cte.this, ctes)
                 step.name = cte.alias
                 ctes[step.name] = step  # type: ignore
@@ -184,6 +232,8 @@ class Step:
         from_ = expression.args.get("from_")
 
         if isinstance(expression, exp.Select) and from_:
+            if from_.args.get("joins"):
+                raise ExecuteError("Nested joins are not supported")
             step = Scan.from_expression(from_.this, ctes)
         elif isinstance(expression, exp.SetOperation):
             step = SetOperation.from_expression(expression, ctes)
@@ -205,6 +255,15 @@ class Step:
         operands: dict[exp.Expr, str] = {}
         aggregations: dict[exp.Expr, None] = {}
         group: exp.Group | None = expression.args.get("group")
+        if group is not None and (
+            group.args.get("grouping_sets")
+            or group.args.get("cube")
+            or group.args.get("rollup")
+            or group.args.get("totals")
+            or group.args.get("all")
+            or any(e.find(exp.Rollup, exp.Cube, exp.GroupingSets) for e in group.expressions)
+        ):
+            raise ExecuteError(f"Unsupported GROUP BY modifier: {group.sql()}")
         having: exp.Having | None = expression.args.get("having")
         used_agg_names: set[str] = {f"_g{i}" for i in range(len(group.expressions) if group else 0)}
         agg_col_ids: set[int] = set()
@@ -241,11 +300,23 @@ class Step:
             for agg in agg_funcs:
                 filter_cond = _filter_condition(agg)
                 for operand in agg.unnest_operands():
-                    targets = (
-                        operand.expressions if isinstance(operand, exp.Distinct) else [operand]
+                    unwrapped_op = operand
+                    while isinstance(unwrapped_op, (exp.IgnoreNulls, exp.RespectNulls)):
+                        if unwrapped_op.this is None:
+                            break
+                        unwrapped_op = unwrapped_op.this.unnest()
+                    raw_targets = (
+                        unwrapped_op.expressions
+                        if isinstance(unwrapped_op, exp.Distinct)
+                        else [unwrapped_op]
                     )
 
-                    for target in targets:
+                    for raw_target in raw_targets:
+                        target = raw_target.unnest()
+                        while isinstance(target, (exp.IgnoreNulls, exp.RespectNulls)):
+                            if target.this is None:
+                                break
+                            target = target.this.unnest()
                         if isinstance(target, exp.Column):
                             continue
                         operand_expr = (
@@ -449,6 +520,8 @@ class Step:
         order: exp.Order | None = expression.args.get("order")
 
         if order is not None:
+            if any(ordered.args.get("with_fill") for ordered in order.expressions):
+                raise ExecuteError("ORDER BY WITH FILL is not supported")
             if aggregate is not None:
                 for i, ordered in enumerate(order.expressions):
                     ordered.set("this", extract_aggs(ordered.this, aggregate.name, f"_o_{i}_"))
@@ -621,6 +694,16 @@ class Scan(Step):
     def from_expression(cls, expression: exp.Expr, ctes: dict[str, Step] | None = None) -> Step:
         if expression.args.get("sample"):
             raise ExecuteError("TABLESAMPLE is not supported")
+        if isinstance(expression, exp.Pivot) or expression.args.get("pivots"):
+            raise ExecuteError("PIVOT / UNPIVOT is not supported")
+        if expression.args.get("match"):
+            raise ExecuteError("MATCH_RECOGNIZE is not supported")
+        if expression.args.get("connect"):
+            raise ExecuteError("CONNECT BY is not supported")
+        if expression.args.get("laterals") or isinstance(expression, exp.Lateral):
+            raise ExecuteError("LATERAL is not supported")
+        if expression.args.get("joins"):
+            raise ExecuteError("Nested joins are not supported")
         table: exp.Expr = expression
         alias_ = expression.alias_or_name
 
@@ -653,8 +736,22 @@ class Join(Step):
         step = Join()
 
         for join in joins:
-            if join.method == "POSITIONAL":
-                raise ExecuteError("POSITIONAL JOIN is not supported")
+            if join.method in ("POSITIONAL", "ASOF", "NATURAL"):
+                raise ExecuteError(f"{join.method} JOIN is not supported")
+            if join.kind in ("PASTE", "ARRAY", "ASOF", "ANY"):
+                raise ExecuteError(f"{join.kind} JOIN is not supported")
+            if join.args.get("nearest"):
+                raise ExecuteError("NEAREST JOIN is not supported")
+            if join.args.get("match_condition"):
+                raise ExecuteError("MATCH_CONDITION is not supported")
+            if join.args.get("pivots"):
+                raise ExecuteError("PIVOT / UNPIVOT is not supported")
+            if join.args.get("joins"):
+                raise ExecuteError("Nested joins are not supported")
+            if join.args.get("using"):
+                raise ExecuteError("JOIN USING is not supported")
+            if isinstance(join.this, exp.Lateral):
+                raise ExecuteError("LATERAL / APPLY join is not supported")
             source_key, join_key, condition = join_condition(join)
             step.joins[join.alias_or_name] = {
                 "side": join.side,
