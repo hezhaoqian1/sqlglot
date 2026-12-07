@@ -64,6 +64,8 @@ class TeradataGenerator(generator.Generator):
     CAN_IMPLEMENT_ARRAY_ANY = True
     TZ_TO_WITH_TIME_ZONE = True
     ARRAY_SIZE_NAME = "CARDINALITY"
+    VARIANCE_NAME = "VAR_SAMP"
+    STDDEV_NAME = "STDDEV_SAMP"
     SUPPORTS_CBRT = False
     SUPPORTS_COT = False
     SUPPORTS_PI = False
@@ -111,6 +113,7 @@ class TeradataGenerator(generator.Generator):
         exp.ToChar: lambda self, e: self.function_fallback_sql(e),
         exp.ToNumber: to_number_with_nls_param,
         exp.Use: lambda self, e: f"DATABASE {self.sql(e, 'this')}",
+        exp.VariancePop: rename_func("VAR_POP"),
         exp.DateTrunc: date_trunc_to_trunc_sql,
         exp.DateAdd: _date_add_sql("+"),
         exp.DateSub: _date_add_sql("-"),
