@@ -351,6 +351,8 @@ class ExasolGenerator(generator.Generator):
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE = True
+    STDDEV_RETURNS_ZERO_ON_SINGLE_VALUE = True
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -417,6 +419,14 @@ class ExasolGenerator(generator.Generator):
             return "TIMESTAMP WITH LOCAL TIME ZONE"
 
         return super().datatype_sql(expression)
+
+    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
+        name = "VARIANCE" if expression.args.get("single_value_returns_zero") else "VAR_SAMP"
+        return self.func(name, expression.this)
+
+    def stddev_sql(self, expression: exp.Stddev, window: exp.Window | None = None) -> str:
+        name = "STDDEV" if expression.args.get("single_value_returns_zero") else "STDDEV_SAMP"
+        return self.func(name, expression.this)
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
