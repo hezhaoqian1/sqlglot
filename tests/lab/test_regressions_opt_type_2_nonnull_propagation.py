@@ -1,3 +1,4 @@
+import sqlite3
 import unittest
 
 import duckdb
@@ -419,6 +420,344 @@ class TestOptType2NonnullPropagation(unittest.TestCase):
         re_ann = annotate_types(q_re, schema=self.schema, dialect="duckdb")
         self.assertIsNone(re_ann.selects[0].meta_get("nonnull"))
         self.assertIsNone(re_ann.selects[1].meta_get("nonnull"))
+
+    def test_retrospective_audit_r3_nonnull_soundness_and_meta_perf(self) -> None:
+        # 1.2: NULL IS JSON returns NULL in Postgres 16+ / SQL:2016, never guaranteed non-NULL.
+        for sql in (
+            "SELECT (NULL IS JSON) OR NOT (NULL IS JSON)",
+            "SELECT (NULL IS JSON) AND NOT (NULL IS JSON)",
+        ):
+            with self.subTest(is_json=sql):
+                opt_sql = optimize(sqlglot.parse_one(sql, read="postgres"), dialect="postgres").sql(
+                    "postgres"
+                )
+                self.assertIn("IS JSON", opt_sql)
+        nonnull_json = annotate_types(
+            sqlglot.parse_one("SELECT '{\"a\":1}' IS JSON", read="postgres"), dialect="postgres"
+        )
+        self.assertTrue(nonnull_json.selects[0].meta_get("nonnull"))
+
+        # 1.4a: Semi-structured VARIANT / SUPER / DYNAMIC / JSON / JSONB must not propagate nonnull
+        # through LIKE, logical connectors, arithmetic, unary ops, or absorb/eliminate (JSON null
+        # behaves as SQL NULL, and ClickHouse Dynamic is inherently nullable).
+        sf_schema = MappingSchema(
+            {
+                "t": {
+                    "v": _nonnull_type("VARIANT", dialect="snowflake"),
+                    "b": _nonnull_type("BOOLEAN", dialect="snowflake"),
+                }
+            },
+            dialect="snowflake",
+        )
+        with self.subTest(sf_variant="base_column"):
+            sf_ann = annotate_types(
+                qualify(
+                    sqlglot.parse_one("SELECT t.v FROM t", read="snowflake"),
+                    schema=sf_schema,
+                    dialect="snowflake",
+                ),
+                schema=sf_schema,
+                dialect="snowflake",
+            )
+            self.assertIsNone(sf_ann.selects[0].meta_get("nonnull"))
+        for sql in (
+            "SELECT (t.v LIKE 'a%') OR NOT (t.v LIKE 'a%') FROM t",
+            "SELECT t.v AND NOT t.v FROM t",
+            "SELECT (-t.v = 1) OR NOT (-t.v = 1) FROM t",
+        ):
+            with self.subTest(sf_variant=sql):
+                opt_sql = optimize(
+                    sqlglot.parse_one(sql, read="snowflake"), schema=sf_schema, dialect="snowflake"
+                ).sql("snowflake")
+                self.assertNotIn("SELECT TRUE", opt_sql)
+                self.assertNotIn("SELECT FALSE", opt_sql)
+        for sql in (
+            "SELECT (t.b AND t.v) OR (t.b AND NOT t.v) FROM t",
+            "SELECT t.v AND (NOT t.v OR t.b) FROM t",
+        ):
+            with self.subTest(sf_variant_absorb_elim=sql):
+                opt_sql = optimize(
+                    sqlglot.parse_one(sql, read="snowflake"), schema=sf_schema, dialect="snowflake"
+                ).sql("snowflake")
+                self.assertIn("NOT", opt_sql)
+                q_sf = qualify(
+                    sqlglot.parse_one(sql, read="snowflake"), schema=sf_schema, dialect="snowflake"
+                )
+                simp_sf = simplify(
+                    annotate_types(q_sf, schema=sf_schema, dialect="snowflake"), dialect="snowflake"
+                ).sql("snowflake")
+                self.assertIn("NOT", simp_sf)
+
+        for semi_dialect, semi_type, bool_type in (
+            ("redshift", "SUPER", "BOOLEAN"),
+            ("clickhouse", "Dynamic", "Bool"),
+        ):
+            semi_schema = MappingSchema(
+                {
+                    "t": {
+                        "v": _nonnull_type(semi_type, dialect=semi_dialect),
+                        "b": _nonnull_type(bool_type, dialect=semi_dialect),
+                    }
+                },
+                dialect=semi_dialect,
+            )
+            with self.subTest(semi_structured=semi_dialect):
+                semi_ann = annotate_types(
+                    qualify(
+                        sqlglot.parse_one("SELECT t.v FROM t", read=semi_dialect),
+                        schema=semi_schema,
+                        dialect=semi_dialect,
+                    ),
+                    schema=semi_schema,
+                    dialect=semi_dialect,
+                )
+                self.assertIsNone(semi_ann.selects[0].meta_get("nonnull"))
+                semi_q = qualify(
+                    sqlglot.parse_one(
+                        "SELECT (t.b AND t.v) OR (t.b AND NOT t.v) FROM t", read=semi_dialect
+                    ),
+                    schema=semi_schema,
+                    dialect=semi_dialect,
+                )
+                semi_simp = simplify(
+                    annotate_types(semi_q, schema=semi_schema, dialect=semi_dialect),
+                    dialect=semi_dialect,
+                ).sql(semi_dialect)
+                self.assertIn("NOT", semi_simp)
+
+        pg_json_schema = MappingSchema(
+            {
+                "t": {
+                    "j": _nonnull_type("JSON", dialect="postgres"),
+                    "jb": _nonnull_type("JSONB", dialect="postgres"),
+                }
+            },
+            dialect="postgres",
+        )
+        for col in ("j", "jb"):
+            with self.subTest(pg_json=col):
+                q = qualify(
+                    sqlglot.parse_one(f"SELECT t.{col} = t.{col} FROM t", read="postgres"),
+                    schema=pg_json_schema,
+                    dialect="postgres",
+                )
+                ann = annotate_types(q, schema=pg_json_schema, dialect="postgres")
+                self.assertIsNone(ann.selects[0].meta_get("nonnull"))
+
+        # 1.4b: Spark / Hive default non-ANSI mode returns NULL on invalid text coercion
+        # (numeric, temporal, boolean, logical ops) and DECIMAL overflow.
+        for dialect in ("spark", "hive"):
+            str_schema = MappingSchema(
+                {
+                    "t": {
+                        "s": _nonnull_type("STRING", dialect=dialect),
+                        "dec": _nonnull_type("DECIMAL(38, 0)", dialect=dialect),
+                        "d": _nonnull_type("DATE", dialect=dialect),
+                        "ts": _nonnull_type("TIMESTAMP", dialect=dialect),
+                        "a": _nonnull_type("BOOLEAN", dialect=dialect),
+                        "b": _nonnull_type("BOOLEAN", dialect=dialect),
+                    }
+                },
+                dialect=dialect,
+            )
+            for sql in (
+                "SELECT 'abc' = 1",
+                "SELECT 'abc' + 1",
+                "SELECT -'abc'",
+                "SELECT NOT 'abc'",
+                "SELECT 'abc' AND 'def'",
+                "SELECT 'abc' OR 'def'",
+                "SELECT t.s = 1 FROM t",
+                "SELECT t.s = t.d FROM t",
+                "SELECT t.s = t.ts FROM t",
+                "SELECT t.s = t.b FROM t",
+                "SELECT NOT t.s FROM t",
+                "SELECT t.dec + t.dec FROM t",
+            ):
+                with self.subTest(non_ansi=dialect, sql=sql):
+                    q = qualify(
+                        sqlglot.parse_one(sql, read=dialect), schema=str_schema, dialect=dialect
+                    )
+                    ann = annotate_types(q, schema=str_schema, dialect=dialect)
+                    self.assertIsNone(ann.selects[0].meta_get("nonnull"))
+            with self.subTest(non_ansi=dialect, sql="XOR(STRING, STRING)"):
+                xor_ann = annotate_types(
+                    exp.select(exp.xor(exp.Literal.string("abc"), exp.Literal.string("def"))),
+                    dialect=dialect,
+                )
+                self.assertIsNone(xor_ann.selects[0].meta_get("nonnull"))
+            for sql in (
+                "SELECT 'abc' AND NOT 'abc'",
+                "SELECT 'abc' OR NOT 'abc'",
+            ):
+                with self.subTest(non_ansi_complement=dialect, sql=sql):
+                    opt_sql = optimize(
+                        sqlglot.parse_one(sql, read=dialect), schema=str_schema, dialect=dialect
+                    ).sql(dialect)
+                    self.assertIn("NOT", opt_sql)
+            for sql in (
+                "SELECT (t.s = t.d) OR NOT (t.s = t.d) FROM t",
+                "SELECT (t.s = t.ts) OR NOT (t.s = t.ts) FROM t",
+                "SELECT (t.s = t.b) OR NOT (t.s = t.b) FROM t",
+                "SELECT (t.s = DATE '2024-01-01') AND (t.s = DATE '2024-01-02') FROM t",
+            ):
+                with self.subTest(non_ansi_cross_family=dialect, sql=sql):
+                    opt_sql = optimize(
+                        sqlglot.parse_one(sql, read=dialect), schema=str_schema, dialect=dialect
+                    ).sql(dialect)
+                    self.assertNotIn("TRUE", opt_sql)
+                    self.assertNotIn("FALSE", opt_sql)
+            for sql in (
+                "SELECT (t.b AND 'abc') OR (t.b AND NOT 'abc') FROM t",
+                "SELECT (t.b AND t.s) OR (t.b AND NOT t.s) FROM t",
+                "SELECT t.s AND (NOT t.s OR t.b) FROM t",
+            ):
+                with self.subTest(non_ansi_absorb_elim=dialect, sql=sql):
+                    opt_sql = optimize(
+                        sqlglot.parse_one(sql, read=dialect), schema=str_schema, dialect=dialect
+                    ).sql(dialect)
+                    self.assertIn("NOT", opt_sql)
+            with self.subTest(non_ansi_contradiction=dialect):
+                q_c = qualify(
+                    sqlglot.parse_one("SELECT (t.s = 1) AND (t.s = 2) FROM t", read=dialect),
+                    schema=str_schema,
+                    dialect=dialect,
+                )
+                ann_c = annotate_types(q_c, schema=str_schema, dialect=dialect)
+                self.assertNotIn("FALSE", simplify(ann_c, dialect=dialect).sql(dialect))
+            # Controls: same-family TEXT=TEXT and pure BOOLEAN remain nonnull-optimizable.
+            with self.subTest(non_ansi_controls=dialect):
+                opt_same_txt = optimize(
+                    sqlglot.parse_one(
+                        "SELECT (t.s LIKE 'ok') OR NOT (t.s LIKE 'ok') FROM t", read=dialect
+                    ),
+                    schema=str_schema,
+                    dialect=dialect,
+                ).sql(dialect)
+                self.assertIn("TRUE", opt_same_txt)
+                opt_txt_contra = optimize(
+                    sqlglot.parse_one("SELECT (t.s = 'ok') AND (t.s <> 'ok') FROM t", read=dialect),
+                    schema=str_schema,
+                    dialect=dialect,
+                ).sql(dialect)
+                self.assertIn("FALSE", opt_txt_contra)
+                opt_bool_elim = optimize(
+                    sqlglot.parse_one(
+                        "SELECT (t.a AND t.b) OR (t.a AND NOT t.b) FROM t", read=dialect
+                    ),
+                    schema=str_schema,
+                    dialect=dialect,
+                ).sql(dialect)
+                self.assertNotIn("NOT", opt_bool_elim)
+
+        # 1.5: Oracle empty string '' is NULL, never nonnull.
+        ora_schema = MappingSchema(
+            {"t": {"s": _nonnull_type("VARCHAR2(10)", dialect="oracle")}}, dialect="oracle"
+        )
+        with self.subTest(oracle="empty_string"):
+            ora_empty = annotate_types(
+                sqlglot.parse_one("SELECT '' FROM DUAL", read="oracle"), dialect="oracle"
+            )
+            self.assertIsNone(ora_empty.selects[0].meta_get("nonnull"))
+            ora_like = optimize(
+                sqlglot.parse_one(
+                    "SELECT t.s FROM t WHERE (t.s LIKE '') OR NOT (t.s LIKE '')", read="oracle"
+                ),
+                schema=ora_schema,
+                dialect="oracle",
+            ).sql("oracle")
+            self.assertIn("LIKE ''", ora_like)
+
+        # 1.6a: Ungrouped aggregate on empty table emits NULL for non-aggregated NOT NULL columns
+        # (live SQLite 3.53.1 verification).
+        scon = sqlite3.connect(":memory:")
+        try:
+            scon.execute("CREATE TABLE t (a INT NOT NULL)")
+            sq_schema = MappingSchema(
+                {"t": {"a": _nonnull_type("INT", dialect="sqlite")}}, dialect="sqlite"
+            )
+            for sql in (
+                "SELECT COUNT(*) AS cnt, (t.a = 1) AND (t.a = 2) AS res FROM t",
+                "SELECT COUNT(*) AS cnt, (t.a = 1) OR NOT (t.a = 1) AS res FROM t",
+                "SELECT COUNT(*) AS cnt, t.a IS NULL AS is_n FROM t",
+                "SELECT COUNT(*) AS cnt FROM t HAVING (t.a = 1) AND (t.a = 2)",
+            ):
+                with self.subTest(sqlite_ungrouped_agg=sql):
+                    expected = scon.execute(sql).fetchall()
+                    q_sq = qualify(
+                        sqlglot.parse_one(sql, read="sqlite"), schema=sq_schema, dialect="sqlite"
+                    )
+                    ann_sq = annotate_types(q_sq, schema=sq_schema, dialect="sqlite")
+                    if len(ann_sq.selects) > 1:
+                        self.assertIsNone(ann_sq.selects[1].find(exp.Column).meta_get("nonnull"))
+                    opt_sql = optimize(
+                        sqlglot.parse_one(sql, read="sqlite"), schema=sq_schema, dialect="sqlite"
+                    ).sql("sqlite")
+                    self.assertEqual(scon.execute(opt_sql).fetchall(), expected, opt_sql)
+            # Column inside AggFunc remains nonnull-safe.
+            with self.subTest(sqlite_inside_agg="SUM(t.a + 1)"):
+                agg_inner = annotate_types(
+                    qualify(
+                        sqlglot.parse_one("SELECT SUM(t.a + 1) FROM t", read="sqlite"),
+                        schema=sq_schema,
+                        dialect="sqlite",
+                    ),
+                    schema=sq_schema,
+                    dialect="sqlite",
+                )
+                add_node = agg_inner.find(exp.Add)
+                assert add_node is not None
+                self.assertTrue(add_node.meta_get("nonnull"))
+        finally:
+            scon.close()
+
+        # 1.6b: Oracle (+) outer join marks make the marked table nullable.
+        ora_join_schema = MappingSchema(
+            {
+                "t1": {"id": _nonnull_type("INT", dialect="oracle")},
+                "t2": {
+                    "id": _nonnull_type("INT", dialect="oracle"),
+                    "b": _nonnull_type("INT", dialect="oracle"),
+                },
+            },
+            dialect="oracle",
+        )
+        with self.subTest(oracle="join_mark_plus"):
+            ora_plus = qualify(
+                sqlglot.parse_one(
+                    "SELECT (t2.b = 1) AND (t2.b = 2) FROM t1, t2 WHERE t1.id = t2.id(+)",
+                    read="oracle",
+                ),
+                schema=ora_join_schema,
+                dialect="oracle",
+            )
+            ora_plus_ann = annotate_types(ora_plus, schema=ora_join_schema, dialect="oracle")
+            self.assertIsNone(ora_plus_ann.selects[0].meta_get("nonnull"))
+            self.assertNotIn("FALSE", simplify(ora_plus_ann, dialect="oracle").sql("oracle"))
+        with self.subTest(oracle="join_mark_plus_unqualified"):
+            ora_unqual = annotate_types(
+                sqlglot.parse_one(
+                    "SELECT t1.id, t2.b FROM t1, t2 WHERE t1.id = b(+)",
+                    read="oracle",
+                ),
+                schema=ora_join_schema,
+                dialect="oracle",
+            )
+            self.assertIsNone(ora_unqual.selects[0].meta_get("nonnull"))
+            self.assertIsNone(ora_unqual.selects[1].meta_get("nonnull"))
+
+        # 2.1: Nullable columns/binary/unary nodes must NOT eagerly allocate empty `_meta = {}`.
+        with self.subTest(perf="no_empty_meta_alloc"):
+            nullable_schema = MappingSchema({"t": {"x": "INT", "y": "INT"}}, dialect="duckdb")
+            q_meta = sqlglot.parse_one("SELECT t.x + t.y AS s, -t.x AS nx FROM t", read="duckdb")
+            annotate_types(q_meta, schema=nullable_schema, dialect="duckdb")
+            for col in q_meta.find_all(exp.Column):
+                self.assertIsNone(col._meta)
+            add_meta = q_meta.find(exp.Add)
+            neg_meta = q_meta.find(exp.Neg)
+            assert add_meta is not None and neg_meta is not None
+            self.assertIsNone(add_meta._meta)
+            self.assertIsNone(neg_meta._meta)
 
 
 if __name__ == "__main__":

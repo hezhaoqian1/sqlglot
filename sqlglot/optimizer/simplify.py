@@ -2055,17 +2055,9 @@ class Simplifier:
 
                 a, b = op.unnest_operands()
 
-                if (
-                    isinstance(a, exp.Not)
-                    and a.this.meta_get("nonnull") is True
-                    and not op_is_nondet
-                ):
+                if isinstance(a, exp.Not) and a.meta_get("nonnull") is True and not op_is_nondet:
                     pairs[frozenset((a.this, b))].append((op, b))
-                if (
-                    isinstance(b, exp.Not)
-                    and b.this.meta_get("nonnull") is True
-                    and not op_is_nondet
-                ):
+                if isinstance(b, exp.Not) and b.meta_get("nonnull") is True and not op_is_nondet:
                     pairs[frozenset((a, b.this))].append((op, a))
 
             for op in ops:
@@ -2078,7 +2070,7 @@ class Simplifier:
                 if (
                     isinstance(a, exp.Not)
                     and a.this in op_set
-                    and a.this.meta_get("nonnull") is True
+                    and a.meta_get("nonnull") is True
                     and not _has_row_cardinality_func(a)
                 ):
                     a.replace(exp.true() if kind == exp.And else exp.false())
@@ -2086,7 +2078,7 @@ class Simplifier:
                 if (
                     isinstance(b, exp.Not)
                     and b.this in op_set
-                    and b.this.meta_get("nonnull") is True
+                    and b.meta_get("nonnull") is True
                     and not _has_row_cardinality_func(b)
                 ):
                     b.replace(exp.true() if kind == exp.And else exp.false())

@@ -15,7 +15,7 @@ from sqlglot.helper import (
 )
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.helpers import enclosing_semi_join
-from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 from sqlglot.schema import MappingSchema, Schema, ensure_schema
 
 if t.TYPE_CHECKING:
@@ -197,7 +197,82 @@ _NONNULL_UNARY_TYPES = (
     exp.BitwiseNot,
 )
 
+_PASSTHROUGH_UNARY_TYPES = (
+    exp.Alias,
+    exp.Paren,
+)
+
+_NULLSAFE_BINARY_TYPES = (
+    exp.NullSafeEQ,
+    exp.NullSafeNEQ,
+)
+
+_REGEXP_OPT_BINARY_TYPES = (
+    exp.RegexpLike,
+    exp.RegexpILike,
+    exp.RegexpFullMatch,
+)
+
+_NON_ANSI_NULLABLE_ARITH_TYPES = (
+    exp.Add,
+    exp.Sub,
+    exp.Mul,
+    exp.BitwiseAnd,
+    exp.BitwiseOr,
+    exp.BitwiseXor,
+    exp.BitwiseLeftShift,
+    exp.BitwiseRightShift,
+)
+
+_NON_ANSI_NULLABLE_BOOL_TYPES = (
+    exp.And,
+    exp.Or,
+    exp.Xor,
+)
+
+_NON_ANSI_NULLABLE_UNARY_TYPES = (
+    exp.Not,
+    exp.Neg,
+    exp.Pos,
+    exp.BitwiseNot,
+)
+
+_SEMI_STRUCTURED_NULLABLE_TYPES = frozenset(
+    {
+        exp.DType.VARIANT,
+        exp.DType.SUPER,
+        exp.DType.DYNAMIC,
+    }
+)
+
+_DECIMAL_TYPES = frozenset(
+    {
+        exp.DType.DECIMAL,
+        exp.DType.BIGDECIMAL,
+        exp.DType.UDECIMAL,
+        exp.DType.DECIMAL32,
+        exp.DType.DECIMAL64,
+        exp.DType.DECIMAL128,
+        exp.DType.DECIMAL256,
+    }
+)
+
+_WINDOW_AGG_WRAPPERS = (
+    exp.Filter,
+    exp.WithinGroup,
+    exp.IgnoreNulls,
+    exp.RespectNulls,
+    exp.Paren,
+)
+
 _EMPTY_STR_SET: frozenset[str] = frozenset()
+
+
+def _is_windowed_agg(agg: exp.Expr) -> bool:
+    cur: exp.Expr = agg
+    while cur.arg_key == "this" and isinstance(cur.parent, _WINDOW_AGG_WRAPPERS):
+        cur = cur.parent
+    return isinstance(cur.parent, exp.Window) and cur.arg_key == "this"
 
 
 def _has_null_introducing_group(expression: exp.Expr) -> bool:
@@ -226,9 +301,11 @@ def _has_with_fill(expression: exp.Expr) -> bool:
     )
 
 
-_NULLABLE_COMPARISON_TYPES = frozenset(
+_NULLABLE_OP_TYPES = frozenset(
     {
         *exp.DataType.NESTED_TYPES,
+        exp.DType.JSON,
+        exp.DType.JSONB,
         exp.DType.VARIANT,
         exp.DType.SUPER,
         exp.DType.DYNAMIC,
@@ -238,10 +315,8 @@ _NULLABLE_COMPARISON_TYPES = frozenset(
 )
 
 
-def _is_nullable_comparison_type(dtype: exp.DataType | None) -> bool:
-    return (
-        dtype is None or bool(dtype.args.get("nested")) or dtype.this in _NULLABLE_COMPARISON_TYPES
-    )
+def _is_nullable_op_type(dtype: exp.DataType | None) -> bool:
+    return dtype is None or bool(dtype.args.get("nested")) or dtype.this in _NULLABLE_OP_TYPES
 
 
 def _walk_joins(
@@ -465,6 +540,13 @@ class TypeAnnotator:
 
         # Maps Scope to source aliases that may be NULL-extended (None = all sources nullable)
         self._nullable_sources: dict[Scope, frozenset[str] | None] = {}
+        self._null_introducing_groups: dict[Scope, bool] = {}
+        self._nonnull_scope_columns: dict[tuple[Scope, str], frozenset[str]] = {}
+        self._has_ungrouped_agg: dict[Scope, bool] = {}
+
+        mro_names = {cls.__name__ for cls in type(dialect).__mro__}
+        self._is_oracle: bool = "Oracle" in mro_names
+        self._is_non_ansi_coercive: bool = bool(mro_names & {"Hive", "Spark2"})
 
     def clear(self) -> None:
         self._visited.clear()
@@ -473,6 +555,9 @@ class TypeAnnotator:
         self._table_column_aliases.clear()
         self._scope_source_selects.clear()
         self._nullable_sources.clear()
+        self._null_introducing_groups.clear()
+        self._nonnull_scope_columns.clear()
+        self._has_ungrouped_agg.clear()
 
     # TODO (mypyc): should be expression: E -> E but mypyc resolves the TypeVar
     # to the isinstance-narrowed type, causing runtime type check failures.
@@ -751,6 +836,46 @@ class TypeAnnotator:
 
         return {}
 
+    def _scope_has_null_introducing_group(self, scope: Scope) -> bool:
+        cached = self._null_introducing_groups.get(scope)
+        if cached is None:
+            cached = _has_null_introducing_group(scope.expression)
+            self._null_introducing_groups[scope] = cached
+        return cached
+
+    def _scope_has_ungrouped_agg(self, scope: Scope) -> bool:
+        cached = self._has_ungrouped_agg.get(scope)
+        if cached is not None:
+            return cached
+        expression = scope.expression
+        has_ungrouped = False
+        if isinstance(expression, exp.Select):
+            group = expression.args.get("group")
+            if not isinstance(group, exp.Group) or not group.expressions:
+                for agg in find_all_in_scope(expression, exp.AggFunc):
+                    if not _is_windowed_agg(agg):
+                        has_ungrouped = True
+                        break
+        self._has_ungrouped_agg[scope] = has_ungrouped
+        return has_ungrouped
+
+    def _is_column_outside_ungrouped_agg(self, expr: exp.Column, owner_scope: Scope) -> bool:
+        if not self._scope_has_ungrouped_agg(owner_scope):
+            return False
+        owner_expr = owner_scope.expression
+        cur: exp.Expr | None = expr.parent
+        while cur is not None and cur is not owner_expr:
+            if isinstance(cur, exp.AggFunc) and not _is_windowed_agg(cur):
+                agg_parent: exp.Expr | None = cur.parent
+                while agg_parent is not None and agg_parent is not owner_expr:
+                    if isinstance(agg_parent, exp.Query):
+                        break
+                    agg_parent = agg_parent.parent
+                else:
+                    return False
+            cur = cur.parent
+        return True
+
     def _get_nullable_sources(self, scope: Scope) -> frozenset[str] | None:
         if scope in self._nullable_sources:
             return self._nullable_sources[scope]
@@ -759,7 +884,7 @@ class TypeAnnotator:
         if (
             not isinstance(expression, exp.Select)
             or scope.pivots
-            or _has_null_introducing_group(expression)
+            or self._scope_has_null_introducing_group(scope)
         ):
             self._nullable_sources[scope] = None
             return None
@@ -784,6 +909,16 @@ class TypeAnnotator:
             if isinstance(lateral, exp.Lateral):
                 _collect_join_aliases(lateral, False, nullable)
 
+        if self.dialect.SUPPORTS_COLUMN_JOIN_MARKS:
+            where = expression.args.get("where")
+            if where is not None:
+                for col in find_all_in_scope(where, exp.Column):
+                    if col.args.get("join_mark"):
+                        if not col.table:
+                            self._nullable_sources[scope] = None
+                            return None
+                        nullable.add(col.table)
+
         result = frozenset(nullable) if nullable else _EMPTY_STR_SET
         self._nullable_sources[scope] = result
         return result
@@ -801,47 +936,55 @@ class TypeAnnotator:
     def _is_column_nullable_in_scope(
         self, use_scope: Scope, owner_scope: Scope, table_name: str
     ) -> bool:
-        cur: Scope | None = use_scope
-        while cur is not None:
-            if _has_null_introducing_group(cur.expression):
-                return True
-            if cur is owner_scope:
-                break
-            cur = cur.parent
+        if use_scope is not owner_scope:
+            cur: Scope | None = use_scope
+            while cur is not None:
+                if self._scope_has_null_introducing_group(cur):
+                    return True
+                if cur is owner_scope:
+                    break
+                cur = cur.parent
 
         nullable_sources = self._get_nullable_sources(owner_scope)
         return nullable_sources is None or table_name in nullable_sources
 
-    def _is_scope_column_nonnull(
-        self, owner_scope: Scope, source: Scope, table_name: str, col_name: str
-    ) -> bool:
-        expression = source.expression
-        if not isinstance(expression, exp.Select):
-            return False
+    def _get_nonnull_scope_columns(
+        self, owner_scope: Scope, source: Scope, table_name: str
+    ) -> frozenset[str]:
+        key = (owner_scope, table_name)
+        cached = self._nonnull_scope_columns.get(key)
+        if cached is not None:
+            return cached
 
-        if _has_with_fill(expression):
-            return False
+        expression = source.expression
+        if not isinstance(expression, exp.Select) or _has_with_fill(expression):
+            self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+            return _EMPTY_STR_SET
 
         selected = owner_scope.selected_sources.get(table_name)
         ref_node: exp.Expr | None = selected[0] if selected is not None else None
         if ref_node is None and isinstance(expression.parent, exp.Subquery):
             ref_node = expression.parent
         if ref_node is not None and ref_node.args.get("pivots"):
-            return False
+            self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+            return _EMPTY_STR_SET
 
         parent = expression.parent
         while isinstance(parent, exp.Subquery):
             if parent.args.get("pivots") or _has_with_fill(parent):
-                return False
+                self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+                return _EMPTY_STR_SET
             parent = parent.parent
         if isinstance(parent, exp.CTE):
             with_ = parent.parent
             if isinstance(with_, exp.With) and with_.args.get("recursive"):
-                return False
+                self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+                return _EMPTY_STR_SET
 
         selects = expression.selects
         if any(s.is_star or isinstance(s, exp.Aliases) for s in selects):
-            return False
+            self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+            return _EMPTY_STR_SET
 
         ref_columns = (
             ref_node.alias_column_names
@@ -853,7 +996,8 @@ class TypeAnnotator:
         if ref_columns or outer_columns:
             max_len = max(len(ref_columns), len(outer_columns))
             if max_len > len(selects):
-                return False
+                self._nonnull_scope_columns[key] = _EMPTY_STR_SET
+                return _EMPTY_STR_SET
             alias_columns = [
                 (
                     ref_columns[i]
@@ -865,20 +1009,33 @@ class TypeAnnotator:
                 for i in range(max_len)
             ]
 
-        col_lower = col_name.lower()
-        matched = False
+        by_lower: dict[str, list[str] | None] = {}
         for i, select in enumerate(selects):
             output_name = (
                 alias_columns[i]
                 if i < len(alias_columns) and alias_columns[i]
                 else select.alias_or_name
             )
-            if output_name.lower() == col_lower:
-                if select.meta_get("nonnull") is not True:
-                    return False
-                if output_name == col_name:
-                    matched = True
-        return matched
+            if not output_name:
+                continue
+            lower = output_name.lower()
+            if select.meta_get("nonnull") is not True:
+                by_lower[lower] = None
+            elif lower not in by_lower:
+                by_lower[lower] = [output_name]
+            elif (names := by_lower[lower]) is not None:
+                names.append(output_name)
+
+        nonnull_names = frozenset(
+            name for names in by_lower.values() if names is not None for name in names
+        )
+        self._nonnull_scope_columns[key] = nonnull_names
+        return nonnull_names
+
+    def _is_scope_column_nonnull(
+        self, owner_scope: Scope, source: Scope, table_name: str, col_name: str
+    ) -> bool:
+        return col_name in self._get_nonnull_scope_columns(owner_scope, source, table_name)
 
     def annotate_scope(self, scope: Scope) -> None:
         # Iterate through all the expressions of the current scope in post-order, and annotate
@@ -1055,25 +1212,39 @@ class TypeAnnotator:
 
                 is_nonnull = False
                 if source is not None and source_scope is not None:
-                    owner_scope = self._owning_scope(source_scope, expr.table)
-                    if owner_scope is not None and not self._is_column_nullable_in_scope(
-                        scope, owner_scope, expr.table
-                    ):
-                        if isinstance(source, exp.Table):
-                            is_nonnull = bool(
-                                expr.type
-                                and expr.type.args.get("nullable") is False
-                                and not source.args.get("pivots")
+                    if isinstance(source, exp.Table):
+                        if (
+                            expr.type
+                            and expr.type.args.get("nullable") is False
+                            and expr.type.this not in _SEMI_STRUCTURED_NULLABLE_TYPES
+                            and not source.args.get("pivots")
+                        ):
+                            owner_scope = self._owning_scope(source_scope, expr.table)
+                            if owner_scope is not None and not self._is_column_nullable_in_scope(
+                                scope, owner_scope, expr.table
+                            ):
+                                is_nonnull = not self._is_column_outside_ungrouped_agg(
+                                    expr, owner_scope
+                                )
+                    else:
+                        owner_scope = self._owning_scope(source_scope, expr.table)
+                        if (
+                            owner_scope is not None
+                            and not self._is_column_nullable_in_scope(
+                                scope, owner_scope, expr.table
                             )
-                        else:
-                            is_nonnull = self._is_scope_column_nonnull(
+                            and self._is_scope_column_nonnull(
                                 owner_scope, source, expr.table, expr.name
+                            )
+                        ):
+                            is_nonnull = not self._is_column_outside_ungrouped_agg(
+                                expr, owner_scope
                             )
 
                 if is_nonnull:
                     expr.meta["nonnull"] = True
-                else:
-                    expr.meta.pop("nonnull", None)
+                elif expr._meta is not None:
+                    expr._meta.pop("nonnull", None)
                 continue
 
             if isinstance(expr, exp.SetOperation):
@@ -1418,7 +1589,8 @@ class TypeAnnotator:
             expression_sql = expression.sql(self.dialect)
             logger.warning(f"Failed to annotate badly formed binary expression: {expression_sql}")
             self._set_type(expression, None)
-            expression.meta.pop("nonnull", None)
+            if expression._meta is not None:
+                expression._meta.pop("nonnull", None)
             return expression
 
         left_type = left.type.this if left.type else exp.DType.UNKNOWN
@@ -1484,27 +1656,59 @@ class TypeAnnotator:
                 if stripped is not expression.type:
                     self._set_type(expression, stripped)
 
-        is_nonnull = isinstance(expression, exp.Is) or (
+        is_nonnull = (
+            isinstance(expression, exp.Is)
+            and (not isinstance(right, exp.JSON) or left.meta_get("nonnull") is True)
+        ) or (
             isinstance(expression, _NONNULL_BINARY_TYPES)
             and left.meta_get("nonnull") is True
             and right.meta_get("nonnull") is True
-            and all(
-                (opt := expression.args.get(arg)) is None
-                or (isinstance(opt, exp.Expr) and opt.meta_get("nonnull") is True)
-                for arg in ("flag", "options", "escape")
+            and (
+                not isinstance(expression, _REGEXP_OPT_BINARY_TYPES)
+                or (
+                    (
+                        (flag := expression.args.get("flag")) is None
+                        or (isinstance(flag, exp.Expr) and flag.meta_get("nonnull") is True)
+                    )
+                    and (
+                        (options := expression.args.get("options")) is None
+                        or (isinstance(options, exp.Expr) and options.meta_get("nonnull") is True)
+                    )
+                )
+            )
+            and (
+                isinstance(expression, _NULLSAFE_BINARY_TYPES)
+                or (not _is_nullable_op_type(left.type) and not _is_nullable_op_type(right.type))
             )
             and not (
-                isinstance(expression, _COMPARISON_BINARY_TYPES)
+                self._is_non_ansi_coercive
+                and not isinstance(expression, _NULLSAFE_BINARY_TYPES)
                 and (
-                    _is_nullable_comparison_type(left.type)
-                    or _is_nullable_comparison_type(right.type)
+                    (left_type in exp.DataType.TEXT_TYPES)
+                    != (right_type in exp.DataType.TEXT_TYPES)
+                    or (
+                        isinstance(expression, _NON_ANSI_NULLABLE_BOOL_TYPES)
+                        and (
+                            left_type in exp.DataType.TEXT_TYPES
+                            or right_type in exp.DataType.TEXT_TYPES
+                        )
+                    )
+                    or (
+                        isinstance(expression, _NON_ANSI_NULLABLE_ARITH_TYPES)
+                        and (
+                            left_type in exp.DataType.TEXT_TYPES
+                            or right_type in exp.DataType.TEXT_TYPES
+                            or left_type in _DECIMAL_TYPES
+                            or right_type in _DECIMAL_TYPES
+                        )
+                    )
                 )
             )
         )
         if is_nonnull:
             expression.meta["nonnull"] = True
-        else:
-            expression.meta.pop("nonnull", None)
+        elif expression._meta is not None:
+            expression._meta.pop("nonnull", None)
 
         return expression
 
@@ -1524,13 +1728,26 @@ class TypeAnnotator:
         else:
             self._set_type(expression, expression.this.type)
 
+        this_type = expression.this.type
         if (
             isinstance(expression, _NONNULL_UNARY_TYPES)
             and expression.this.meta_get("nonnull") is True
+            and (
+                isinstance(expression, _PASSTHROUGH_UNARY_TYPES)
+                or (
+                    not _is_nullable_op_type(this_type)
+                    and not (
+                        self._is_non_ansi_coercive
+                        and isinstance(expression, _NON_ANSI_NULLABLE_UNARY_TYPES)
+                        and this_type is not None
+                        and this_type.this in exp.DataType.TEXT_TYPES
+                    )
+                )
+            )
         ):
             expression.meta["nonnull"] = True
-        else:
-            expression.meta.pop("nonnull", None)
+        elif expression._meta is not None:
+            expression._meta.pop("nonnull", None)
 
         return expression
 
@@ -1545,7 +1762,11 @@ class TypeAnnotator:
         else:
             self._set_type(expression, self.dialect.decimal_literal_type(expression.this))
 
-        expression.meta["nonnull"] = True
+        if self._is_oracle and expression.is_string and not expression.this:
+            if expression._meta is not None:
+                expression._meta.pop("nonnull", None)
+        else:
+            expression.meta["nonnull"] = True
 
         return expression
 
